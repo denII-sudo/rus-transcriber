@@ -15,8 +15,18 @@
 Правило слов по времени — то же, что у ответа (`transcript._find_span` без `word_ids`): начало слова в
 `[t1 − 0,01; t2 + 0,01]`, реплика того же говорящего.
 
-Модуль только читает. Ремонт данных (новая ревизия с верными `word_ids`) — отдельное решение владельца.
+Проверка (`check_store`, `rt.py legacy-anchor-check`) только читает. Ремонт (`repair_store`,
+`rt.py legacy-anchor-repair --apply`; решение владельца 28.11) — после подтверждения человека (confirm.py) и резерва
+базы, по одной ревизии на запись, автор — агент (`model`):
+- месту возвращаются слова по времени из ревизии переноса, если с переноса не менялись ни привязка места, ни сами
+  эти слова (иначе место остаётся как есть и называется в отчёте);
+- ответ человека, внесённый на чужие слова, снимается по своему снимку отмены (слова и отметки — как до ответа), место
+  открывается; без снимка место не трогается — его решает человек;
+- карточка открытого места в пакете получает новую редакцию по верным словам; прежний ответ человека не стирается, а
+  остаётся в истории карточки с пометкой «не применён», и человек отвечает заново.
 """
+import copy
+
 import transcript as T
 
 FOREIGN, PARTIAL, OTHER = "foreign", "partial", "other"
@@ -142,6 +152,7 @@ def record_report(store, recording_id, *, texts=True):
             row = {"id": aid, "kind": found["kind"], "kind_ru": KIND_RU[found["kind"]],
                    "status": (place or {}).get("status", "open") if place else None,
                    "closed": bool(place) and not T.place_unresolved(place),
+                   "repaired": _repaired(place, found),
                    "human_marked": len(marked), "human_marked_wrong": len(marked & wrong)}
             if texts:
                 row.update(t=(place or {}).get("t"), speaker=(place or {}).get("speaker"),
@@ -168,7 +179,276 @@ def check_store(store, recording_ids=None, *, texts=True):
         by_kind[row["kind"]] = by_kind.get(row["kind"], 0) + 1
     return {"recordings_checked": len(recording_ids), "migrated": migrated,
             "recordings_with_mismatch": len(records), "places": len(places), "by_kind": by_kind,
+            "repaired": sum(1 for row in places if row["repaired"]),
             "closed": sum(1 for row in places if row["closed"]),
             "closed_with_human_marks": sum(1 for row in places if row["closed"] and row["human_marked"]),
             "human_marked_wrong_words": sum(row["human_marked_wrong"] for row in places),
             "records": records, "writes": False}
+
+
+# ---------- ремонт (решение владельца 28.11: «пусть войдет куда-либо») ----------
+REPAIR_ACTION = "Ремонт мест записей, перенесённых из старых файлов"
+# Почему у карточки новая редакция: видно человеку в истории карточки («Прежний вопрос (редакция N, …)»).
+CARD_WHY = "место перенесено из старых файлов с ошибкой: прежняя карточка указывала не на те слова"
+LEFT_NO_PLACE = "места больше нет в разборе"
+LEFT_RELINKED = "привязку места меняли после переноса — какие слова верны, решает человек"
+LEFT_WORDS_CHANGED = "слова этого времени правили после переноса — какие слова верны, решает человек"
+LEFT_NO_TARGET = "по времени места слов не найдено — какие слова верны, решает человек"
+LEFT_NO_SNAPSHOT = ("ответ человека внесён на чужие слова, а снять его нельзя: нет снимка отмены или участок с тех "
+                    "пор меняли — решает человек")
+_CARD_FIELDS = ("question", "options", "recommended", "answer_mode", "note")
+
+
+def _unmark(row, old, aid):
+    """Реплика row с отметками человека от карточки aid, возвращёнными к реплике old (до ответа)."""
+    row = copy.deepcopy(row)
+    words, before = row.get("words") or [], (old or {}).get("words") or []
+    if len(words) != len(before):
+        return row
+    for word, was in zip(words, before):
+        provenance = word.get("provenance")
+        if not isinstance(provenance, dict):
+            continue
+        unmarked = False
+        for dim in ("text", "speaker"):
+            mark = provenance.get(dim) or {}
+            if mark.get("by") == "human" and mark.get("edit") == aid:
+                unmarked = True
+                prior = (was.get("provenance") or {}).get(dim)
+                if prior is None:
+                    provenance.pop(dim)
+                else:
+                    provenance[dim] = copy.deepcopy(prior)
+        if not provenance and "provenance" not in was:
+            word.pop("provenance")
+        if unmarked and word.get("by") == "human":       # «как есть» ставит и слову by=human (apply_review)
+            if "by" in was:
+                word["by"] = was["by"]
+            else:
+                word.pop("by")
+    return row
+
+
+def marks_only_undo(data, aid, snapshot):
+    """Снять ответ по снимку формата 2, когда отмена программы его не снимает (запись менялась после ответа).
+
+    Только если ответ лишь поставил отметки человека: журнал правок с ответа не рос, а реплики участка снимка с
+    возвращёнными прежними отметками совпадают с репликами до ответа. -> реплики без ответа или None."""
+    if not isinstance(snapshot, dict) or snapshot.get("format") != 2:
+        return None
+    if snapshot.get("edits_before") != len(data.get("edits") or []):
+        return None
+    segments = copy.deepcopy(data.get("segments") or [])
+    patches = snapshot.get("segment_patches")
+    if not isinstance(patches, list) or not patches:
+        return None
+    for patch in patches:
+        start, remove, restore = (patch or {}).get("start"), (patch or {}).get("remove"), (patch or {}).get("restore")
+        if (type(start) is not int or type(remove) is not int or not isinstance(restore, list)
+                or remove != len(restore) or start < 0 or start + remove > len(segments)):
+            return None
+        for n, old in enumerate(restore):
+            fixed = _unmark(segments[start + n], old, aid)
+            if fixed != old:
+                return None
+            segments[start + n] = fixed
+    return segments
+
+
+def _repaired(place, found):
+    return bool(place) and bool(found["by_time"]) and set(place.get("word_ids") or []) == set(found["by_time"])
+
+
+def repair_plan(store, recording_id):
+    """Что сделает ремонт записи; только чтение. None — запись не из переноса.
+
+    -> {"recording_id", "fix": {id места: верные word_ids}, "reopen": [id: снять ответ человека по снимку и
+    открыть], "cards": [id: новая редакция карточки], "done": [id: уже верно], "left": [{"id", "why"}]}"""
+    import recordings
+    if not recordings.migration_info(store, recording_id):
+        return None
+    plan = {"recording_id": recording_id, "fix": {}, "reopen": [], "cards": [], "done": [], "left": []}
+    mismatches = migration_mismatches(store, recording_id)
+    if not mismatches:
+        return plan
+    words_then = _by_id(store.get_revision(recording_id, "transcript", 1)["payload"])
+    current = store.get_current(recording_id)
+    words_now = _by_id(current["transcript"]["payload"])
+    review = current["review"]["payload"]
+    places = [r for r in review.get("review") or [] if isinstance(r, dict) and r.get("id") in mismatches]
+    pack = (review.get("undo") or {}).get("review_pack") or {}
+    applied, snapshots = pack.get("applied_answers") or {}, pack.get("undo_snapshots") or {}
+    in_pack = {it.get("id") for it in (pack.get("manifest") or {}).get("items") or []}
+    for aid in sorted(set(mismatches) - {p["id"] for p in places}):
+        plan["left"].append({"id": aid, "why": LEFT_NO_PLACE})
+    for place in places:
+        aid, found = place["id"], mismatches[place["id"]]
+        target = found["by_time"]
+        if _repaired(place, found):
+            plan["done"].append(aid)
+            continue
+        ids_now = list(place.get("word_ids") or [])
+        # ответ человека лёг на чужие слова (как до S24): отметка этой карточки на словах вне времени места — на
+        # прежних словах привязки или на словах, которые вписал вариант ответа (на них её перенёс _relink_places)
+        wrong = any(_marked_by_card(words_now.get(x), aid) for x in (set(found["bound"]) | set(ids_now)) - set(target))
+        if wrong and not (aid in applied and snapshots.get(aid)):
+            plan["left"].append({"id": aid, "why": LEFT_NO_SNAPSHOT})
+            continue
+        if not wrong and ids_now != found["bound"]:
+            plan["left"].append({"id": aid, "why": LEFT_RELINKED})
+            continue
+        if not target:
+            plan["left"].append({"id": aid, "why": LEFT_NO_TARGET})
+            continue
+        if any(x not in words_now or words_now[x].get("w") != words_then[x].get("w") for x in target):
+            plan["left"].append({"id": aid, "why": LEFT_WORDS_CHANGED})
+            continue
+        plan["fix"][aid] = list(target)
+        if wrong:
+            plan["reopen"].append(aid)
+        if aid in in_pack and (wrong or T.place_unresolved(place)):
+            plan["cards"].append(aid)
+    return plan
+
+
+def _undo_marks(jp, md, aid, snapshot):
+    """marks_only_undo и, как у transcript.undo_answer, место открыто, подсказки словаря от ответа сняты."""
+    data = T.load(jp)
+    segments = marks_only_undo(data, aid, snapshot)
+    if segments is None:
+        return False
+    data["segments"] = segments
+    for item in data.get("review") or []:
+        if item.get("id") == aid:
+            item["status"] = "open"
+            item.pop("note", None)
+    data["vocab_suggestions"] = [v for v in data.get("vocab_suggestions") or [] if v.get("card") != aid]
+    data["review_done"] = T.review_finished(data)
+    T.save(data, jp, md)
+    return True
+
+
+def _repair_recording(store, recording_id, actor):
+    """Ремонт одной записи одной ревизией (автор — actor). План пересчитывается под замком записи."""
+    import conspect
+    import documents
+    import recordings
+    import review_pack as P
+    import storage
+    binding = recordings.document_binding(store, recording_id)
+    jp, md = str(binding["root"] / binding["paths"]["json"]), str(binding["root"] / binding["paths"]["md"])
+    with conspect.write_lock(jp):
+        plan = repair_plan(store, recording_id)
+        out = {"recording_id": recording_id, "fixed": [], "reopened": [], "cards": [], "done": plan["done"],
+               "left": list(plan["left"]), "written": False}
+        if not plan["fix"]:
+            return out
+        initial = recordings.load_recording(store, recording_id)
+        state = recordings.read_review_pack_state(jp)
+        expected = state["_expected_versions"]
+        if expected != {"source_revision": initial["source_revision"],
+                        "review_revision": initial["review_revision"]}:
+            raise storage.Conflict("recording changed while repairing")
+        context = recordings.operation_context(store, actor)
+        fix, cards = dict(plan["fix"]), list(plan["cards"])
+        with recordings.operation_scope(store, actor), recordings.answer_draft(jp, initial, state, context) as draft:
+            for aid in plan["reopen"]:
+                snapshot = draft["state"]["undo_snapshots"][aid]
+                if not T.undo_answer(jp, md, aid, snapshot).get("reverted") and not _undo_marks(jp, md, aid, snapshot):
+                    fix.pop(aid)
+                    cards = [x for x in cards if x != aid]
+                    out["left"].append({"id": aid, "why": LEFT_NO_SNAPSHOT})
+                    continue
+                # ответ человека не стирается: он больше не внесён и уходит в историю новой редакции карточки
+                pack = draft["state"]
+                for field in ("applied_answers", "undo_snapshots", "outcome_details"):
+                    if isinstance(pack.get(field), dict):
+                        pack[field].pop(aid, None)
+                (pack.get("answers", {}).get(aid) or {}).pop("applied_answer", None)
+                out["reopened"].append(aid)
+            if fix:
+                data = T.load(jp)
+                for place in data.get("review") or []:
+                    if place.get("id") in fix:
+                        place["word_ids"] = list(fix[place["id"]])
+                T.save(data, jp, md)
+                out["fixed"] = list(fix)
+            if cards:
+                items = {it.get("id"): it for it in (P.manifest(jp) or {}).get("items") or []}
+                questions = [{**{k: items[aid][k] for k in _CARD_FIELDS if items[aid].get(k) is not None}, "id": aid}
+                             for aid in cards if aid in items]
+                rep = P.upsert_cards(jp, questions, why=CARD_WHY, actor=actor)
+                out["cards"] = [row["id"] for row in rep.get("replaced") or []]
+                if rep.get("skipped"):
+                    out["cards_skipped"] = rep["skipped"]
+            # пакет не менялся (нет снятых ответов и новых карточек; у записи может не быть пакета вовсе) — его поля
+            # в данных записи уже прежние: слияние с состоянием пакета не нужно
+            candidate = (recordings.merge_answer_draft(draft["data"], draft["state"]) if draft["state"] != state
+                         else draft["data"])
+
+        def verify(transaction_store):
+            head = recordings.recording_head(transaction_store, recording_id)
+            if head is None or dict(head) != expected:
+                raise storage.Conflict("recording changed while repairing")
+        result = recordings.commit_recording_data(store, recording_id, candidate, expected, context=context,
+                                                  precommit=verify)
+        if not result.get("unchanged"):
+            completed = recordings.materialize_recording(store, recording_id)
+            documents.require_written(store, recording_id, result["document_revision"], completed)
+            out["written"] = True
+        out.update(source_revision=result["source_revision"], review_revision=result["review_revision"],
+                   conspects=recordings.refresh_conspects(store, recording_id, jp))
+    return out
+
+
+def _totals(plans):
+    return {"recordings": sum(1 for p in plans if p["fix"]), "fix": sum(len(p["fix"]) for p in plans),
+            "reopen": sum(len(p["reopen"]) for p in plans), "cards": sum(len(p["cards"]) for p in plans),
+            "done": sum(len(p["done"]) for p in plans), "left": sum(len(p["left"]) for p in plans)}
+
+
+def confirmation_lines(totals, backup_dir):
+    """Что увидит человек в окне подтверждения: словами программы, без слов стенограмм."""
+    return [f"Записей из переноса старых файлов с ошибочными местами: {totals['recordings']}.",
+            f"Местам вернуть слова, которые звучат в их время: {totals['fix']}.",
+            f"Из них снять ответ человека, внесённый на чужие слова, и открыть место: {totals['reopen']} "
+            "(ответ не стирается — он останется в истории карточки, ответить нужно заново).",
+            f"Карточек с новой редакцией по верным словам: {totals['cards']}.",
+            f"Мест, которые ремонт не трогает (их решает человек): {totals['left']}.",
+            f"Перед ремонтом — резерв базы в папке {backup_dir}.",
+            "Правка записывается как действие агента; ответы человека за него не вносятся."]
+
+
+def repair_store(recording_ids=None, *, apply=False, approve=None, actor="model"):
+    """План ремонта по базе папки данных или — при apply — ремонт.
+
+    apply: approve(lines, args) — подтверждение человека (confirm.require; бросает confirm.NotConfirmed), затем
+    резерв базы в db-backups (не удался — ничего не пишется), затем по записи одной ревизией."""
+    import recordings
+    from datetime import datetime, timezone
+    store = recordings.open_store(readonly=not apply)
+    try:
+        if recording_ids is None:
+            recording_ids = [r[0] for r in store.db.execute(
+                "SELECT recording_id FROM recordings ORDER BY recording_id")]
+        plans =[p for p in (repair_plan(store, rid) for rid in recording_ids) if p is not None]
+        plans = [p for p in plans if p["fix"] or p["left"] or p["done"]]
+        totals = _totals(plans)
+        report = {"apply": bool(apply), "totals": totals, "plans": plans}
+        if not apply or not totals["fix"]:
+            return report
+        folder = recordings.review_events_backup_dir(store)
+        args = {"recordings": sorted(p["recording_id"] for p in plans if p["fix"]),
+                "fix": sorted([p["recording_id"], aid] for p in plans for aid in p["fix"])}
+        approve(confirmation_lines(totals, folder), args)
+        folder.mkdir(exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = folder / f"state-before-legacy-anchor-repair-{stamp}.sqlite3"
+        if target.exists():
+            raise FileExistsError(str(target))
+        store.backup(target, allow_damaged_copies=True)
+        report["backup"] = str(target)
+        report["results"] = [_repair_recording(store, p["recording_id"], actor) for p in plans if p["fix"]]
+        return report
+    finally:
+        store.close()

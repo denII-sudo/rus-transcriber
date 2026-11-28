@@ -21,6 +21,8 @@
     python rt.py legacy-read ИМЯ.transcript.json [--offset 0 --limit 40]   # старые файлы записи: только чтение
     python rt.py legacy-anchor-check [--db ФАЙЛ] [--recording ID] [--summary]
         # записи из переноса старых файлов: места, привязанные не к тем словам; только чтение
+    python rt.py legacy-anchor-repair [--recording ID] [--apply]
+        # их ремонт: без --apply — план; --apply — подтверждение человека, резерв базы, ревизия от агента
     python rt.py db-backup НОВЫЙ-ФАЙЛ.sqlite3  # проверенная неактивная копия базы состояния
     python rt.py db-init [--check]           # базы нет — создать и выбрать; есть — проверить чтением и выбрать;
         # --check — только сказать, что будет; базу и настройки не меняет
@@ -227,6 +229,10 @@ def build():
     la.add_argument("--db", help="файл базы (по умолчанию — база папки данных); открывается только для чтения")
     la.add_argument("--recording", action="append", help="ID записи (можно несколько); без него — все записи")
     la.add_argument("--summary", action="store_true", help="только числа, без слов стенограмм")
+    lp = sub.add_parser("legacy-anchor-repair", help="ремонт мест записей из переноса старых файлов (S24): без "
+                        "--apply — только план; с --apply — подтверждение человека, резерв базы, ревизия от агента")
+    lp.add_argument("--recording", action="append", help="ID записи (можно несколько); без него — все записи")
+    lp.add_argument("--apply", action="store_true", help="выполнить ремонт (после подтверждения человека)")
     sc = sub.add_parser("screen"); sc.add_argument("--port", type=int, default=8766)
     sc.add_argument("--hours", type=float, default=6.0)
     s = sub.add_parser("status"); s.add_argument("job"); s.add_argument("--wait", type=int, default=0)
@@ -340,6 +346,19 @@ def run(a):
             for rec in report["records"]:
                 rec["recording_id"] = rec["recording_id"][:8]
         out({"database": str(db), **report})
+    elif c == "legacy-anchor-repair":
+        import legacy_anchors
+        if not paths.STATE_DB.is_file():
+            say(f"Ошибка: базы нет: {paths.STATE_DB}")
+            return 1
+        try:
+            report = legacy_anchors.repair_store(
+                a.recording, apply=a.apply,
+                approve=lambda lines, args: confirm.require(legacy_anchors.REPAIR_ACTION, args, lines))
+        except confirm.NotConfirmed as ex:
+            say(str(ex))
+            return 2
+        out({"database": str(paths.STATE_DB), **report})
     elif c == "workflow-list":
         out(core.workflow_list(a.limit))
     elif c == "screen":

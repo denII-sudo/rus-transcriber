@@ -114,8 +114,8 @@ QUESTIONS = [{"id": rid, "question": "Проверьте", "recommended": 0,
 
 
 @contextlib.contextmanager
-def record(migrated=True, mutate=None):
-    """Запись в базе с собранным пакетом: (jp, md, версия, путь базы, recording_id)."""
+def record(migrated=True, mutate=None, pack=True):
+    """Запись в базе с собранным пакетом (pack=False — без пакета): (jp, md, версия, путь базы, recording_id)."""
     with tempfile.TemporaryDirectory(dir=_TMP) as temp:
         root = Path(temp)
         db, audio = root / "state.sqlite3", root / "sample.wav"
@@ -141,8 +141,8 @@ def record(migrated=True, mutate=None):
             finally:
                 store.close()
             jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
-            pack = review_pack.build(jp, copy.deepcopy(QUESTIONS))
-            yield jp, md, pack["version"], db, rid
+            built = review_pack.build(jp, copy.deepcopy(QUESTIONS)) if pack else {"version": None}
+            yield jp, md, built["version"], db, rid
 
 
 def mismatches(db, rid):
@@ -164,10 +164,11 @@ def report(db, rid=None):
 class Case(unittest.TestCase):
     _ts = 0
 
-    def answer(self, jp, version, aid, option=0):
+    def answer(self, jp, version, aid, option=0, rev=None):
         Case._ts += 1
         return review_pack.add_answers(jp, [{"id": aid, "version": version, "kind": "option", "option": option,
-                                             "ts": f"2026-11-28T10:00:{Case._ts:02d}"}],
+                                             "ts": f"2026-11-28T10:00:{Case._ts:02d}",
+                                             **({"rev": rev} if rev else {})}],
                                        "local", trusted_actor="human")
 
     @staticmethod
@@ -298,6 +299,199 @@ class Report(Case):
         self.assertEqual(out["records"][0]["recording_id"], rid[:8])
         for secret in ("подписали", "договор", "срок", "вами"):
             self.assertNotIn(secret, text)
+
+
+def repair(apply=True, approve=None):
+    """Ремонт по базе папки данных (в record() это база теста). -> (отчёт, строки окна подтверждения)."""
+    shown = []
+    rep = LA.repair_store(apply=apply, approve=approve or (lambda lines, args: shown.append(lines)))
+    return rep, shown
+
+
+def head(db, rid):
+    store = recordings.open_store(db, readonly=True)
+    try:
+        return dict(recordings.recording_head(store, rid))
+    finally:
+        store.close()
+
+
+def backups(db):
+    folder = Path(db).parent / "db-backups"
+    return sorted(p.name for p in folder.glob("state-before-legacy-anchor-repair-*")) if folder.is_dir() else []
+
+
+class Repair(Case):
+    @staticmethod
+    def texts(jp, ids):
+        by_id = {w["word_id"]: w["w"] for s in transcript.load(jp)["segments"] for w in s["words"]}
+        return " ".join(by_id[i] for i in ids)
+
+    @staticmethod
+    def card(jp, aid):
+        return next(it for it in review_pack.manifest(jp)["items"] if it["id"] == aid)
+
+    def as_before_fix(self, jp, md, version, aid, option=0):
+        """Ответ «Применить», как до защиты S24: ложится на word_ids места (чужие слова), снимок отмены есть."""
+        self.answer(jp, version, aid, option)
+        with mock.patch.object(LA, "card_conflicts", return_value={}):
+            rep = core.apply_answers_files(jp, md)
+        self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == aid)["outcome"], "applied")
+
+    def test_plan_only_reads(self):
+        with record() as (_jp, _md, _version, db, rid):
+            before = head(db, rid)
+            rep, shown = repair(apply=False)
+            self.assertEqual(head(db, rid), before)
+            self.assertEqual(backups(db), [])
+        self.assertEqual(shown, [])
+        self.assertEqual(rep["totals"], {"recordings": 1, "fix": 2, "reopen": 0, "cards": 2, "done": 0, "left": 0})
+        self.assertEqual(sorted(rep["plans"][0]["fix"]), ["r1", "r2"])
+
+    def test_words_fixed_card_renewed_and_answer_lands_right(self):
+        with record() as (jp, md, version, db, rid):
+            target = {aid: m["by_time"] for aid, m in mismatches(db, rid).items()}
+            rep, shown = repair()
+            self.assertEqual(len(shown), 1, "нет подтверждения человека")
+            self.assertTrue(any("резерв базы" in line for line in shown[0]))
+            self.assertEqual(len(backups(db)), 1)
+            self.assertEqual(rep["results"][0]["fixed"], ["r1", "r2"])
+            self.assertEqual(sorted(rep["results"][0]["cards"]), ["r1", "r2"])
+            self.assertEqual(self.texts(jp, self.place(jp, "r1")["word_ids"]), "подписали договор")
+            self.assertEqual(self.texts(jp, self.place(jp, "r2")["word_ids"]), "в срок")
+            card = self.card(jp, "r1")
+            self.assertEqual((card["rev"], card["word_ids"]), (2, target["r1"]))
+            self.assertEqual(card["history"][-1]["why"], LA.CARD_WHY)
+            store = recordings.open_store(db, readonly=True)
+            try:
+                self.assertEqual(store.get_current(rid)["review"]["context"]["actor_kind"], "model")
+            finally:
+                store.close()
+            out = report(db)
+            self.assertEqual((out["places"], out["repaired"]), (2, 2))
+            # человек отвечает на новую редакцию: ответ ложится на верные слова, защита не мешает
+            self.answer(jp, version, "r1", rev=2)
+            result = core.apply_answers_files(jp, md)
+            self.assertEqual(next(r for r in result["outcomes"] if r["id"] == "r1")["outcome"], "applied")
+            self.assertEqual(self.human_marked(jp), ["договор", "подписали"])
+            again, shown = repair()
+            self.assertEqual((again["totals"]["fix"], again["totals"]["done"], shown), (0, 2, []))
+
+    def test_record_without_pack(self):
+        with record(pack=False) as (jp, _md, _version, db, rid):
+            questions = transcript.load(jp).get("questions")
+            rep, _shown = repair()
+            self.assertEqual((rep["results"][0]["fixed"], rep["results"][0]["cards"]), (["r1", "r2"], []))
+            self.assertEqual(self.texts(jp, self.place(jp, "r1")["word_ids"]), "подписали договор")
+            self.assertEqual(transcript.load(jp).get("questions"), questions)
+            self.assertEqual(report(db, rid)["repaired"], 2)
+
+    def test_answer_on_wrong_words_is_taken_back_and_returned_to_human(self):
+        with record() as (jp, md, version, db, _rid):
+            before = transcript.load(jp)["segments"]
+            self.as_before_fix(jp, md, version, "r1", option=1)       # «Другое» заменило «с вами»
+            self.assertNotEqual(transcript.load(jp)["segments"], before)
+            self.assertEqual(self.place(jp, "r1")["status"], "resolved")
+            rep, _shown = repair()
+            self.assertEqual(rep["totals"]["reopen"], 1)
+            self.assertEqual(rep["results"][0]["reopened"], ["r1"])
+            self.assertEqual(transcript.load(jp)["segments"], before, "слова и отметки не вернулись к прежним")
+            self.assertEqual(self.place(jp, "r1")["status"], "open")
+            card = self.card(jp, "r1")
+            old = card["history"][-1]
+            self.assertEqual((old["answer"]["option"], old["applied"], old["why"]), (1, False, LA.CARD_WHY))
+            state = review_pack.answers_state(jp)
+            self.assertNotIn("r1", state["answers"])
+            self.assertNotIn("r1", state.get("applied_answers") or {})
+            out = report(db)
+            self.assertEqual((out["closed"], out["human_marked_wrong_words"], out["repaired"]), (0, 0, 2))
+
+    def old_snapshot_then_later_change(self, jp, md, version, aid, option):
+        """Ответ на чужие слова со снимком прежнего формата 2 (до К-В4), потом верный ответ на другое место: отмена
+        программы по такому снимку больше невозможна — запись менялась после ответа."""
+        before = transcript.load(jp)
+        self.as_before_fix(jp, md, version, aid, option)
+        after = transcript.load(jp)
+
+        def patches(old, new):
+            return [{"start": n, "remove": 1, "restore": [copy.deepcopy(a)]}
+                    for n, (a, b) in enumerate(zip(old, new)) if a != b]
+        state = review_pack.answers_state(jp)
+        state["undo_snapshots"][aid] = {"format": 2, "edits_before": len(before.get("edits") or []),
+                                        "segment_patches": patches(before["segments"], after["segments"]),
+                                        "review_patches": patches(before["review"], after["review"]),
+                                        "after": transcript._undo_fingerprint(after)}
+        review_pack._write_answers(jp, state)
+        self.answer(jp, version, "r3")
+        core.apply_answers_files(jp, md)
+        self.assertEqual(self.place(jp, "r3")["status"], "resolved")
+        return before
+
+    def test_old_snapshot_marks_only_answer_is_taken_back(self):
+        with record() as (jp, md, version, db, _rid):
+            before = self.old_snapshot_then_later_change(jp, md, version, "r1", 0)
+            self.assertEqual(self.human_marked(jp), ["вами", "с", "хорошо"])
+            rep, _shown = repair()
+            self.assertEqual(rep["results"][0]["reopened"], ["r1"])
+            self.assertEqual(transcript.load(jp)["segments"][0], before["segments"][0])
+            self.assertEqual(self.human_marked(jp), ["хорошо"], "верный ответ на другое место снят")
+            self.assertEqual(self.place(jp, "r1")["status"], "open")
+            self.assertEqual(self.card(jp, "r1")["history"][-1]["applied"], False)
+            self.assertEqual(report(db)["human_marked_wrong_words"], 0)
+
+    def test_old_snapshot_text_answer_is_left_to_human(self):
+        with record() as (jp, md, version, _db, _rid):
+            self.old_snapshot_then_later_change(jp, md, version, "r1", 1)     # «Другое» заменило «с вами»
+            segments = transcript.load(jp)["segments"]
+            rep, _shown = repair()
+            self.assertEqual(rep["results"][0]["left"], [{"id": "r1", "why": LA.LEFT_NO_SNAPSHOT}])
+            self.assertEqual(transcript.load(jp)["segments"], segments)
+            self.assertEqual(self.place(jp, "r1")["status"], "resolved")
+
+    def test_answer_without_snapshot_is_left_to_human(self):
+        with record() as (jp, md, _version, db, _rid):
+            transcript.apply_review(jp, md, [{"id": "r1"}], by="human")   # внесено без снимка отмены
+            marked = self.human_marked(jp)
+            bound = self.place(jp, "r1")["word_ids"]
+            rep, _shown = repair()
+            self.assertEqual(rep["plans"][0]["left"], [{"id": "r1", "why": LA.LEFT_NO_SNAPSHOT}])
+            self.assertEqual(rep["results"][0]["fixed"], ["r2"])
+            self.assertEqual((self.place(jp, "r1")["word_ids"], self.place(jp, "r1")["status"]), (bound, "resolved"))
+            self.assertEqual(self.human_marked(jp), marked)
+
+    def test_target_words_edited_after_migration_left(self):
+        with record() as (jp, md, _version, _db, _rid):
+            transcript.edit_span(jp, md, 0.5, 1.6, "подписали договоры", by="claude")
+            rep, _shown = repair()
+            self.assertEqual(rep["plans"][0]["left"], [{"id": "r1", "why": LA.LEFT_WORDS_CHANGED}])
+            self.assertEqual(rep["results"][0]["fixed"], ["r2"])
+
+    def test_not_confirmed_writes_nothing(self):
+        import confirm
+
+        def refuse(_lines, _args):
+            raise confirm.NotConfirmed("нет")
+        with record() as (_jp, _md, _version, db, rid):
+            before = head(db, rid)
+            with self.assertRaises(confirm.NotConfirmed):
+                repair(approve=refuse)
+            self.assertEqual(head(db, rid), before)
+            self.assertEqual(backups(db), [])
+
+    def test_cli_goes_through_confirmation(self):
+        import confirm
+        import rt
+        with record() as (jp, _md, _version, db, _rid):
+            buf = io.StringIO()
+            with mock.patch.object(confirm, "require", side_effect=confirm.NotConfirmed("нужно подтверждение")), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(rt.main(["legacy-anchor-repair", "--apply"]), 2)
+            self.assertEqual(backups(db), [])
+            with mock.patch.object(confirm, "require", return_value="dialog") as asked, mock.patch("sys.stdout", buf):
+                self.assertIn(rt.main(["legacy-anchor-repair", "--apply"]), (None, 0))
+            self.assertEqual(asked.call_args[0][0], LA.REPAIR_ACTION)
+            self.assertEqual(len(backups(db)), 1)
+            self.assertEqual(self.texts(jp, self.place(jp, "r1")["word_ids"]), "подписали договор")
 
 
 if __name__ == "__main__":
