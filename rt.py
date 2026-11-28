@@ -227,7 +227,8 @@ def build():
     la = sub.add_parser("legacy-anchor-check", help="записи, перенесённые из старых файлов: места, привязанные не к "
                         "тем словам (S24); только чтение")
     la.add_argument("--db", help="файл базы (по умолчанию — база папки данных); открывается только для чтения")
-    la.add_argument("--recording", action="append", help="ID записи (можно несколько); без него — все записи")
+    la.add_argument("--recording", action="append", help="ID записи или его начало (можно несколько); без него — "
+                    "все записи")
     la.add_argument("--summary", action="store_true", help="только числа, без слов стенограмм")
     lp = sub.add_parser("legacy-anchor-repair", help="ремонт мест записей из переноса старых файлов (S24): без "
                         "--apply — только план; с --apply — подтверждение человека, резерв базы, ревизия от агента")
@@ -346,6 +347,9 @@ def run(a):
             for rec in report["records"]:
                 rec["recording_id"] = rec["recording_id"][:8]
         out({"database": str(db), **report})
+        if report["not_found"]:
+            say("Ошибка: записи не найдены (или начало ID подходит к нескольким): " + ", ".join(report["not_found"]))
+            return 1
     elif c == "legacy-anchor-repair":
         import legacy_anchors
         if not paths.STATE_DB.is_file():
@@ -359,6 +363,10 @@ def run(a):
             say(str(ex))
             return 2
         out({"database": str(paths.STATE_DB), **report})
+        if report["not_found"]:
+            say("Ошибка: записи не найдены (или начало ID подходит к нескольким): " + ", ".join(report["not_found"])
+                + ". Ремонт не выполнялся")
+            return 1
     elif c == "workflow-list":
         out(core.workflow_list(a.limit))
     elif c == "screen":

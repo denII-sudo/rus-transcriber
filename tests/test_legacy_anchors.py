@@ -247,6 +247,80 @@ class ApplyGuard(Case):
             self.assertEqual(self.place(jp, "r1")["status"], "human")
 
 
+class ReviewFixes(Case):
+    """Находки приёмки №265: O265-1 (= T265-1), O265-6 (= S265-4, T265-4), O265-7 (= S265-3, T265-5),
+    O265-8 (= S265-5), выход для места после ремонта (O265-3)."""
+
+    def words(self, jp):
+        return [w["w"] for s in transcript.load(jp)["segments"] for w in s["words"]]
+
+    def test_new_answer_over_applied_one_is_refused(self):
+        """O265-1: «Другое» внесено на чужие слова до защиты; «как есть» поверх (К-В3) прежде снимало его и снова
+        ставило отметку человека на чужие слова."""
+        with record() as (jp, md, version, _db, _rid):
+            self.answer(jp, version, "r1", option=1)
+            with mock.patch.object(LA, "card_conflicts", return_value={}):
+                core.apply_answers_files(jp, md)
+            after = transcript.load(jp)["segments"]
+            self.assertIn("другое", self.words(jp))
+            self.assertIn("перенесено из старых файлов",
+                          review_pack.answer_guard(jp, md, "r1", {"kind": "option", "option": 0, "version": version}))
+            self.answer(jp, version, "r1", option=0)
+            rep = core.apply_answers_files(jp, md)
+            self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "apply_conflict")
+            self.assertEqual(transcript.load(jp)["segments"], after)
+
+    def test_leave_to_human_from_card_passes(self):
+        with record() as (jp, md, version, _db, _rid):
+            Case._ts += 1
+            review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "human",
+                                          "ts": f"2026-11-28T10:00:{Case._ts:02d}"}], "local", trusted_actor="human")
+            self.assertIsNone(review_pack.answer_guard(jp, md, "r1", {"kind": "human", "version": version}))
+            rep = core.apply_answers_files(jp, md)
+            self.assertNotEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "apply_conflict")
+            self.assertEqual(self.place(jp, "r1")["status"], "human")
+
+    def test_text_names_transcript_not_audio_and_next_step(self):
+        with record() as (jp, md, version, _db, _rid):
+            self.answer(jp, version, "r1")
+            detail = next(r for r in core.apply_answers_files(jp, md)["outcomes"] if r["id"] == "r1")["detail"]
+        self.assertIn("по стенограмме здесь «подписали договор»", detail)
+        self.assertIn("Этот ответ не внесён", detail)
+        self.assertIn("ответить на неё нужно будет заново", detail)
+        self.assertNotIn("звучит", detail)
+
+    def test_repaired_place_is_not_held(self):
+        with record() as (jp, md, version, _db, _rid):
+            data = transcript.load(jp)
+            next(r for r in data["review"] if r["id"] == "r1")[LA.REPAIRED] = True
+            transcript.save(data, jp, md)
+            self.answer(jp, version, "r1")
+            rep = core.apply_answers_files(jp, md)
+            self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "applied")
+
+    def test_words_by_time_now_pass(self):
+        """Решение агента со словами, которые стоят в это время сейчас (после правки слов места), не отказывается."""
+        with record() as (jp, md, _version, _db, _rid):
+            transcript.edit_span(jp, md, 0.45, 1.65, "подписали", by="claude", resolve=False)   # «договор» удалено
+            data = transcript.load(jp)
+            loc = transcript._find_span(data, {k: v for k, v in self.place(jp, "r1").items() if k != "word_ids"})
+            now = [w["word_id"] for w in data["segments"][loc[0]]["words"][loc[1]:loc[2]]]
+            rep = core.apply_review_files(jp, md, [{"id": "r1", "word_ids": now}], by="claude")
+            self.assertFalse(rep.get("conflicts"))
+            self.assertIn("r1", rep["successful_ids"])
+
+    def test_recording_by_prefix_and_unknown(self):
+        import rt
+        with record() as (_jp, _md, _version, db, rid):
+            out = report(db, rid[:8])
+            self.assertEqual((out["places"], out["not_found"]), (2, []))
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf), mock.patch("sys.stderr", io.StringIO()) as err:
+                code = rt.main(["legacy-anchor-check", "--db", str(db), "--summary", "--recording", "ffffffff"])
+        self.assertEqual(code, 1)
+        self.assertIn("не найдены", err.getvalue())
+
+
 class NoFalseRefusalAfterRelink(Case):
     def test_place_relinked_by_edit_is_checked_only_by_migration_revision(self):
         """Правка «хорошо» → «хорошо очень»: `_relink_places` переносит word_ids места на оба слова, «очень» начинается
@@ -377,6 +451,78 @@ class Repair(Case):
             again, shown = repair()
             self.assertEqual((again["totals"]["fix"], again["totals"]["done"], shown), (0, 2, []))
 
+    def test_repaired_mark_kept_and_later_edit_not_refused(self):
+        """S265-1 (O265-3): после ремонта место правится и отвечается как обычное — отметка ремонта в базе."""
+        with record() as (jp, md, _version, db, rid):
+            repair()
+            store = recordings.open_store(db, readonly=True)
+            try:
+                places = {r["id"]: r for r in store.get_current(rid)["review"]["payload"]["review"]}
+            finally:
+                store.close()
+            self.assertTrue(places["r1"].get(LA.REPAIRED))
+            self.assertFalse(places["r3"].get(LA.REPAIRED))
+            transcript.edit_span(jp, md, 0.45, 1.65, "подписали", by="claude", resolve=False)   # «договор» удалено
+            ids = self.place(jp, "r1")["word_ids"]
+            self.assertEqual(self.texts(jp, ids), "подписали")
+            rep = core.apply_review_files(jp, md, [{"id": "r1", "text": "подписали"}], by="claude")
+            self.assertFalse(rep.get("conflicts"))
+            self.assertIn("r1", rep["successful_ids"])
+            self.assertEqual(report(db)["repaired"], 2)
+
+    def test_waiting_answer_goes_to_card_history(self):
+        """S265-2: ответ, не внесённый защитой, после ремонта сам не вносится — он в истории новой редакции."""
+        with record() as (jp, md, version, _db, _rid):
+            self.answer(jp, version, "r2", option=1)
+            core.apply_answers_files(jp, md)
+            self.assertEqual(review_pack.answers_state(jp)["answers"]["r2"]["option"], 1)
+            repair()
+            card = self.card(jp, "r2")
+            self.assertEqual(card["rev"], 2)
+            self.assertEqual((card["history"][-1]["answer"]["option"], card["history"][-1]["applied"]), (1, False))
+            self.assertFalse(review_pack.answer_is_current(review_pack.answers_state(jp)["answers"].get("r2"), card))
+            self.assertNotIn("другое", [w["w"] for s in transcript.load(jp)["segments"] for w in s["words"]])
+
+    def test_quotes_see_doubtful_words_after_repair(self):
+        """O265-5: помехи цитат свёртки — по word_ids места; до ремонта сомнительные по времени слова цитату не
+        задевали (печать в «»), после ремонта задевают."""
+        import workflow
+        with record() as (jp, _md, _version, _db, _rid):
+            data = transcript.load(jp)
+            first = data["segments"][0]["words"]
+            quote = [w["word_id"] for w in first if w["w"] in ("подписали", "договор")]
+            self.assertEqual(workflow.quote_blockers(data, quote), [])
+            repair()
+            self.assertEqual(workflow.quote_blockers(transcript.load(jp), quote), [{"id": "r1", "reason": "open"}])
+
+    def test_place_closed_by_edit_span_on_wrong_binding(self):
+        """O265-4: правка отрезка по времени закрыла место, неверная привязка осталась."""
+        with record() as (jp, md, _version, db, _rid):
+            transcript.edit_span(jp, md, 3.35, 4.05, "в срок", by="claude")
+            place = self.place(jp, "r2")
+            self.assertFalse(transcript.place_unresolved(place))
+            rep, _shown = repair()
+            self.assertIn("r2", rep["plans"][0]["fix"])
+            self.assertNotIn("r2", rep["plans"][0]["cards"], "закрытому месту карточка не нужна")
+            self.assertEqual(self.texts(jp, self.place(jp, "r2")["word_ids"]), "в срок")
+            self.assertFalse(transcript.place_unresolved(self.place(jp, "r2")))
+
+    def test_place_closed_by_edit_span_with_new_words(self):
+        """O265-4: правка закрыла место новыми словами — место получает слова, что стоят в его время сейчас."""
+        with record() as (jp, md, _version, _db, _rid):
+            transcript.edit_span(jp, md, 3.35, 4.05, "в сроки", by="claude")
+            self.assertEqual(self.texts(jp, self.place(jp, "r2")["word_ids"]), "в")
+            rep, _shown = repair()
+            self.assertEqual(rep["plans"][0]["left"], [])
+            self.assertEqual(self.texts(jp, self.place(jp, "r2")["word_ids"]), "в сроки")
+            self.assertEqual(self.place(jp, "r2")["status"], "resolved")
+
+    def test_open_place_with_new_words_left_to_human(self):
+        with record() as (jp, md, _version, _db, _rid):
+            transcript.edit_span(jp, md, 3.35, 4.05, "в сроки", by="claude", resolve=False)
+            rep, _shown = repair()
+            self.assertEqual(rep["plans"][0]["left"], [{"id": "r2", "why": LA.LEFT_WORDS_CHANGED}])
+
     def test_record_without_pack(self):
         with record(pack=False) as (jp, _md, _version, db, rid):
             questions = transcript.load(jp).get("questions")
@@ -459,12 +605,18 @@ class Repair(Case):
             self.assertEqual((self.place(jp, "r1")["word_ids"], self.place(jp, "r1")["status"]), (bound, "resolved"))
             self.assertEqual(self.human_marked(jp), marked)
 
-    def test_target_words_edited_after_migration_left(self):
+    def test_target_words_edited_after_migration(self):
+        """Слова места правили после переноса: открытое место — человеку, закрытое правкой — слова его времени."""
+        with record() as (jp, md, _version, _db, _rid):
+            transcript.edit_span(jp, md, 0.5, 1.6, "подписали договоры", by="claude", resolve=False)
+            rep, _shown = repair(apply=False)
+            self.assertEqual(rep["plans"][0]["left"], [{"id": "r1", "why": LA.LEFT_WORDS_CHANGED}])
+            self.assertEqual(list(rep["plans"][0]["fix"]), ["r2"])
         with record() as (jp, md, _version, _db, _rid):
             transcript.edit_span(jp, md, 0.5, 1.6, "подписали договоры", by="claude")
             rep, _shown = repair()
-            self.assertEqual(rep["plans"][0]["left"], [{"id": "r1", "why": LA.LEFT_WORDS_CHANGED}])
-            self.assertEqual(rep["results"][0]["fixed"], ["r2"])
+            self.assertEqual(rep["results"][0]["fixed"], ["r1", "r2"])
+            self.assertEqual(self.texts(jp, self.place(jp, "r1")["word_ids"]), "подписали договоры")
 
     def test_not_confirmed_writes_nothing(self):
         import confirm

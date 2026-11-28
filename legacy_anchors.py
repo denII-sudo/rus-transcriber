@@ -19,7 +19,10 @@
 `rt.py legacy-anchor-repair --apply`; решение владельца 28.11) — после подтверждения человека (confirm.py) и резерва
 базы, по одной ревизии на запись, автор — агент (`model`):
 - месту возвращаются слова по времени из ревизии переноса, если с переноса не менялись ни привязка места, ни сами
-  эти слова (иначе место остаётся как есть и называется в отчёте);
+  эти слова; закрытое место, чьи слова правили (правкой отрезка по времени, O265-4), получает слова его времени
+  сейчас; иначе место остаётся как есть и называется в отчёте;
+- исправленное место получает отметку REPAIRED: защита его больше не держит, и правки слов переносят привязку как
+  обычно (O265-3); цитаты свёрток сверяются с верными словами (O265-5), конспекты пересобираются;
 - ответ человека, внесённый на чужие слова, снимается по своему снимку отмены (слова и отметки — как до ответа), место
   открывается; без снимка место не трогается — его решает человек;
 - карточка открытого места в пакете получает новую редакцию по верным словам; прежний ответ человека не стирается, а
@@ -34,9 +37,12 @@ KIND_RU = {FOREIGN: "чужие слова", PARTIAL: "не все слова м
 
 # Что видит человек под карточкой после «Применить» (уточнение к исходу «не применён»). Простыми словами, без
 # внутренних имён; {text} — слова, которые звучат в это время по записи в том виде, в каком её перенесли.
-ANCHOR_MISMATCH = ("это место перенесено из старых файлов с ошибкой: карточка указывает не на те слова, что звучат "
-                   "в это время (здесь звучит «{text}»). Ответ не внесён, стенограмма не изменилась — скажите Claude, "
-                   "какие слова здесь верны")
+ANCHOR_MISMATCH = ("это место перенесено из старых файлов с ошибкой: карточка указывает не на те слова, что стоят в "
+                   "стенограмме в это время (по стенограмме здесь «{text}»). Этот ответ не внесён и слов не изменил. "
+                   "Сначала нужно исправить привязку места — скажите Claude; после этого карточка обновится, и "
+                   "ответить на неё нужно будет заново")
+# Отметка места после ремонта привязки (ставит ремонт): дальше место сверяется как обычное.
+REPAIRED = "anchor_repaired"
 
 
 def _by_id(data):
@@ -64,9 +70,7 @@ def place_mismatch(data, place):
     by_id = _by_id(data)
     if any(x not in by_id for x in ids):
         return None
-    loc = T._find_span(data, {k: v for k, v in place.items() if k != "word_ids"})
-    by_time = [] if loc is None else \
-        [w.get("word_id") for w in (data["segments"][loc[0]].get("words") or [])[loc[1]:loc[2]]]
+    by_time = _by_time(data, place)
     if set(ids) == set(by_time):
         return None
     t1, t2 = times
@@ -106,18 +110,24 @@ def card_conflicts(mismatches, data, cards):
 
     mismatches — migration_mismatches; data — нынешняя стенограмма с разбором; cards — {id: карточка или решение}.
     Ответ ложится на `word_ids` карточки, а без них — на `word_ids` места сейчас (transcript.apply_review). Отказ —
-    если эти слова не совпадают со словами по времени. Нет ID ни там, ни там — место ищется по времени, отказа нет."""
+    если эти слова не совпадают со словами по времени ни в ревизии переноса, ни в нынешних данных. Нет ID ни там, ни
+    там — место ищется по времени, отказа нет. Место с отметкой ремонта (REPAIRED) не проверяется: после ремонта его
+    слова правят как обычно, и `_relink_places` переносит привязку на слова правок (O265-3)."""
     if not mismatches:
         return {}
     places = {r.get("id"): r for r in data.get("review") or [] if isinstance(r, dict)}
     out = {}
     for aid, card in cards.items():
         found = mismatches.get(aid)
-        if found is None:
+        place = places.get(aid) or {}
+        if found is None or place.get(REPAIRED):
             continue
         card = card or {}
-        ids = card.get("word_ids") if "word_ids" in card else (places.get(aid) or {}).get("word_ids")
+        ids = card.get("word_ids") if "word_ids" in card else place.get("word_ids")
         if not ids or set(ids) == set(found["by_time"]):
+            continue
+        now = _by_time(data, place) if place else []
+        if now and set(ids) == set(now):
             continue
         out[aid] = ANCHOR_MISMATCH.format(text=found["by_time_text"] or "—")
     return out
@@ -161,10 +171,25 @@ def record_report(store, recording_id, *, texts=True):
     return {"recording_id": recording_id, "places": rows}
 
 
-def check_store(store, recording_ids=None, *, texts=True):
-    """Сводка по базе (или по названным записям). Только чтение: ничего не пишет."""
+def resolve_recordings(store, recording_ids=None):
+    """(ID записей, не найденные). None — все записи базы; иначе полный ID или его начало, подходящее к одной."""
+    known = [r[0] for r in store.db.execute("SELECT recording_id FROM recordings ORDER BY recording_id")]
     if recording_ids is None:
-        recording_ids = [r[0] for r in store.db.execute("SELECT recording_id FROM recordings ORDER BY recording_id")]
+        return known, []
+    found, not_found = [], []
+    for key in recording_ids:
+        hits = [rid for rid in known if rid == key] or [rid for rid in known if rid.startswith(key)]
+        if len(hits) == 1:
+            found.append(hits[0])
+        else:
+            not_found.append(key)
+    return found, not_found
+
+
+def check_store(store, recording_ids=None, *, texts=True):
+    """Сводка по базе (или по названным записям: полный ID или его начало). Только чтение: ничего не пишет.
+    Записи, которых нет (или начало подходит к нескольким), — в not_found: опечатка не выглядит как «расхождений нет»."""
+    recording_ids, not_found = resolve_recordings(store, recording_ids)
     migrated, records = 0, []
     for rid in recording_ids:
         report = record_report(store, rid, texts=texts)
@@ -183,7 +208,7 @@ def check_store(store, recording_ids=None, *, texts=True):
             "closed": sum(1 for row in places if row["closed"]),
             "closed_with_human_marks": sum(1 for row in places if row["closed"] and row["human_marked"]),
             "human_marked_wrong_words": sum(row["human_marked_wrong"] for row in places),
-            "records": records, "writes": False}
+            "records": records, "not_found": not_found, "writes": False}
 
 
 # ---------- ремонт (решение владельца 28.11: «пусть войдет куда-либо») ----------
@@ -255,8 +280,17 @@ def marks_only_undo(data, aid, snapshot):
     return segments
 
 
+def _by_time(data, place):
+    """ID слов, что стоят во время места в data (правило ответа: transcript._find_span без word_ids)."""
+    loc = T._find_span(data, {k: v for k, v in place.items() if k != "word_ids"})
+    return [] if loc is None else \
+        [w.get("word_id") for w in (data["segments"][loc[0]].get("words") or [])[loc[1]:loc[2]]]
+
+
 def _repaired(place, found):
-    return bool(place) and bool(found["by_time"]) and set(place.get("word_ids") or []) == set(found["by_time"])
+    # отметка ремонта — главный признак: после ремонта правки слов законно переносят привязку (_relink_places)
+    return bool(place) and (bool(place.get(REPAIRED)) or bool(found["by_time"])
+                            and set(place.get("word_ids") or []) == set(found["by_time"]))
 
 
 def repair_plan(store, recording_id):
@@ -297,11 +331,14 @@ def repair_plan(store, recording_id):
         if not wrong and ids_now != found["bound"]:
             plan["left"].append({"id": aid, "why": LEFT_RELINKED})
             continue
-        if not target:
-            plan["left"].append({"id": aid, "why": LEFT_NO_TARGET})
-            continue
-        if any(x not in words_now or words_now[x].get("w") != words_then[x].get("w") for x in target):
-            plan["left"].append({"id": aid, "why": LEFT_WORDS_CHANGED})
+        if not target or any(x not in words_now or words_now[x].get("w") != words_then[x].get("w") for x in target):
+            # O265-4: место закрыто (правкой отрезка по времени или ответом до переноса), а слова этого времени с
+            # переноса правили — верны слова, что стоят в его время сейчас; открытое место решает человек
+            now = _by_time(current["transcript"]["payload"], place)
+            if not wrong and now and not T.place_unresolved(place):
+                plan["fix"][aid] = now
+                continue
+            plan["left"].append({"id": aid, "why": LEFT_WORDS_CHANGED if target else LEFT_NO_TARGET})
             continue
         plan["fix"][aid] = list(target)
         if wrong:
@@ -371,6 +408,7 @@ def _repair_recording(store, recording_id, actor):
                 for place in data.get("review") or []:
                     if place.get("id") in fix:
                         place["word_ids"] = list(fix[place["id"]])
+                        place[REPAIRED] = True
                 T.save(data, jp, md)
                 out["fixed"] = list(fix)
             if cards:
@@ -410,7 +448,7 @@ def _totals(plans):
 def confirmation_lines(totals, backup_dir):
     """Что увидит человек в окне подтверждения: словами программы, без слов стенограмм."""
     return [f"Записей из переноса старых файлов с ошибочными местами: {totals['recordings']}.",
-            f"Местам вернуть слова, которые звучат в их время: {totals['fix']}.",
+            f"Местам вернуть слова, которые стоят в стенограмме в их время: {totals['fix']}.",
             f"Из них снять ответ человека, внесённый на чужие слова, и открыть место: {totals['reopen']} "
             "(ответ не стирается — он останется в истории карточки, ответить нужно заново).",
             f"Карточек с новой редакцией по верным словам: {totals['cards']}.",
@@ -428,14 +466,12 @@ def repair_store(recording_ids=None, *, apply=False, approve=None, actor="model"
     from datetime import datetime, timezone
     store = recordings.open_store(readonly=not apply)
     try:
-        if recording_ids is None:
-            recording_ids = [r[0] for r in store.db.execute(
-                "SELECT recording_id FROM recordings ORDER BY recording_id")]
-        plans =[p for p in (repair_plan(store, rid) for rid in recording_ids) if p is not None]
+        recording_ids, not_found = resolve_recordings(store, recording_ids)
+        plans = [p for p in (repair_plan(store, rid) for rid in recording_ids) if p is not None]
         plans = [p for p in plans if p["fix"] or p["left"] or p["done"]]
         totals = _totals(plans)
-        report = {"apply": bool(apply), "totals": totals, "plans": plans}
-        if not apply or not totals["fix"]:
+        report = {"apply": bool(apply), "totals": totals, "plans": plans, "not_found": not_found}
+        if not apply or not totals["fix"] or not_found:
             return report
         folder = recordings.review_events_backup_dir(store)
         args = {"recordings": sorted(p["recording_id"] for p in plans if p["fix"]),
