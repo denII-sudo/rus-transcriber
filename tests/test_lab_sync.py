@@ -77,12 +77,37 @@ class InternalNamesTest(unittest.TestCase):
 
     USED = {"words": ["_ops", "SAME", "norm_word", "combine_hypotheses", "third_text", "mark_alt"],
             "hypstore": ["_run_files"],
-            "storage": ["open_snapshot_readonly", "_connect", "_readonly_store"],
+            "storage": ["open_snapshot_readonly"],
             "worker": ["_third_same_model"]}
 
-    def test_names_exist(self):
+    # Именованное исключение (решение Архитектора разработки, 29.11.2026): lab_sandbox._open_source_immutable
+    # открывает базу-источник только immutable=1 через два внутренних имени storage, потому что открытой
+    # функции снимка без побочных файлов пока нет (open_snapshot_readonly при -wal/-shm рядом выбирает mode=ro
+    # и меняет -shm рядом с оригиналом — находка T273-1). Задача: «открытая функция снимка в №275»
+    # (denII-sudo/rus-transcriber, линия БД, db2); после неё лаборатория заменит вызов отдельным малым PR
+    # и уберёт это исключение.
+    TEMPORARY_STORAGE = {"_connect": "соединение SQLite с режимом ro&immutable=1 без повторной проверки -wal/-shm",
+                         "_readonly_store": "штатная проверка схемы и query_only для этого соединения"}
+
+    def test_temporary_storage_exception(self):
+        """Исключение названо явно и действует только для этих двух имён и одного места в lab/."""
+        import re
+        text = (LAB / "lab_sandbox.py").read_text(encoding="utf-8")
+        used = set(re.findall(r"storage\.(_[a-z_]+)\(", text))
+        self.assertEqual(used, set(self.TEMPORARY_STORAGE), "внутренние вызовы storage в lab_sandbox.py")
+        self.assertIn("временно, до открытой функции storage (№275)", text)
+        for path in LAB.glob("*.py"):
+            if path.name != "lab_sandbox.py":
+                self.assertNotRegex(path.read_text(encoding="utf-8"), r"storage\"?\)?\._[a-z]",
+                                    f"{path.name}: внутренние имена storage вне исключения")
+        self.test_names_exist(extra={"storage": list(self.TEMPORARY_STORAGE)})
+
+    def test_names_exist(self, extra=None):
         import ast
-        for module, names in self.USED.items():
+        used = {k: list(v) for k, v in self.USED.items()}
+        for module, names in (extra or {}).items():
+            used.setdefault(module, []).extend(names)
+        for module, names in used.items():
             tree = ast.parse((ROOT / f"{module}.py").read_text(encoding="utf-8"))
             defined = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
             defined |= {t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets
@@ -157,6 +182,72 @@ class CopyRacesTest(unittest.TestCase):
         self.assertTrue(done, "гонка разыграна")
         self.assertEqual(method, "bytes")
         self.assertEqual(self.copy_has_late(), "поздняя")
+
+    def late_rows(self, store):
+        return [r[0] for r in store.db.execute("SELECT x FROM lab_late ORDER BY rowid")]
+
+    def test_a_immutable_misses_nonempty_wal_and_copy_rereads(self):
+        """Пункт a: immutable=1 не видит содержимое непустого -wal; copy_database возвращает его побайтным путём."""
+        self.write_late("в журнале")
+        self.assertGreater(self.src.with_name(self.src.name + "-wal").stat().st_size, 0)
+        store = lab_sandbox._open_source_immutable(self.storage, self.src)
+        try:
+            names = {r[0] for r in store.db.execute("SELECT name FROM sqlite_master")}
+        finally:
+            store.close()
+        self.assertNotIn("lab_late", names, "immutable=1 читает только основной файл: журнал теряется")
+        _, method = lab_sandbox.copy_database(self.src, self.dest, self.staging)
+        self.assertEqual(method, "bytes")
+        self.assertEqual(self.copy_has_late(), "в журнале")
+
+    def test_a_wal_written_during_immutable_backup_is_recopied(self):
+        """Пункт a: писатель подтвердил запись в -wal, пока шла копия immutable — копия переделана и полна."""
+        real_open = lab_sandbox._open_source_immutable
+
+        def open_then_write(storage, path):
+            store = real_open(storage, path)
+            self.write_late("во время копии")
+            return store
+        with mock.patch.object(lab_sandbox, "_open_source_immutable", open_then_write):
+            _, method = lab_sandbox.copy_database(self.src, self.dest, self.staging)
+        self.assertEqual(method, "bytes")
+        self.assertEqual(self.copy_has_late(), "во время копии")
+
+    def test_b_nonempty_wal_copy_is_complete(self):
+        """Пункт b: при непустом -wal (много страниц) копия содержит все подтверждённые строки."""
+        self.write_late("0")
+        w = self.writers[0]
+        w.db.executemany("INSERT INTO lab_late VALUES (?)", [(str(i) + "x" * 500,) for i in range(1, 3000)])
+        w.db.commit()
+        expected = [r[0] for r in w.db.execute("SELECT x FROM lab_late ORDER BY rowid")]
+        self.assertGreater(self.src.with_name(self.src.name + "-wal").stat().st_size, 1_000_000)
+        _, method = lab_sandbox.copy_database(self.src, self.dest, self.staging)
+        self.assertEqual(method, "bytes")
+        store = self.storage.open_snapshot_readonly(self.dest)
+        try:
+            self.assertEqual(self.late_rows(store), expected)
+            self.assertEqual(store.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        finally:
+            store.close()
+
+    def test_b_constant_writer_is_refused_not_silently_partial(self):
+        """Пункт b: писатель меняет журнал на каждом чтении — отказ с просьбой закрыть программу, копии нет."""
+        self.write_late("0")
+        w, real_read, n = self.writers[0], lab_sandbox._read_stable, []
+
+        def read_then_write(path, *a, **k):
+            out = real_read(path, *a, **k)
+            if path.name.endswith("-wal"):
+                n.append(1)
+                w.db.execute("INSERT INTO lab_late VALUES (?)", (str(len(n)),))
+                w.db.commit()
+            return out
+        with mock.patch.object(lab_sandbox, "_read_stable", read_then_write), \
+                mock.patch.object(lab_sandbox.time, "sleep", lambda s: None):
+            with self.assertRaises(lab_sandbox.SandboxError):
+                lab_sandbox.copy_database(self.src, self.dest, self.staging)
+        self.assertFalse(self.dest.exists(), "неполной копии нет")
+        self.assertFalse(self.staging.exists())
 
 
 if __name__ == "__main__":

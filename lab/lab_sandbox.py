@@ -395,8 +395,9 @@ def _open_source_immutable(storage, path):
     а оно меняет или создаёт -shm рядом с оригиналом. Если программа создаст служебные файлы между проверкой
     в copy_database и этой проверкой, запись рядом с оригиналом уже случилась бы (T273-1, воспроизведено на
     синтетике 29.11.2026). immutable=1 рядом ничего не пишет и не создаёт; несогласованное чтение ловит
-    проверка после копирования. Схема проверяется штатно (_readonly_store). Внутренние имена storage
-    сторожит tests/test_lab_sync.py."""
+    проверка после копирования. Схема проверяется штатно (_readonly_store).
+    Именованное исключение — tests/test_lab_sync.py, InternalNamesTest.TEMPORARY_STORAGE."""
+    # временно, до открытой функции storage (№275): два внутренних имени storage — _connect и _readonly_store
     return storage._readonly_store(storage._connect(path, "ro&immutable=1"))
 
 
