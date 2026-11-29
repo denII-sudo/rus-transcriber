@@ -109,6 +109,26 @@ class MirrorTests(unittest.TestCase):
         self.assertIn("last_success", self.mirror_status())
         self.assertEqual(self.launch(local(date(2030, 3, 4), 15, 0))["mirror"], "current")
 
+    def test_held_staging_on_the_other_disk_is_not_a_failure(self):
+        """Б29-1: копия на другом диске опубликована, временное имя не удалилось (держит другая программа) — копия
+        удалась; второе имя убирает следующий проход."""
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if autobackup.INCOMPLETE_RE.match(path.name):
+                raise PermissionError(32, "держит другая программа")
+            return real(path, *args, **kwargs)
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        with mock.patch.object(Path, "unlink", unlink):
+            result = self.launch(local(monday, 12, 0))
+        self.assertEqual((result["state"], result["mirror"]), ("added", "added"), result)
+        self.assertEqual(len([p for p in self.mirror.iterdir() if autobackup.INCOMPLETE_RE.match(p.name)]), 1)
+        self.launch(local(monday + timedelta(days=1), 12, 0))
+        self.assertFalse([p for p in self.mirror.iterdir() if autobackup.INCOMPLETE_RE.match(p.name)])
+        self.assertFalse([p for p in self.main.parent.joinpath("db-backups", "auto").iterdir()
+                          if autobackup.INCOMPLETE_RE.match(p.name)])
+
     def test_copy_after_restore_of_an_older_copy_is_mirrored(self):
         """p: копия после восстановления не самой свежей копии — самая свежая и на другом диске, прежние целы."""
         monday = date(2030, 3, 4)
