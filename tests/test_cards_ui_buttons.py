@@ -169,6 +169,111 @@ class ApplyAndPreview(Base):
             self.assertTrue(got["guard"].startswith(review_pack.SOURCE_UNAVAILABLE), got)
 
 
+class SourceCheckTexts(Base):
+    """Э292-1 (решение владельца 30.11.2026 «1а: честная причина»): карточку, которую не сверить с нынешними словами
+    места (версии стенограммы нет в базе или снимок повреждён), ответ так же не вносит, но отказ не говорит, что
+    слова изменились, и не утверждает, что карточку собрала прежняя версия программы."""
+
+    def assert_honest(self, *texts):
+        for text in texts:
+            self.assertNotIn("изменились", text)
+            self.assertNotIn("прежняя версия", text)
+
+    def test_stale_card_refusal_everywhere(self):
+        import json
+        with files("sqlite", qs=only("r4")) as (jp, md, version):
+            stale(jp)
+            guard = review_pack.answer_guard(jp, md, "r4", {"kind": "free", "text": "тот"})
+            self.press(jp, version, REPLACE, "r4")
+            row = self.outcomes(self.apply(jp, md))["r4"]
+            self.assertEqual(row["outcome"], "apply_conflict")
+            self.assertEqual(row["why"], review_pack.SOURCE_CONFLICT_WHY)
+            self.assertEqual(row["detail"], guard)
+            self.assertTrue(guard.startswith(review_pack.SOURCE_UNAVAILABLE), guard)
+            self.assertEqual(review_pack.answers_state(jp)["outcome_details"]["r4"]["cause"],
+                             review_pack.SOURCE_UNAVAILABLE_CAUSE)
+            local = review_pack.answer_states(jp)["r4"]
+            self.assertEqual((local["state"], local["why"]), ("apply_conflict", review_pack.SOURCE_CONFLICT_WHY))
+            self.assertEqual(review_pack.answer_states(jp, outcome_details=False)["r4"]["why"],
+                             review_pack.SOURCE_CONFLICT_WHY)
+            review_pack.cloud_bundle(jp)
+            cloud = json.loads((review_pack.pack_dir(jp) / "cloud" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(cloud["answer_states"]["r4"]["why"], review_pack.SOURCE_CONFLICT_WHY)
+            self.assertNotIn("detail", cloud["answer_states"]["r4"])        # уточнения в облако не уходят
+            self.assert_honest(guard, row["why"], row["detail"], local["why"], local["detail"])
+
+    def test_corrupted_snapshot_of_existing_revision(self):
+        """Версия есть, снимок не читается (source_snapshot -> None): тот же текст, без «прежняя версия»."""
+        with files("sqlite", qs=only("r4")) as (jp, md, version):
+            self.press(jp, version, REPLACE, "r4")
+            with mock.patch.object(review_pack, "source_snapshot", return_value=None):
+                guard = review_pack.answer_guard(jp, md, "r4", {"kind": "free", "text": "тот"})
+                row = self.outcomes(self.apply(jp, md))["r4"]
+            self.assertEqual((row["outcome"], row["why"]), ("apply_conflict", review_pack.SOURCE_CONFLICT_WHY))
+            self.assertTrue(row["detail"].startswith(review_pack.SOURCE_UNAVAILABLE), row)
+            self.assertFalse(review_pack.card_conditions(jp)["r4"]["cannot_apply"])   # версия в базе есть
+            # кода причины хватает и без уточнений (облако)
+            self.assertEqual(review_pack.answer_states(jp, outcome_details=False)["r4"]["why"],
+                             review_pack.SOURCE_CONFLICT_WHY)
+            self.assert_honest(guard, row["why"], row["detail"])
+
+
+class SourceCheckStates(unittest.TestCase):
+    """Э292-1: первая строка отказа и показ записанных уточнений (answer_states_of) без «Применить»."""
+    ANSWER = {"id": "r1", "option": 0, "ts": "2026-11-26T10:00:00", "source": "local"}
+    MAN = {"items": [{"id": "r1"}]}
+    STEP = ". " + review_pack.NEXT_STEP_OPEN
+
+    def store(self, detail=None, **extra):
+        answer = self.ANSWER
+        out = {"answers": {"r1": answer},
+               "application_events": [{"id": "r1", "answer_ts": answer["ts"], "answer_source": answer["source"],
+                                       "outcome": "apply_conflict"}]}
+        if detail is not None:
+            out["outcome_details"] = {"r1": dict({"ts": answer["ts"], "source": answer["source"], "detail": detail},
+                                                 **extra)}
+        return out
+
+    def test_real_word_change_keeps_its_text(self):
+        row = review_pack.answer_states_of(self.store(detail=[review_pack.WORDS_CHANGED + self.STEP]), self.MAN)["r1"]
+        self.assertEqual((row["state"], row["why"]), ("apply_conflict", review_pack.OUTCOME_REASONS["apply_conflict"]))
+        self.assertEqual(review_pack.outcome_why("apply_conflict", [review_pack.WORDS_CHANGED + self.STEP]),
+                         review_pack.OUTCOME_REASONS["apply_conflict"])
+
+    def test_old_false_text_replaced_on_display(self):
+        """Решение владельца 30.11.2026 «Заменить при показе»: прежний текст с шагом — новый текст с тем же шагом;
+        запись не переписывается."""
+        store = self.store(detail=[review_pack.PREV_SOURCE_UNAVAILABLE + self.STEP])
+        row = review_pack.answer_states_of(store, self.MAN)["r1"]
+        self.assertEqual(row["detail"], review_pack.SOURCE_UNAVAILABLE + self.STEP)
+        self.assertEqual(row["why"], review_pack.SOURCE_CONFLICT_WHY)
+        self.assertEqual(store["outcome_details"]["r1"]["detail"], [review_pack.PREV_SOURCE_UNAVAILABLE + self.STEP])
+
+    def test_old_texts_with_step_hidden_under_skip(self):
+        skip = {"id": "r1", "kind": "skip", "ts": "2026-11-26T10:00:00", "source": "local"}
+        for old in (review_pack.PREV_SOURCE_UNAVAILABLE, "недоступна исходная ревизия карточки",
+                    "слова карточки изменились или недоступна исходная ревизия"):
+            store = {"answers": {"r1": skip},
+                     "outcome_details": {"r1": {"ts": skip["ts"], "source": "local", "detail": [old + self.STEP]}}}
+            row = review_pack.answer_states_of(store, self.MAN)["r1"]
+            self.assertEqual(row["state"], "skipped")
+            self.assertNotIn("detail", row, old)
+
+    def test_cloud_without_details(self):
+        """Облако (outcome_details=False): код причины или карточка без версии в базе (stale) — новая строка;
+        ни того, ни другого — общая строка."""
+        coded = self.store(detail=[review_pack.SOURCE_UNAVAILABLE + self.STEP],
+                           cause=review_pack.SOURCE_UNAVAILABLE_CAUSE)
+        self.assertEqual(review_pack.answer_states_of(coded, self.MAN, outcome_details=False)["r1"]["why"],
+                         review_pack.SOURCE_CONFLICT_WHY)
+        old = self.store(detail=[review_pack.PREV_SOURCE_UNAVAILABLE + self.STEP])
+        row = review_pack.answer_states_of(old, self.MAN, outcome_details=False, stale={"r1"})["r1"]
+        self.assertEqual(row["why"], review_pack.SOURCE_CONFLICT_WHY)
+        self.assertNotIn("detail", row)
+        self.assertEqual(review_pack.answer_states_of(self.store(), self.MAN, outcome_details=False)["r1"]["why"],
+                         review_pack.OUTCOME_REASONS["apply_conflict"])
+
+
 class Texts(unittest.TestCase):
     ANSWER = {"id": "r1", "option": 0, "ts": "2026-11-26T10:00:00", "source": "local"}
 
@@ -205,7 +310,7 @@ class Texts(unittest.TestCase):
 
     def test_texts_have_no_technical_words(self):
         """КН-9: тексты для человека без «ревизии», «снимка», «интервала», «пакета»."""
-        texts = [review_pack.OUTCOME_REASONS[k] for k in ("applied_open", "already_decided", "apply_conflict",
+        texts = [review_pack.SOURCE_CONFLICT_WHY] + [review_pack.OUTCOME_REASONS[k] for k in ("applied_open", "already_decided", "apply_conflict",
                                                           "undo_conflict", "source_conflict", "listen_mismatch",
                                                           "left_for_human")]
         texts += [review_pack.UNDO_UNAVAILABLE, review_pack.UNDO_LEGACY, review_pack.SOURCE_UNAVAILABLE,
@@ -365,6 +470,20 @@ class Page(unittest.TestCase):
           man.answer_states = st("applied_check");
           if (acts() !== "confirm,edit") throw Error(acts());
         ''')
+
+    def test_source_check_texts(self):
+        """Э292-1: вид 9.3 и заголовок отказа по карточке, которую не сверить, — без «слова изменились»."""
+        self.run_page(r'''
+          if (STALE_WHY !== "Программа не может сверить эту карточку с нынешними словами места.") throw Error(STALE_WHY);
+          const it = {id: "r1", options: [{label: "x"}]}, a = {id: "r1", option: 0, ts: "t", source: "local"};
+          const st = (why) => ({r1: {state: "apply_conflict", why, ts: "t", source: "local"}});
+          man = {items: [it], answer_states: st(SOURCE_WHY)};
+          if (cardStatus(it, a) !== "не применён — карточку не сверить") throw Error(cardStatus(it, a));
+          man.answer_states = st("не применён: слова этого места изменились после того, как собрали карточку, или их уже исправила другая правка");
+          if (cardStatus(it, a) !== "не применён — слова изменились") throw Error(cardStatus(it, a));
+        ''')
+        html = (six.PROJECT / "cards.html").read_text(encoding="utf-8")
+        self.assertIn(f'const SOURCE_WHY = "{review_pack.SOURCE_CONFLICT_WHY}"', html)
 
     def test_disabled_button_style(self):
         """КН-12: неактивная кнопка бледнее и без подсветки при наведении."""
