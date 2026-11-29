@@ -72,6 +72,23 @@ def _with_confirmed_source(ctx, group, V):
     return w
 
 
+def _guest_places(g, run, guest_start, label):
+    """Кому приписаны слова гостя и что видит человек (T298-1): если программа отдала их Анне или Борису, то это её
+    приписывание, а не подтверждённый автор — место «voice» на этих словах открыто для человека. Падает, если места нет."""
+    import voicekit as V
+    own = [s for s in V.load(run.jp).get("segments", []) if s["start"] >= guest_start - 0.01
+           and s.get("label") == label]
+    rows = [it for it in V.load(run.jp).get("review") or []
+            if "voice" in (it.get("reasons") or []) and float(it.get("t2", it.get("t", 0))) >= guest_start - 0.01]
+    if own:
+        g.line(f"слова гостя — под своей меткой «{own[0]['speaker']}»; мест voice на них: {len(rows)}")
+        return
+    if not rows or any(it.get("status", "open") != "open" for it in rows):
+        raise AssertionError("слова гостя отданы известному имени, а места voice на них нет или оно закрыто")
+    g.line(f"слова гостя отданы известному имени — это ТЕКУЩЕЕ ПРИПИСЫВАНИЕ программы, автор не подтверждён: "
+           f"места voice на них открыты для человека ({len(rows)}, ждут решения)")
+
+
 def _next_recording(w, name):
     import voicekit as V
     T = V.Turn
@@ -100,6 +117,7 @@ def s02_inside():
             _match(g, run)
             g.line("границы числа голосов, переданные разметке: " + kit.dump(run.diarize))
             g.line(f"voices.json изменён: {w.changed(before)}")
+            _guest_places(g, run, 16.5, "Спикер 3")
             kit.places(g, run.jp)
         w2 = V.World(ctx, "g2")
         w2.vocab({"Анна": "f", "Борис": "m"})
@@ -135,7 +153,7 @@ def s08_inside():
         run = w.run(rec, "--names", "Анна,Борис,Вера", "--group", w.group)
         shown = []
 
-        def rename(names, human):
+        def rename(names, human, target):
             """`rename_speakers` (инструмент MCP) с окном подтверждения: `human` — что нажмёт человек (тестовый
             исполнитель песочницы); -> (ответ программы без путей, текст окна)."""
             def ask(text, timeout):
@@ -144,7 +162,7 @@ def s08_inside():
             shown.clear()
             with mock.patch.object(confirm, "dialog_available", return_value=True), \
                     mock.patch.object(confirm, "ask_dialog", ask):
-                out = asyncio.run(server.rename_speakers(run.job, names))
+                out = asyncio.run(server.rename_speakers(target.job, names))
             try:
                 out = json.loads(out)
                 out.pop("markdown", None)
@@ -156,18 +174,26 @@ def s08_inside():
         _lines(g, run)
         _names_state(g, run)
 
-        steps = [("2. Человек в окне нажал «Нет»", {"Спикер 3": "Вера"}, False),
-                 ("3. Подтверждена одна метка: «Спикер 3» → Вера", {"Спикер 3": "Вера"}, True),
-                 ("4. Исправлено уже данное имя: «Борис» → «Борис П.»", {"Борис": "Борис П."}, True),
-                 ("5. Метки, которой нет в записи: «Спикер 9» → Вера", {"Спикер 9": "Вера"}, True)]
-        for title, names, human in steps:
+        ghost = w.run(w.recording("ghost", [T(0.5, 8.0, "Анна", "SPEAKER_00"), T(8.5, 16.0, "Борис", "SPEAKER_01")]),
+                      "--names", "Анна,Борис", "--group", w.group)
+        steps = [("2. Человек в окне нажал «Нет»", {"Спикер 3": "Вера"}, False, run),
+                 ("3. Подтверждена одна метка: «Спикер 3» → Вера (имена Анны и Бориса человек не трогал)",
+                  {"Спикер 3": "Вера"}, True, run),
+                 ("4. Исправлено уже данное имя: «Борис» → «Борис П.»", {"Борис": "Борис П."}, True, run),
+                 ("5. Другая, ещё не подтверждённая запись: подпись метки, которой в ней нет («Спикер 9» → Вера)",
+                  {"Спикер 9": "Вера"}, True, ghost)]
+        g.section("1б. Вторая запись, имена по профилю, человек их не подтверждал")
+        _lines(g, ghost)
+        _names_state(g, ghost)
+        for title, names, human, target in steps:
+            run_ = target
             g.section(title)
-            out, window = rename(names, human)
+            out, window = rename(names, human, run_)
             g.line("окно показало:")
             for line in window.splitlines():
                 g.line(f"   {line}")
             g.line("ответ программы: " + (kit.dump(out) if not isinstance(out, str) else out))
-            _names_state(g, run)
+            _names_state(g, run_)
         g.section("6. Записано в confirmations.log (без времени)")
         for line in confirm.LOG.read_text(encoding="utf-8").splitlines():
             row = json.loads(line)
@@ -182,7 +208,7 @@ def s08_inside():
 def s10_inside():
     import voicekit as V
     T = V.Turn
-    g = Golden("S10", "Обучение профиля: берутся только подтверждённые метки; автопополнение из записи", human=True)
+    g = Golden("S10", "Обучение профиля: подтверждённые записи идут в профиль, неподтверждённые (в том числе с именами по профилю) — нет", human=True)
     g.roots.append(sandboxed.root())
     ctx = kit.Ctx("s10")
     try:
@@ -216,6 +242,17 @@ def s10_inside():
         before = w.snapshot()
         five = w.run(_next_recording(w, "five"), "--names", "Анна,Борис,Вера", "--group", "g")
         _learning(g, w, five, before)
+
+        g.section("5. Имена присвоены профилем автоматически, человек их не подтверждал — запись в профиль не идёт")
+        six = w.recording("six", [T(0.5, 14.0, "Анна", "SPEAKER_00"), T(14.5, 28.0, "Борис", "SPEAKER_01")])
+        run6 = w.run(six, "--names", "Анна,Борис,Вера", "--group", "g")
+        _lines(g, run6)
+        _names_state(g, run6)
+        before = w.snapshot()
+        seven = w.run(_next_recording(w, "seven"), "--names", "Анна,Борис,Вера", "--group", "g")
+        _learning(g, w, seven, before)
+        g.line("запись six учтена в профиле: "
+               + ("да" if "six.transcript.json" in (seven.quality.get("learned_from") or []) else "нет"))
         return g.text()
     finally:
         ctx.close()
