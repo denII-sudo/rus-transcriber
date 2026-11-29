@@ -972,7 +972,8 @@ audio{width:100%;height:36px}
     const sig = JSON.stringify(man.version) + JSON.stringify(man.pack_rev || 0) + JSON.stringify(man.transcript_mark || null) +
       JSON.stringify(Object.entries(answers).map(([id, a]) => [id, a && a.ts, stateOf({id}, a)]));
     if (sig === planSig) return;
-    planSig = sig; $("plan-list").hidden = true; clearTimeout(planTimer); planTimer = setTimeout(showPlan, 300);
+    // T257b-3: номер растёт и при откладывании — ответ запроса, начатого до изменения, отбрасывается
+    planSig = sig; planSeq++; $("plan-list").hidden = true; clearTimeout(planTimer); planTimer = setTimeout(showPlan, 300);
   }
   const placeReasons = (it) => (it.reasons || []).map(k => REASONS[k]).filter(Boolean).join(", ");
   function goToCard(id, edit) {
@@ -1022,19 +1023,20 @@ audio{width:100%;height:36px}
     else if (row.group === "blocked" && row.why) line("warn", `Не впишется: ${row.why}.`);
     return el;
   }
+  // T257b-2: -> посчитан ли список сейчас (у страницы без списка — облако — true); сбой — false
   async function refreshPlanNow() {
-    if (!LOCAL || !api || !api.plan) return;
+    if (!LOCAL || !api || !api.plan) return true;
     clearTimeout(planTimer);
-    try { answers = await api.load(); } catch (e) { /* список посчитается по прежним ответам */ }
-    await showPlan();
+    try { answers = await api.load(); } catch (e) { $("plan-list").hidden = true; return false; }
+    return await showPlan();
   }
   async function showPlan() {
     const box = $("plan-list"), seq = ++planSeq;
     let plan;
-    try { plan = await api.plan(); } catch (e) { if (seq === planSeq) box.hidden = true; return; }
-    if (seq !== planSeq) return;
+    try { plan = await api.plan(); } catch (e) { if (seq === planSeq) box.hidden = true; return false; }
+    if (seq !== planSeq) return false;
     const rows = plan.rows || [];
-    if (!rows.length) { box.hidden = true; box.replaceChildren(); return; }
+    if (!rows.length) { box.hidden = true; box.replaceChildren(); return true; }
     const by = (g) => rows.filter(r => g.includes(r.group));
     const groups = [["Изменится", by(["change"])], ["Останется как было", by(["keep"])], ["Не впишется", by(["refresh", "blocked"])]];
     const h = document.createElement("h2");
@@ -1046,6 +1048,7 @@ audio{width:100%;height:36px}
       rs.forEach(r => { const el = planRow(r); if (el) out.push(el); });
     }
     box.replaceChildren(...out); box.hidden = false;
+    return true;
   }
 
   function header() {
@@ -1065,8 +1068,10 @@ audio{width:100%;height:36px}
   $("f-all").onclick = () => { showAll = true; $("f-all").setAttribute("aria-pressed", "true"); $("f-open").setAttribute("aria-pressed", "false"); render(); };
   $("apply").onclick = async () => {
     // T257-5: подтверждение — по списку, посчитанному сейчас, а не по показанному раньше (функция — у списка)
-    if (typeof refreshPlanNow === "function") await refreshPlanNow();
-    if (!confirm("Применить сохранённые ответы к стенограмме? Ответ, который внести не получится, останется на карточке с причиной и следующим шагом.")) return;
+    // T257b-2: список не посчитался — подтверждение говорит, что списка нет
+    const planned = typeof refreshPlanNow === "function" ? await refreshPlanNow() : true;
+    if (!confirm((planned ? "Применить" : "Не удалось посчитать, что изменится: списка перед «Применить» нет. Всё равно применить") +
+                 " сохранённые ответы к стенограмме? Ответ, который внести не получится, останется на карточке с причиной и следующим шагом.")) return;
     const box = $("apply-report"); box.hidden = false; box.textContent = "Применяю…"; $("apply").disabled = true;
     try { const rep = await api.apply(); const lines = reportLines(rep, man.items);
       box.style.whiteSpace = "pre-line";

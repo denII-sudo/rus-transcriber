@@ -176,6 +176,23 @@ def _context(data, item, center):
     return {"before": " ".join(before), "center": center, "after": " ".join(after)}
 
 
+def _words(data, place):
+    return " ".join(w.get("w", "") for w in P._place_words(data, place))
+
+
+def _free_dry(json_path, markdown, aid, answer, restored, store, man, in_store):
+    """Свободный ответ без записи: на нынешней стенограмме или (restored, T257b-1) — на месте после снятия
+    прежнего ответа. Восстановленный текст подставляется черновиком ответов (recordings.answer_draft): его же
+    читают transcript.load и пакет; в файловом режиме — состояние пакета из файлов в том же виде."""
+    if restored is None:
+        return P.apply_free(json_path, markdown, {aid: answer}, dry_run=True)
+    import recordings
+    state = recordings.read_review_pack_state(json_path) if in_store else \
+        {**store, "manifest": man, "version": store.get("version", 0)}
+    with recordings.answer_draft(json_path, restored, state, {}):
+        return P.apply_free(json_path, markdown, {aid: answer}, dry_run=True)
+
+
 def apply_plan(json_path, markdown):
     """Н-9, PR В (эскиз 7, слово владельца 28.11): список перед «Применить» — что изменится, что останется как
     было, что не впишется. Без записи; те же проверки, что у «Применить» и предпросмотра (answer_guard,
@@ -192,6 +209,14 @@ def apply_plan(json_path, markdown):
     free = P.free_answers(json_path)
     decisions, drep = P.decisions(json_path)
     retry = {d.get("id") for d in decisions} | set(free)
+    replace = set(drep.get("replace") or [])
+    numbers = {it.get("id"): n for n, it in enumerate(man.get("items") or [], 1)}
+    # T257b-4: решения нет не по выбору человека, а по отказу проверки decisions — та же причина, что даст «Применить»
+    refused = {aid: (drep.get("source_conflict_why") or {}).get(aid) or drep.get("source_conflict")
+               or P.OUTCOME_REASONS["source_conflict"] for aid in drep.get("source_conflict_ids") or []}
+    refused.update({aid: P.OUTCOME_REASONS["not_heard"] for aid in drep.get("not_heard") or []})
+    refused.update({u.get("id"): u.get("why") or P.OUTCOME_REASONS["undo_conflict"]
+                    for u in drep.get("undo_conflicts") or [] if u.get("id")})
 
     def listed(aid):
         state = (states.get(aid) or {}).get("state")
@@ -220,6 +245,9 @@ def apply_plan(json_path, markdown):
             rows.append({**row, "group": "keep", "kind": "skip"})
             continue
         guard = P.answer_guard(json_path, markdown, aid, answer) if answer.get("kind") != "revert" else None
+        if not guard and aid in replace and in_store and answer.get("kind") == "free" and P.free_outside_card(
+                json_path, markdown, items[aid], places.get(aid) or {}, data, aid, answer, replacing=True):
+            guard = P.FREE_OUTSIDE              # T257b-1: как в «Применить» — замена проверяется до снятия прежнего
         if guard:
             renew = False
             if guard != P.FREE_OUTSIDE and aid in places and in_store:   # будет ли новая редакция (append_cards)
@@ -232,18 +260,34 @@ def apply_plan(json_path, markdown):
         if aid in partners:
             rows.append({**row, "group": "blocked", "partners": sorted(partners[aid])})
             continue
+        view, spot, undone = data, place, None
+        if aid in replace:
+            # T257b-1: «Применить» сначала снимает прежний ответ по снимку, новый вносит в восстановленное место
+            undone = T.undo_preview(json_path, aid, (store.get("undo_snapshots") or {}).get(aid))
+            if not undone.get("reverted"):
+                rows.append({**row, "group": "blocked", "why": P.REPLACE_REFUSED.format(n=numbers.get(aid, "?"))})
+                continue
+            view = {**data, "segments": undone["segments"], "review": undone["review"]}
+            spot = next((r for r in undone["review"] if r.get("id") == aid), place)
         if aid in free:
-            dry = P.apply_free(json_path, markdown, {aid: free[aid]}, dry_run=True)
+            dry = _free_dry(json_path, markdown, aid, free[aid], view if undone else None, store, man, in_store)
             human = [h["why"] for h in dry.get("left_to_human") or [] if h.get("id") == aid]
-            if human or dry.get("not_found"):        # программа не впишет ответ сама: место останется человеку
-                rows.append({**row, "group": "blocked",
-                             "why": human[0] if human else "слова этой карточки не найдены в нынешнем тексте"})
+            failed = bool(human or dry.get("not_found") or (undone and aid not in (dry.get("successful_ids") or [])))
+            if failed and undone and not in_store:
+                # файловый режим: снятый прежний ответ назад не возвращается — в тексте будет восстановленное место
+                rows.append({**row, "group": "change", "was_now": f"{_words(data, place)} → {_words(view, spot)}",
+                             "context": _context(view, spot, _words(view, spot))})
+                continue
+            if failed:                                # программа не впишет ответ сама: место останется человеку
+                rows.append({**row, "group": "blocked", "why": human[0] if human else
+                             "слова этой карточки не найдены в нынешнем тексте" if dry.get("not_found") else
+                             P.OUTCOME_REASONS["not_applied"]})
                 continue
             one = (dry.get("cards") or [{}])[0]
             was_now = one.get("was_now") or ""
             center = was_now.split(" → ", 1)[1] if " → " in was_now else free[aid].get("text", "")
             rows.append({**row, "group": "change", "was_now": was_now, "warnings": one.get("warnings") or [],
-                         "context": _context(data, place, center)})
+                         "context": _context(view, spot, center)})
             continue
         decision = next((d for d in decisions if d.get("id") == aid), None)
         if decision is None and aid in drep.get("pending_new", []):
@@ -265,11 +309,14 @@ def apply_plan(json_path, markdown):
             rows.append({**row, "group": "change", "was_now": f"{was} → {now}",
                          "context": _context(after, back, now)})
             continue
+        if decision is None and aid in refused:     # T257b-4: выбор человека не принят — не «оставили прежнее»
+            rows.append({**row, "group": "blocked", "why": refused[aid]})
+            continue
         if decision is None:                      # ответ не меняет стенограмму (отрицание, «оставить как есть»)
             rows.append({**row, "group": "keep", "kind": "kept"})
             continue
-        center = decision.get("text") or " ".join(w.get("w", "") for w in P._place_words(data, place))
-        rows.append({**row, "group": "change", "context": _context(data, place, center)})
+        center = decision.get("text") or _words(view, spot)
+        rows.append({**row, "group": "change", "context": _context(view, spot, center)})
     return {"rows": rows}
 
 

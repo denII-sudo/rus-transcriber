@@ -367,16 +367,130 @@ class T257PageTests(unittest.TestCase):
         """T257-5: подпись списка учитывает стенограмму; прежний список скрыт на время подсчёта; запоздавший
         ответ отброшен; перед «Применить» список считается заново."""
         import review_page
-        for needle in ("JSON.stringify(man.transcript_mark || null)", 'planSig = sig; $("plan-list").hidden = true',
-                       "if (seq !== planSeq) return;", "man.transcript_mark = s.transcript_mark"):
+        for needle in ("JSON.stringify(man.transcript_mark || null)", 'planSig = sig; planSeq++; $("plan-list").hidden = true',
+                       "if (seq !== planSeq) return false;", "man.transcript_mark = s.transcript_mark"):
             self.assertIn(needle, CARDS)
         apply_at = CARDS.index('$("apply").onclick')
-        self.assertLess(CARDS.index("await refreshPlanNow();", apply_at), CARDS.index("if (!confirm(", apply_at))
+        self.assertLess(CARDS.index("await refreshPlanNow()", apply_at), CARDS.index("if (!confirm(", apply_at))
         self.assertIn("async function refreshPlanNow()", CARDS)
         with files("sqlite") as (jp, md, version):
             mark = review_page.answers_payload(jp)["transcript_mark"]
             transcript.edit_span(jp, md, 2.5, 2.7, "иначе", by="claude")
             self.assertNotEqual(review_page.answers_payload(jp)["transcript_mark"], mark)
+
+
+class T257bReplacePlanTests(unittest.TestCase):
+    def test_replacement_is_planned_on_the_restored_place(self):
+        """T257b-1: свой ответ поверх внесённого «Применить» вносит после снятия прежнего — список считает так же:
+        «другое» снимается до «тест», «Глеб: тест» там ничего не меняет (в базе черновик возвращается, прежний
+        остаётся; в файловом режиме прежний снят), «третье» правит восстановленное «тест»."""
+        import test_answer_outcomes as ao
+        case = ao.AnswerOutcomeCase()
+        cases = {("sqlite", "Глеб: тест"): ("blocked", None, "not_applied", ["другое", "слово"]),
+                 ("legacy_files", "Глеб: тест"): ("change", "другое → тест", "not_applied", ["тест", "слово"]),
+                 ("sqlite", "третье"): ("change", "Глеб: тест → Глеб: третье", "applied", ["третье", "слово"]),
+                 ("legacy_files", "третье"): ("change", "Глеб: тест → Глеб: третье", "applied", ["третье", "слово"])}
+        for (backend, text), (group, was_now, outcome, words) in cases.items():
+            with self.subTest(backend=backend, text=text), ao.answer_files(backend) as (jp, md, version):
+                case.save(jp, version, option=0)
+                core.apply_answers_files(jp, md)
+                case.save(jp, version, kind="free", text=text)
+                self.assertEqual(review_pack.decisions(jp)[1]["replace"], ["r1"])
+                row = plan_rows(jp, md)["r1"]
+                self.assertEqual((row["group"], row.get("was_now")), (group, was_now))
+                if group == "blocked":
+                    self.assertEqual(row["why"], review_pack.OUTCOME_REASONS["not_applied"])
+                self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), outcome)
+                self.assertEqual(case.words(jp), words)
+
+    def test_refused_removal_of_previous_answer_is_blocked(self):
+        """T257b-1: снять прежний ответ не удастся — «Не впишется» с причиной «Применить», а не «Изменится»."""
+        import test_answer_outcomes as ao
+        case = ao.AnswerOutcomeCase()
+        with ao.answer_files("sqlite") as (jp, md, version):
+            case.save(jp, version, option=0)
+            core.apply_answers_files(jp, md)
+            case.save(jp, version, option=1)
+            self.assertEqual(plan_rows(jp, md)["r1"]["group"], "change")
+            with mock.patch.object(transcript, "_undo_restore",
+                                   return_value={"id": "r1", "conflict": "нет снимка или после ответа менялось"}):
+                row = plan_rows(jp, md)["r1"]
+                self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.REPLACE_REFUSED.format(n=1)))
+                rep = core.apply_answers_files(jp, md)
+            self.assertNotIn("r1", rep.get("replaced") or [])
+            self.assertEqual(case.words(jp), ["другое", "слово"])
+
+
+class T257bRefusedChoiceTests(six.Case):
+    def test_refused_listen_button_is_not_shown_as_kept(self):
+        """T257b-4: кнопка прослушивания, которую «Применить» не примет (слова отрезка изменились; место не
+        прослушано), — «Не впишется» с причиной, а не «вы оставили прежнее»."""
+        with files("sqlite") as (jp, md, version):
+            self.press(jp, version, six.SILENCE)
+            transcript.edit_span(jp, md, 0.5, 1.05, "начала", by="human")
+            row = plan_rows(jp, md)["r1"]
+            self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.LISTEN_STALE))
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "source_conflict")
+        with files("sqlite") as (jp, md, version):
+            item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1")
+            self.save(jp, version, option=[o["label"] for o in item["options"]].index(six.SILENCE), played=False)
+            row = plan_rows(jp, md)["r1"]
+            self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.OUTCOME_REASONS["not_heard"]))
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "not_heard")
+
+
+PLAN_JS_STUBS = r'''
+  const LOCAL = true, REASONS = {};
+  const el = () => ({append() {}, replaceChildren() {}, setAttribute() {}, style: {}});
+  global.document = {createElement: el};
+  const box = {hidden: true, replaceChildren() {}};
+  const $ = id => id === "plan-list" ? box : {setAttribute() {}};
+  let timers = [];
+  const setTimeout = (f) => { timers.push(f); return timers.length; }, clearTimeout = () => {};
+  let man = {version: "v", items: [{id: "r1", t: "0:01", text: "тест"}]}, answers = {r1: {ts: "t1"}}, editing = new Set();
+  const stateOf = (it, a) => a && a.ts;
+  const optionPreview = () => "";
+  let api;
+'''
+
+
+class T257bPageTests(unittest.TestCase):
+    def run_js(self, body):
+        import shutil
+        import subprocess
+        if not shutil.which("node"):
+            self.skipTest("для проверки JavaScript нужен Node.js")
+        plan = "  let planSig = null" + CARDS.split("  let planSig = null", 1)[1].split("\n  function header()", 1)[0]
+        script = PLAN_JS_STUBS + plan + "\n(async () => {" + body + "})().catch(e => { console.error(e); process.exitCode = 1; });"
+        result = subprocess.run([shutil.which("node")], input=script, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_late_old_plan_is_dropped_while_new_one_waits(self):
+        """T257b-3: старый запрос списка закончился в 300 мс до нового — его список не показывается."""
+        self.run_js(r'''
+          let release;
+          api = {plan: () => new Promise(r => { release = r; }), load: async () => answers};
+          const old = showPlan();
+          answers = {r1: {ts: "t2"}}; schedulePlan();
+          release({rows: [{id: "r1", group: "keep", kind: "kept"}]});
+          if (await old !== false) throw Error("старый список принят");
+          if (!box.hidden) throw Error("старый список показан");
+        ''')
+
+    def test_failed_plan_is_reported_before_apply(self):
+        """T257b-2: список не посчитался — refreshPlanNow говорит false, подтверждение называет, что списка нет."""
+        self.run_js(r'''
+          api = {plan: async () => { throw Error("сеть"); }, load: async () => answers};
+          if (await refreshPlanNow() !== false) throw Error("сбой плана не замечен");
+          api = {plan: async () => ({rows: []}), load: async () => { throw Error("сеть"); }};
+          if (await refreshPlanNow() !== false) throw Error("сбой чтения ответов не замечен");
+          api = {plan: async () => ({rows: []}), load: async () => answers};
+          if (await refreshPlanNow() !== true) throw Error("пустой список — тоже посчитан");
+        ''')
+        apply_at = CARDS.index('$("apply").onclick')
+        self.assertLess(CARDS.index("const planned = typeof refreshPlanNow", apply_at),
+                        CARDS.index("if (!confirm((planned ?", apply_at))
+        self.assertIn("Не удалось посчитать, что изменится: списка перед «Применить» нет.", CARDS)
 
 
 if __name__ == "__main__":
