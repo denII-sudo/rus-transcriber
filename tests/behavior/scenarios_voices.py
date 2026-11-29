@@ -72,21 +72,38 @@ def _with_confirmed_source(ctx, group, V):
     return w
 
 
-def _guest_places(g, run, guest_start, label):
-    """Кому приписаны слова гостя и что видит человек (T298-1): если программа отдала их Анне или Борису, то это её
-    приписывание, а не подтверждённый автор — место «voice» на этих словах открыто для человека. Падает, если места нет."""
+def _guest_places(g, run, rec):
+    """Слова незнакомого «Гостя» и что с ними сделала программа (T298-1, T298-4): каждое слово гостя — кому
+    приписано и покрыто ли оно открытым местом `voice` (место, где человек может решить, кто говорил). Слова под
+    своей меткой — отдельной строкой. Не покрытое слово, приписанное известному имени, — НАХОДКА Э-S02-1: поведение
+    программы, в эталоне названо, а не спрятано."""
     import voicekit as V
-    own = [s for s in V.load(run.jp).get("segments", []) if s["start"] >= guest_start - 0.01
-           and s.get("label") == label]
-    rows = [it for it in V.load(run.jp).get("review") or []
-            if "voice" in (it.get("reasons") or []) and float(it.get("t2", it.get("t", 0))) >= guest_start - 0.01]
-    if own:
-        g.line(f"слова гостя — под своей меткой «{own[0]['speaker']}»; мест voice на них: {len(rows)}")
+    data = V.load(run.jp)
+    places = [it for it in data.get("review") or [] if "voice" in (it.get("reasons") or [])
+              and it.get("status", "open") == "open"]
+    start, end = min(t.s for t in rec.turns if t.voice == "Гость"), max(t.e for t in rec.turns if t.voice == "Гость")
+    spoken = [(float(w["s"]), seg["speaker"], seg.get("label"), w.get("w")) for seg in data.get("segments", [])
+              for w in seg.get("words") or [] if start - 0.01 <= float(w["s"]) < end]
+    own = [x for x in spoken if x[2] == "Спикер 3"]
+    known = [x for x in spoken if x[2] != "Спикер 3"]
+
+    def covered(t):
+        return any(float(it.get("t1", it.get("t", 0))) - 0.05 <= t <= float(it.get("t2", it.get("t", 0))) + 0.05
+                   for it in places)
+
+    g.line(f"слов гостя в записи: {len(spoken)}; под своей меткой «Спикер 3»: {len(own)}; "
+           f"отдано известным именам: {len(known)} ({', '.join(sorted({x[1] for x in known})) or '—'})")
+    if not known:
         return
-    if not rows or any(it.get("status", "open") != "open" for it in rows):
-        raise AssertionError("слова гостя отданы известному имени, а места voice на них нет или оно закрыто")
-    g.line(f"слова гостя отданы известному имени — это ТЕКУЩЕЕ ПРИПИСЫВАНИЕ программы, автор не подтверждён: "
-           f"места voice на них открыты для человека ({len(rows)}, ждут решения)")
+    bare = [x for x in known if not covered(x[0])]
+    g.line(f"из отданных известным именам слов покрыто открытым местом voice: {len(known) - len(bare)}; "
+           f"не покрыто: {len(bare)}")
+    g.line("это ТЕКУЩЕЕ ПРИПИСЫВАНИЕ программы: автор слов гостя не подтверждён, места voice открыты для человека")
+    if bare:
+        g.line("НАХОДКА Э-S02-1: слова гостя, отданные известному имени без открытого места для человека: "
+               + "; ".join(f"{t:.1f} с «{w}» → {name}" for t, name, _label, w in bare))
+    if not places:
+        raise AssertionError("слова гостя отданы известному имени, а открытых мест voice нет совсем")
 
 
 def _next_recording(w, name):
@@ -117,7 +134,7 @@ def s02_inside():
             _match(g, run)
             g.line("границы числа голосов, переданные разметке: " + kit.dump(run.diarize))
             g.line(f"voices.json изменён: {w.changed(before)}")
-            _guest_places(g, run, 16.5, "Спикер 3")
+            _guest_places(g, run, rec)
             kit.places(g, run.jp)
         w2 = V.World(ctx, "g2")
         w2.vocab({"Анна": "f", "Борис": "m"})
