@@ -267,7 +267,7 @@ class RotationTests(unittest.TestCase):
 
     def test_copy_of_other_size_is_set_aside_not_a_manifest_failure(self):
         """T269c-4 (общий recover): копия описи изменила размер — она откладывается как изменившаяся, опись не
-        объявляется сломанной; пропавшая копия — по-прежнему ошибка описи."""
+        объявляется сломанной."""
         copies = FakeCopies(self)
         for number in range(1, 4):
             copies.step(number, 9 * copies.size)
@@ -280,9 +280,35 @@ class RotationTests(unittest.TestCase):
         manifest = copies.folder.load_manifest()
         self.assertEqual([e["step"] for e in manifest["copies"]], [2, 3])
         self.assertEqual([e["reason"] for e in manifest["suspect"]], ["changed"])
-        (copies.folder.path / manifest["copies"][0]["name"]).unlink()
+
+    def test_missing_copy_is_noted_and_the_pass_stays_on_the_same_copy(self):
+        """M-a: файл копии пропал — запись уходит в missing, опись не объявляется сломанной, ничего не удаляется;
+        проход прореживания продолжается с той же копии (указатель сдвинут вместе со списком)."""
+        copies = FakeCopies(self)
+        for number in range(1, 12):
+            copies.step(number, 9 * copies.size)                        # 1 3 5 6 7 8 9 10 11, следующая жертва — 6
+        gone = copies.manifest["copies"][1]
+        (copies.folder.path / gone["name"]).unlink()
+        files = sorted(p.name for p in copies.folder.path.glob("state-*.sqlite3"))
+        autobackup.recover(copies.folder, copies.manifest)
+        self.assertEqual([e["step"] for e in copies.manifest["copies"]], [1, 5, 6, 7, 8, 9, 10, 11])
+        self.assertEqual([e["name"] for e in copies.manifest["missing"]], [gone["name"]])
+        self.assertEqual(sorted(p.name for p in copies.folder.path.glob("state-*.sqlite3")), files, "ничего не удалено")
+        self.assertEqual(copies.folder.load_manifest()["missing"][0]["workday"], gone["workday"], "и в описи на диске")
+        copies.step(12, 9 * copies.size)
+        self.assertEqual(copies.step(13, 9 * copies.size), [1, 5, 7, 8, 9, 10, 11, 12, 13])
+
+    def test_not_a_file_under_the_name_of_a_copy_still_stops(self):
+        """Под именем копии не обычный файл — неопределённость: остановка, как раньше, ничего не тронуто."""
+        copies = FakeCopies(self)
+        for number in range(1, 4):
+            copies.step(number, 9 * copies.size)
+        first = copies.folder.path / copies.manifest["copies"][0]["name"]
+        first.unlink()
+        first.mkdir()
         with self.assertRaises(autobackup.ManifestError):
             autobackup.recover(copies.folder, copies.folder.load_manifest())
+        self.assertEqual(len(copies.folder.load_manifest()["copies"]), 3)
 
     def test_crash_between_deletion_and_manifest_is_completed(self):
         """T266-1: сбой после удаления вытесняемой, до записи описи — следующий запуск доводит, резервы идут."""
@@ -1195,6 +1221,189 @@ class DailyTests(unittest.TestCase):
                     thread.join(30)
         self.assertEqual(self.manifest()["copies"][0]["last_write"], local(date(2030, 3, 4), 10, 0)
                          .astimezone(timezone.utc).isoformat())
+
+    def test_missing_copy_does_not_stop_backups_and_is_shown(self):
+        """M-a: пропал файл копии из описи — резерв идёт дальше, человек видит, какой копии нет; остальные целы."""
+        monday = date(2030, 3, 4)
+        for number in range(2):
+            self.write(local(monday + timedelta(days=number), 10, 0))
+            self.launch(local(monday + timedelta(days=number), 12, 0))
+        (self.folder.path / "state-2030-03-04.sqlite3").unlink()
+        self.write(local(monday + timedelta(days=2), 10, 0))
+        moment = local(monday + timedelta(days=2), 12, 0)
+        self.assertEqual(self.launch(moment)["state"], "added")
+        self.assertEqual(self.names(), ["state-2030-03-05.sqlite3", "state-2030-03-06.sqlite3"])
+        self.assertEqual(self.files().count("state-2030-03-05.sqlite3"), 1)
+        self.assertEqual([e["workday"] for e in self.manifest()["missing"]], ["2030-03-04"])
+        lines = autobackup.status_view(now=moment, tz=TZ)["lines"]
+        self.assertTrue(any("нет на месте копии за 2030-03-04" in line for line in lines), lines)
+        self.assertNotIn("last_failure", self.folder.load_status())
+        self.assertTrue(any("нет на месте" in line for line in autobackup.self_check_report(now=moment, tz=TZ)["lines"]))
+        later = autobackup.status_view(now=moment + timedelta(days=10), tz=TZ)["lines"]
+        self.assertFalse(any("нет на месте" in line for line in later), "строка не вечная")
+
+    def test_interrupted_replacement_with_both_files_gone_is_missing_not_a_stop(self):
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        manifest = self.manifest()
+        entry = manifest["copies"][0]
+        entry["replacing"] = {"aside": entry["name"] + ".replaced-" + "0" * 32, "new": dict(entry), "keep": False}
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        (self.folder.path / entry["name"]).unlink()
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual(self.launch(local(monday + timedelta(days=2), 9, 0))["state"], "added")
+        self.assertEqual(self.names(), ["state-2030-03-05.sqlite3"])
+        self.assertEqual(len(self.manifest()["missing"]), 1)
+
+    def six_copies_with_one_failed_deletion(self):
+        """Пять копий в пределе, шестая вытесняет одну, но unlink копии один раз отказывает (файл держит антивирус)."""
+        start = date(2030, 3, 4)
+        self.write(local(start, 10, 0))
+        self.launch(local(start, 12, 0))
+        size = self.manifest()["copies"][0]["size"]
+        self.config["db_backup_max_gb"] = (size * 5 + size // 2) / autobackup.GIB
+        for number in range(1, 5):
+            self.write(local(start + timedelta(days=number), 10, 0))
+            self.launch(local(start + timedelta(days=number), 12, 0))
+        self.write(local(start + timedelta(days=5), 10, 0))
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if autobackup.NAME_RE.match(path.name):
+                raise PermissionError(32, "держит другая программа")
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "unlink", unlink):
+            result = self.launch(local(start + timedelta(days=5), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "delete"))
+        self.assertEqual(len(self.names()), 6, "новая копия опубликована, вытесняемая осталась")
+        self.assertEqual(self.folder.load_status()["last_failure"]["kind"], "delete")
+        return start
+
+    def test_failed_deletion_is_retried_at_the_next_launch_without_changes(self):
+        """K-1: сорванное удаление повторяет следующий же запуск, даже если база не менялась."""
+        start = self.six_copies_with_one_failed_deletion()
+        self.assertEqual(self.launch(local(start + timedelta(days=5), 15, 0))["state"], "unchanged")
+        self.assertEqual([name[-10:-8] for name in self.names()], ["04", "06", "07", "08", "09"])
+        self.assertEqual(len([name for name in self.files() if autobackup.NAME_RE.match(name)]), 5)
+        self.assertNotIn("last_failure", self.folder.load_status(), "удаление доведено — неудача снята")
+
+    def test_no_space_after_failed_deletion_does_not_block_the_retry(self):
+        """K-1: места для новой копии нет — сорванное удаление всё равно повторяется (ротация раньше проверки
+        места), и следующий запуск снимает копию."""
+        start = self.six_copies_with_one_failed_deletion()
+        self.write(local(start + timedelta(days=6), 10, 0))
+        with mock.patch.object(autobackup.shutil, "disk_usage", return_value=mock.Mock(free=0)):
+            result = self.launch(local(start + timedelta(days=6), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "space"))
+        self.assertEqual(len(self.names()), 5, "вытесняемая удалена до отказа по месту")
+        self.assertEqual(self.launch(local(start + timedelta(days=6), 13, 0))["state"], "added")
+        self.assertEqual(len(self.names()), 5)
+
+    def test_deletion_that_keeps_failing_does_not_stop_new_copies(self):
+        """K-1 (у версии Sonnet — no_room навсегда): пока файл держат, копии снимаются, неудача видна."""
+        start = self.six_copies_with_one_failed_deletion()
+        self.write(local(start + timedelta(days=6), 10, 0))
+        with mock.patch.object(autobackup.Folder, "delete_copy", side_effect=PermissionError(32, "держит")):
+            result = self.launch(local(start + timedelta(days=6), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "delete"))
+        self.assertEqual(len(self.names()), 7)
+        self.assertIn("state-2030-03-10.sqlite3", self.names())
+
+    def recreate_base(self):
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self.main) + suffix).unlink(missing_ok=True)
+        dbguard._forget_all()
+        storage.initialize(self.main, initial_display_name="Тест").close()
+
+    def copy_hashes(self, folder=None):
+        folder = folder or self.folder.path
+        return {p.name: autobackup._sha256(p) for p in folder.iterdir() if autobackup.NAME_RE.match(p.name)}
+
+    def test_recreated_base_does_not_push_out_copies_of_the_previous_one(self):
+        """M-1: база пересоздана (другой store_id) — её копии не встают в одну ротацию с прежними: ни одна прежняя
+        не удалена и не заменена, человек видит вопрос; по ответу прежние уходят в previous-*, резерв продолжается."""
+        start = date(2030, 3, 4)
+        for number in range(5):
+            self.write(local(start + timedelta(days=number), 10, 0))
+            self.launch(local(start + timedelta(days=number), 12, 0))
+        size = self.manifest()["copies"][0]["size"]
+        self.config["db_backup_max_gb"] = (size * 5 + size // 2) / autobackup.GIB
+        before = self.copy_hashes()
+        self.assertEqual(len(before), 5)
+        self.recreate_base()
+        self.write(local(start + timedelta(days=4), 20, 0))             # тот же рабочий день, что у последней копии
+        for number in range(5, 9):
+            self.write(local(start + timedelta(days=number), 10, 0))
+            result = self.launch(local(start + timedelta(days=number), 12, 0))
+            self.assertEqual((result["state"], result.get("kind")), ("failed", "other_base"))
+        self.assertEqual(self.copy_hashes(), before, "прежние копии целы, новых среди них нет")
+        self.assertEqual(len(self.names()), 5)
+        view = autobackup.status_view()
+        self.assertEqual(view["question"]["kind"], "other_base")
+        self.assertTrue(any("не та" in line for line in view["lines"]), view["lines"])
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}) as step:
+            self.assertEqual(autobackup.answer("new_base"), {"answered": "new_base", "step": "started"})
+        step.assert_called_once()
+        self.assertIsNone(autobackup.status_view()["question"])
+        manifest = self.manifest()
+        kept = self.folder.path / manifest["previous"][0]["folder"]
+        self.assertEqual((manifest["copies"], len(manifest["previous"])), ([], 5))
+        self.assertEqual(self.copy_hashes(kept), before, "прежние копии — в своей подпапке, байт в байт")
+        self.assertEqual(self.copy_hashes(), {})
+        for number in range(9, 17):                                     # новая база: свой проход прореживания
+            self.write(local(start + timedelta(days=number), 10, 0))
+            self.assertEqual(self.launch(local(start + timedelta(days=number), 12, 0))["state"], "added")
+        self.assertEqual(len(self.names()), 5)
+        self.assertEqual(self.copy_hashes(kept), before, "ротация новой базы прежние копии не трогает")
+        self.assertNotIn("last_failure", self.folder.load_status())
+
+    def test_crash_while_moving_previous_copies_is_completed(self):
+        """M-1: обрыв посреди переноса прежних копий — следующий запуск доводит; новая копия с тем же именем дня
+        не путается с прежней."""
+        start = date(2030, 3, 4)
+        for number in range(3):
+            self.write(local(start + timedelta(days=number), 10, 0))
+            self.launch(local(start + timedelta(days=number), 12, 0))
+        before = self.copy_hashes()
+        self.recreate_base()
+        self.write(local(start + timedelta(days=2), 20, 0))
+        self.assertEqual(self.launch(local(start + timedelta(days=3), 12, 0)).get("kind"), "other_base")
+
+        class Crash(BaseException):
+            pass
+        real, calls = os.rename, []
+
+        def rename(source, target):
+            calls.append(source)
+            if len(calls) == 2:
+                raise Crash
+            return real(source, target)
+        with mock.patch.object(autobackup.os, "rename", rename), self.assertRaises(Crash):
+            autobackup.answer("new_base")
+        self.assertEqual(len(self.copy_hashes()), 2, "одна перенесена, две ещё на месте")
+        self.assertEqual(self.launch(local(start + timedelta(days=3), 13, 0))["state"], "added")
+        manifest = self.manifest()
+        self.assertNotIn("retiring", manifest)
+        self.assertEqual(self.copy_hashes(self.folder.path / manifest["previous"][0]["folder"]), before)
+        self.assertEqual(self.names(), ["state-2030-03-06.sqlite3"])
+        self.assertNotEqual(self.copy_hashes()["state-2030-03-06.sqlite3"], before["state-2030-03-06.sqlite3"])
+
+    def test_copy_without_store_id_is_taken_as_a_copy_of_this_base(self):
+        """M-1: в сводке копии — store_id базы; копия, снятая до сборки (без него), вопроса о другой базе не вызывает."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        manifest = self.manifest()
+        store = storage.open_store_readonly(self.main)
+        try:
+            current = store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
+        finally:
+            store.close()
+        self.assertEqual(manifest["copies"][0]["summary"].pop("store_id"), current)
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual(self.launch(local(monday + timedelta(days=2), 9, 0))["state"], "added")
 
     def test_question_and_answers(self):
         copies_dir = self.folder

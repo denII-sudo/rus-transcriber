@@ -444,6 +444,46 @@ class MirrorTests(unittest.TestCase):
         self.assertNotIn("mirror", self.folder.load_status())
         self.assertTrue((self.mirror / "manifest.json").is_file(), "выключение копии там ничего не удаляет")
 
+    def test_missing_copy_on_the_other_disk_does_not_stop_copying(self):
+        """M-a (общий recover): пропала копия на другом диске — копирование идёт, человек видит, какой нет."""
+        monday = date(2030, 3, 4)
+        for number in range(2):
+            self.write(local(monday + timedelta(days=number), 10, 0))
+            self.launch(local(monday + timedelta(days=number), 12, 0))
+        (self.mirror / "state-2030-03-04.sqlite3").unlink()
+        self.write(local(monday + timedelta(days=2), 10, 0))
+        moment = local(monday + timedelta(days=2), 12, 0)
+        result = self.launch(moment)
+        self.assertEqual((result["state"], result["mirror"]), ("added", "added"), result)
+        self.assertEqual([c["workday"] for c in self.mirror_manifest()["copies"]], ["2030-03-05", "2030-03-06"])
+        self.assertTrue(any("на другом диске: нет на месте копии за 2030-03-04" in line for line in self.lines(moment)),
+                        self.lines(moment))
+
+    def test_copies_of_the_previous_base_leave_the_rotation_on_the_other_disk_too(self):
+        """M-1: после ответа «это новая база» копии прежней базы и на другом диске уходят в previous-*, целые."""
+        monday = date(2030, 3, 4)
+        for number in range(2):
+            self.write(local(monday + timedelta(days=number), 10, 0))
+            self.launch(local(monday + timedelta(days=number), 12, 0))
+        before = {p.name: storage._file_sha256(p) for p in self.mirror.glob("state-*.sqlite3")}
+        self.assertEqual(len(before), 2)
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self.main) + suffix).unlink(missing_ok=True)
+        dbguard._forget_all()
+        storage.initialize(self.main, initial_display_name="Тест").close()
+        self.write(local(monday + timedelta(days=1), 20, 0))
+        result = self.launch(local(monday + timedelta(days=2), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "other_base"))
+        self.assertEqual({p.name: storage._file_sha256(p) for p in self.mirror.glob("state-*.sqlite3")}, before)
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        result = self.launch(local(monday + timedelta(days=2), 13, 0))
+        self.assertEqual((result["state"], result["mirror"]), ("added", "added"), result)
+        manifest = self.mirror_manifest()
+        self.assertEqual([c["sha256"] for c in manifest["copies"]], [self.auto_manifest()["copies"][0]["sha256"]])
+        kept = self.mirror / manifest["previous"][0]["folder"]
+        self.assertEqual({p.name: storage._file_sha256(p) for p in kept.iterdir()}, before)
+
     def test_question_of_the_other_disk_and_thin_answer(self):
         self.write(local(date(2030, 3, 4), 10, 0))
         self.launch(local(date(2030, 3, 4), 12, 0))

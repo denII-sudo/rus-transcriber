@@ -211,12 +211,16 @@ def run(folder, config, now=None, tz=None):
         theirs["owner"] = owner
         changed = False
         try:
-            autobackup.recover(mirror, theirs)
+            autobackup.recover(mirror, theirs, now)
         except autobackup.Failure as failure:     # T269c-1, T269c-4: опись доведена, порча — человеку
             if failure.kind != "changed":
                 raise
             changed = True
         newest = autobackup._newest(theirs)
+        bases = autobackup._store_id(newest), autobackup._store_id(source)
+        if all(bases) and bases[0] != bases[1]:   # M-1: там копии прежней базы — из ротации, как в auto по ответу
+            autobackup.retire_copies(mirror, theirs)
+            newest = None
         place = hashlib.sha256(_real(root).encode("utf-8")).hexdigest()[:16]     # без пути (T269c-3)
         verified = (folder.load_status().get("mirror") or {}).get("verified")
         if newest is not None and verified != {"workday": today, "place": place}:   # T269b-2: байты, не опись
@@ -260,7 +264,7 @@ def run(folder, config, now=None, tz=None):
         failure = {"kind": "changed", "at": at} if changed else None
         _save(folder, {"last_success": {"at": at, "workday": today}, "last_failure": failure,
                        "unavailable_since": None, "warnings": warnings or None, "verified_workday": None,
-                       "verified": {"workday": today, "place": place},
+                       "verified": {"workday": today, "place": place}, "missing": theirs.get("missing") or None,
                        "question": autobackup._question_view(question, theirs, config)})
         if changed:                               # копия заново на месте, но человеку — что прежняя изменилась
             return {"mirror": "failed", "kind": "changed", "copied": outcome}
@@ -303,9 +307,12 @@ def view(status, now=None, tz=None):
     if failure:
         lines.append("Копия резерва на другом диске: " + FAILURES.get(failure.get("kind"), FAILURES["error"]) +
                      f" (с {str(failure.get('at', ''))[:16].replace('T', ' ')} UTC).")
+    today = autobackup.workday(autobackup._now(now), tz)
+    gone = autobackup.missing_line(mirror, today, "Копия резерва на другом диске")
+    if gone:
+        lines.append(gone)
     since = mirror.get("unavailable_since")
     if since:
-        today = autobackup.workday(autobackup._now(now), tz)
         try:
             gap = (datetime.fromisoformat(today) - datetime.fromisoformat(since)).days
         except ValueError:
