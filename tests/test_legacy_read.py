@@ -291,6 +291,15 @@ class Base(unittest.TestCase):
 
 
 class FrozenFileMode(Base):
+    def test_file_apply_after_switch_is_refused_by_storage_error(self):
+        """У-2б: после выключателя файловое «Применить» без базы отказывает именно StorageError (Ф238-8), а не
+        другой ошибкой: file_code_absent() называет причину, а не роняет тест."""
+        absent = file_code_absent()
+        self.assertIsNotNone(absent, "файловое «Применить» работает без базы — выключатель У-2б не действует")
+        if absent.startswith("нет "):
+            return                          # файлового кода нет совсем (У-3): проверять нечего
+        self.assertIn("отказывает без базы", absent)
+
     def test_frozen_result_is_recorded_and_matches_file_code(self):
         expected = self.expected()
         self.assertEqual(sorted(expected), sorted(CASES), "случай добавлен или убран без пересборки итога")
