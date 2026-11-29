@@ -864,7 +864,9 @@ audio{width:100%;height:36px}
     let d = drafts.get(id);
     if (d && d.ver !== ver) d = null;
     // T280c-1: редакция, к которой писался текст; пока человек не подтвердил перенос (staleDraft = "1"), это прежняя редакция
-    const draftRev = el && el.dataset && el.dataset.staleDraft === "1" ? Number(el.dataset.draftRev) : rev;
+    // («1» — предупреждено, «2» — первое нажатие сделано; пока ответ не отправлен вторым нажатием, редакция черновика прежняя: T280d-2)
+    const unconfirmed = el && el.dataset && (el.dataset.staleDraft === "1" || el.dataset.staleDraft === "2");
+    const draftRev = unconfirmed ? (el.dataset.draftRev === "" ? undefined : Number(el.dataset.draftRev)) : rev;
     for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
       const f = el && el.querySelector(sel);
       if (!f) continue;                 // поля на карточке нет — прежний черновик остаётся
@@ -878,10 +880,15 @@ audio{width:100%;height:36px}
   const STALE_DRAFT_TEXT = "Вопрос обновлён, пока вы набирали: текст в поле написан к прежней редакции вопроса. Прочитайте новый вопрос, проверьте текст и нажмите «Записать» ещё раз";
   const STALE_NOTE_TEXT = "Вопрос обновлён, пока вы набирали: примечание написано к прежней редакции вопроса. Прочитайте новый вопрос, проверьте примечание и нажмите на ответ ещё раз";
   function staleDraftBlocks(it, cardEl, stateEl, text) {
-    if (!cardEl || !cardEl.dataset || cardEl.dataset.staleDraft !== "1") return false;
-    cardEl.dataset.staleDraft = "2";            // предупреждение прочитано: следующая отправка пройдёт
-    stateEl.textContent = text;
-    return true;
+    if (!cardEl || !cardEl.dataset) return false;
+    const flag = cardEl.dataset.staleDraft;
+    if (flag === "1") {
+      cardEl.dataset.staleDraft = "2";          // первое нажатие: предупреждение повторено; редакция черновика прежняя до отправки
+      stateEl.textContent = text;
+      return true;
+    }
+    if (flag === "2") cardEl.dataset.staleDraft = "3";      // второе нажатие: ответ уходит, черновик теперь к нынешней редакции
+    return false;
   }
   function applyDraft(id, el, it) {
     const d = drafts.get(id);
@@ -893,8 +900,9 @@ audio{width:100%;height:36px}
         if (f.dataset) f.dataset.touched = "1";
       }
     }
-    if (d.rev !== undefined && d.rev !== revOf(it) && el.dataset) {
-      el.dataset.staleDraft = "1"; el.dataset.draftRev = String(d.rev);
+    // T280d-1: у черновика без редакции (сохранён прежней версией страницы) редакция неизвестна — тоже предупреждение
+    if ((d.rev === undefined || d.rev !== revOf(it)) && el.dataset) {
+      el.dataset.staleDraft = "1"; el.dataset.draftRev = d.rev === undefined ? "" : String(d.rev);
       const st = el.querySelector(".state"); if (st) st.textContent = STALE_DRAFT_TEXT;
     }
   }
