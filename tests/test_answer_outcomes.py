@@ -472,6 +472,22 @@ class PageErrors(unittest.TestCase):
         for ex in (ValueError("версия пакета изменилась"), json.JSONDecodeError("x", "y", 0)):
             self.assertFalse(review_page.safe_error(ex).startswith(review_page.GENERIC_ERROR), ex)
 
+    def test_partial_write_is_marked_not_refusal(self):
+        """T277b-2: «записано в базу, но файлы не обновлены» и «ответы сохранены, но конспекты не обновлены» — часть записана:
+        сервер помечает их partial (страница не пишет «Не удалось применить»); ничего не записано — обычный отказ."""
+        import documents
+        import review_page
+        for ex in (documents.NotSynced("Записано в базу, но обновление документа не завершено: запись файла не удалась", "error"),
+                   core.CoreError("Записано в базу, но файл изменили во время записи"),
+                   core.CoreError("Ответы сохранены, но конспекты не обновлены: чужой текст"),
+                   core.CoreError("Ответы сохранены в БД; обновление документа не завершено")):
+            with self.subTest(ex=str(ex)[:30]):
+                self.assertTrue(review_page.safe_error(ex).startswith(review_page.PARTIAL_WRITE), review_page.safe_error(ex))
+        for ex in (documents.NotWritten("Ничего не записано: файл изменён вне программы"), ValueError("версия пакета изменилась"),
+                   RuntimeError("x")):
+            with self.subTest(ex=str(ex)[:30]):
+                self.assertFalse(review_page.safe_error(ex).startswith(review_page.PARTIAL_WRITE))
+
     def test_http_apply_error_names_reason_without_exception_text(self):
         with tempfile.TemporaryDirectory(dir=_TMP) as temp:
             root = Path(temp)

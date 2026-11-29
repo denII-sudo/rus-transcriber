@@ -55,6 +55,8 @@ SAFE_ERRORS = (
 
 
 GENERIC_ERROR = "не удалось обработать запрос"
+# T277b-2: записано частично — сервер называет такие случаи сам; страница пишет их как есть, без «Не удалось применить»
+PARTIAL_WRITE = ("Записано в базу, но", "Ответы сохранены в БД;", "Ответы сохранены, но")
 
 
 def safe_error(ex):
@@ -628,7 +630,9 @@ def main():
                 print(f"[page] ошибка запроса: {type(ex).__name__}", file=sys.stderr, flush=True)
                 error = safe_error(ex)
                 # T277-2: общая фраза — исключение могло случиться и после записи; страница скажет «неизвестно»
-                return self._send(400, {"error": error, **({"unknown": True} if error.startswith(GENERIC_ERROR) else {})})
+                flag = {"unknown": True} if error.startswith(GENERIC_ERROR) else (
+                    {"partial": True} if error.startswith(PARTIAL_WRITE) else {})
+                return self._send(400, {"error": error, **flag})
             self._send(404, {"error": "не найдено"})
 
     srv, port = bind_free_port(a.port, H)
