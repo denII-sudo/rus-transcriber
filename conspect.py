@@ -489,6 +489,9 @@ SECTION_TIME = re.compile(r"^\[\d{2,}:\d\d:\d\d\]$", re.M)
 
 
 MODEL_LEAD = re.compile("# Конспект"+"\n\n"+"Создан моделью[^\n]*\n\n")
+# Заголовок в том виде, в каком его пишет сама программа (_model_lead): только он пересчитывается при каждой сборке;
+# чужие слова вроде «Создан моделью Claude по стенограмме.» остаются как есть (О260-2, О271-1)
+PROGRAM_LEAD = re.compile("# Конспект"+"\n\n"+r"Создан моделью(?:; проверка человеком не подтверждена)?\."+"\n\n")
 # Сведения шапки (7.6а), поставленные программой: при повторном вводе готового Markdown не дублируются (T260-5)
 INFO_MARK = "<!-- rus-transcriber: сведения шапки, ставит программа -->"
 _DATE = r"\d{4}-\d{2}-\d{2}"
@@ -577,6 +580,11 @@ def _labels_header(obj, data, needs_review):
     if SECTION_TIME.search(obj.get("template") or ""):
         head += "Время в квадратных скобках — начало раздела в записи (часы:минуты:секунды).\n\n"
     return head
+
+
+def _model_lead(needs_review):
+    """Заголовок и строка об авторстве свёртки модели без меток (версия 1)."""
+    return "# Конспект\n\nСоздан моделью" + ("; проверка человеком не подтверждена" if needs_review else "") + ".\n\n"
 
 
 def _event_and_date(data):
@@ -789,10 +797,11 @@ def render(obj, data, update_last=True, _parts=None):
         cut = header.index(chr(10) * 2, header.index(chr(10) * 2) + 2) + 2
         header = header[:cut] + info + header[cut:]
     elif lead:
-        header, body_md = body_md[:lead.end()] + info, body_md[lead.end():]
+        # строку программы пересчитываем по текущему подтверждению человека, а не берём застывшей из шаблона (О271-1)
+        shown = _model_lead(rep["analysis_needs_review"]) if PROGRAM_LEAD.fullmatch(lead.group()) else lead.group()
+        header, body_md = shown + info, body_md[lead.end():]
     elif obj.get("provenance") == "model":      # свёртка версии 1: восстановить заголовок и оговорку при каждой сборке (О260-1)
-        header = ("# Конспект\n\nСоздан моделью" + ("; проверка человеком не подтверждена" if rep["analysis_needs_review"] else "")
-                  + ".\n\n" + info)
+        header = _model_lead(rep["analysis_needs_review"]) + info
     else:
         header = info
     if policy and (stats["quoted"] or stats["marked"]):
