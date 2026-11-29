@@ -20,9 +20,11 @@ junction, не внутри папки данных и не содержать �
 Что удаляется. Только копии из описи своей подпапки: имя по шаблону, не ссылка, размер и SHA-256 как в описи.
 Остальное в выбранной папке (чужие файлы, ручные резервы) не читается и не удаляется.
 
-Проверка. Раз в рабочий день сверяется SHA-256 самой свежей копии на другом диске (T269b-2): изменившаяся
-откладывается в suspect, на её место заново переносится проверенная автокопия, человек предупреждён — «копия
-актуальна» без этой сверки не объявляется. Перед любым удалением сверяются все копии (T266-2).
+Проверка. Раз в рабочий день для каждой выбранной папки (T269c-3) сверяется SHA-256 самой свежей копии на другом
+диске (T269b-2); копия другого размера — тоже изменившаяся (T269c-4). Изменившаяся откладывается в suspect, на её
+место заново переносится проверенная автокопия, человек предупреждён, удалений в этот проход нет (T269c-1).
+«Актуальна» (current) — только при том же SHA-256, что у самой свежей автокопии (T269c-2); копия на другом диске
+новее автокопии (автокопию отложили) — ahead, без переноса. Перед любым удалением сверяются все копии (T266-2).
 """
 import hashlib
 import os
@@ -205,22 +207,29 @@ def run(folder, config, now=None, tz=None):
         if theirs.get("owner") not in (None, owner) or (theirs.get("owner") is None and theirs["copies"]):
             raise Failure("foreign")
         theirs["owner"] = owner
-        autobackup.recover(mirror, theirs)
-        newest = autobackup._newest(theirs)
         changed = False
-        verified = (folder.load_status().get("mirror") or {}).get("verified_workday")
-        if newest is not None and verified != today:  # T269b-2: байты самой свежей копии, не только описи
+        try:
+            autobackup.recover(mirror, theirs)
+        except autobackup.Failure as failure:     # T269c-1, T269c-4: опись доведена, порча — человеку
+            if failure.kind != "changed":
+                raise
+            changed = True
+        newest = autobackup._newest(theirs)
+        place = hashlib.sha256(_real(root).encode("utf-8")).hexdigest()[:16]     # без пути (T269c-3)
+        verified = (folder.load_status().get("mirror") or {}).get("verified")
+        if newest is not None and verified != {"workday": today, "place": place}:   # T269b-2: байты, не опись
             try:
                 if autobackup._sha256(mirror.path / newest["name"]) != newest["sha256"]:
-                    changed = autobackup._set_aside_changed(mirror, theirs)
+                    changed = autobackup._set_aside_changed(mirror, theirs) or changed
             except OSError as exc:
                 raise Failure("changed") from exc
             newest = autobackup._newest(theirs)
         question = None
         if source is None or (newest is not None and (
                 newest["sha256"] == source["sha256"] or
-                autobackup._order(newest) >= autobackup._order(source))):
-            outcome = "current"
+                autobackup._order(newest) > autobackup._order(source))):
+            # T269c-2: «актуальна» — только тот же SHA-256; равное время при другом содержимом — перенос
+            outcome = "current" if source is None or newest["sha256"] == source["sha256"] else "ahead"
             if not mirror.manifest_path.exists():
                 mirror.save_manifest(theirs)
         else:
@@ -244,10 +253,12 @@ def run(folder, config, now=None, tz=None):
                 autobackup._publish(mirror, theirs, staged, entry)
                 outcome = "added"
             staged = None
-            question = autobackup.rotate(mirror, theirs, autobackup._limit_bytes(config))
+            if not changed:                       # нашлась порча — в этот проход ничего не удаляется (T266-2)
+                question = autobackup.rotate(mirror, theirs, autobackup._limit_bytes(config))
         failure = {"kind": "changed", "at": at} if changed else None
         _save(folder, {"last_success": {"at": at, "workday": today}, "last_failure": failure,
-                       "unavailable_since": None, "warnings": warnings or None, "verified_workday": today,
+                       "unavailable_since": None, "warnings": warnings or None, "verified_workday": None,
+                       "verified": {"workday": today, "place": place},
                        "question": autobackup._question_view(question, theirs, config)})
         if changed:                               # копия заново на месте, но человеку — что прежняя изменилась
             return {"mirror": "failed", "kind": "changed", "copied": outcome}

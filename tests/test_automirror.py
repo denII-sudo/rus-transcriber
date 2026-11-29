@@ -273,7 +273,8 @@ class MirrorTests(unittest.TestCase):
             self.launch(local(day, 12, 0), db_backup_max_gb=limit)
         self.folder.unlock()
         result = self.launch(local(day + timedelta(days=1), 12, 0), db_backup_max_gb=limit)
-        self.assertNotEqual(result.get("kind"), "manifest", result)
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "changed"), "T269c-1: порча не теряется")
+        self.assertTrue(any("изменилась" in line for line in self.lines()))
         mirror = self.mirror_manifest()
         self.assertEqual([entry["reason"] for entry in mirror["suspect"]], ["changed"])
         self.assertNotIn(names[0], [entry["name"] for entry in mirror["copies"]])
@@ -298,6 +299,59 @@ class MirrorTests(unittest.TestCase):
         self.assertNotIn("damaged_copies", kept[0])
         self.assertEqual(autobackup._sha256(self.mirror / kept[0]["name"]), clean["sha256"])
         self.assertTrue(any(entry.get("damaged_copies") for entry in copies))
+
+    def test_same_time_with_other_bytes_is_not_current(self):
+        """T269c-2: копия источника заменена (то же время последней записи, другое содержимое) — зеркало с прежней
+        копией того же времени не объявляется актуальным: копия переносится."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        store = storage.open_store(self.main)
+        try:
+            store.db.execute("UPDATE local_users SET display_name='правка' WHERE display_name='u1'")
+        finally:
+            store.close()
+        with mock.patch.object(autobackup, "same_state", return_value=False):
+            result = self.launch(local(monday + timedelta(days=1), 12, 0))
+        self.assertEqual((result["state"], result["mirror"]), ("replaced", "replaced"), result)
+        source = self.auto_manifest()["copies"][-1]
+        mirror = self.mirror_manifest()["copies"]
+        self.assertEqual(mirror[-1]["sha256"], source["sha256"])
+        self.assertEqual(autobackup._sha256(self.mirror / mirror[-1]["name"]), source["sha256"])
+
+    def test_switching_mirror_the_same_day_checks_the_new_one(self):
+        """T269c-3: проверка байтов за день привязана к папке: другую папку, выбранную в тот же день, проверяют."""
+        other = Path(tempfile.mkdtemp(prefix="other-disk-2-", dir=_TMP))
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0), db_backup_mirror_dir=str(other))       # вторая папка получила копию
+        second = other / automirror.SUBFOLDER
+        name = json.loads((second / "manifest.json").read_text(encoding="utf-8"))["copies"][0]["name"]
+        body = bytearray((second / name).read_bytes())
+        body[-1] ^= 0xFF
+        (second / name).write_bytes(bytes(body))
+        tuesday = monday + timedelta(days=1)
+        self.assertEqual(self.launch(local(tuesday, 12, 0))["mirror"], "added")  # первая папка, проверка дня
+        result = self.launch(local(tuesday, 13, 0), db_backup_mirror_dir=str(other))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "changed"), result)
+        theirs = json.loads((second / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual([entry["reason"] for entry in theirs["suspect"]], ["changed"])
+
+    def test_copy_of_other_size_is_set_aside_and_copied_again(self):
+        """T269c-4: свежая копия на другом диске изменила размер — она откладывается, проверенная переносится заново,
+        человек предупреждён; копирование не останавливается на описи."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        source = self.auto_manifest()["copies"][0]
+        target = self.mirror / source["name"]
+        target.write_bytes(target.read_bytes() + b"tail")
+        result = self.launch(local(monday + timedelta(days=1), 12, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "changed"), result)
+        self.assertEqual(autobackup._sha256(target), source["sha256"], "проверенная копия на месте")
+        self.assertEqual([entry["reason"] for entry in self.mirror_manifest()["suspect"]], ["changed"])
+        self.assertEqual(self.launch(local(monday + timedelta(days=2), 12, 0))["mirror"], "current")
 
     def test_foreign_subfolder_is_not_touched(self):
         self.mirror.mkdir()
