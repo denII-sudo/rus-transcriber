@@ -84,7 +84,8 @@ class QuickCheckTests(unittest.TestCase):
         self.assertEqual(self.main.read_bytes(), before, "живой читатель основной файл не меняет")
 
     def test_read_error_is_not_damage(self):
-        """S264-2: «disk I/O error» и подобное — проверить не удалось, а не повреждение; не запоминается."""
+        """S264-2: «disk I/O error» и подобное — проверить не удалось, а не повреждение; не запоминается.
+        T266-17: но и запись без проверки не идёт — эта запись откладывается (Unverified, не Damaged)."""
         make_store(self.main)
 
         class Unreadable:
@@ -96,7 +97,9 @@ class QuickCheckTests(unittest.TestCase):
 
         with mock.patch.object(storage, "_connect_live_readonly", return_value=Unreadable()):
             self.assertIsNone(dbguard.quick_check(self.main)["ok"])
-            recordings.open_store().close()                      # запись не остановлена
+            with self.assertRaises(dbguard.Unverified) as refused:   # запись отложена, не «база повреждена»
+                recordings.open_store()
+            self.assertNotIsInstance(refused.exception, dbguard.Damaged)
         self.assertIsNone(dbguard.state())
         recordings.open_store().close()
         self.assertIs(dbguard.state()["ok"], True, "следующее открытие проверило заново")
@@ -118,6 +121,47 @@ class QuickCheckTests(unittest.TestCase):
         with self.assertRaises(dbguard.Damaged):
             recordings.open_store()
         self.assertIs(dbguard.view()["ok"], False)
+
+    def test_busy_base_is_not_refused(self):
+        """T266-17: занятость — не отказ (очередь SQLite), отказывает только «не открылась / не прочиталась»."""
+        make_store(self.main)
+        busy = {"ok": None, "reason": "busy", "messages": [], "seconds": 0}
+        with mock.patch.object(dbguard, "quick_check", return_value=busy):
+            recordings.open_store().close()
+        self.assertIsNone(dbguard.state())
+
+    def test_self_check_does_not_say_ok_while_writes_stay_refused(self):
+        """T264-1: провал запомнен (запись остановлена), свежая проверка прошла — самопроверка не «всё в порядке»."""
+        make_store(self.main)
+        bad = {"ok": False, "messages": ["database disk image is malformed"], "seconds": 0}
+        with mock.patch.object(dbguard, "quick_check", return_value=bad):
+            with self.assertRaises(dbguard.Damaged):
+                recordings.open_store()
+        report = dbguard.self_check_report()
+        self.assertEqual((report["ok"], report["state"]), (False, "refused"))
+        self.assertIn("Перезапустите программу", report["note"])
+        self.assertFalse(selfcheck.run_database()["ok"])
+        with self.assertRaises(dbguard.Damaged):
+            recordings.open_store()
+
+    def test_result_of_a_file_replaced_during_the_check_is_not_kept(self):
+        """T264-5: файл заменили посреди проверки — итог старого файла не привязывается к новому."""
+        make_store(self.main)
+        replacement = self.base / "replacement.sqlite3"
+        make_store(replacement)
+        bad = {"ok": False, "messages": ["database disk image is malformed"], "seconds": 0}
+        good = {"ok": True, "messages": [], "seconds": 0}
+        calls = []
+
+        def check(path):
+            calls.append(path)
+            if len(calls) == 2:                          # на повторе провала файл подменяется
+                os.replace(replacement, self.main)
+            return bad if len(calls) <= 2 else good
+        with mock.patch.object(dbguard, "quick_check", side_effect=check):
+            recordings.open_store().close()              # новый файл проверен заново и цел — запись идёт
+        self.assertIs(dbguard.state()["ok"], True)
+        self.assertEqual(len(calls), 3)
 
     def test_failure_is_checked_again_before_it_is_remembered(self):
         make_store(self.main)

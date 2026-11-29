@@ -119,6 +119,15 @@ def check_local_path(path, *, allow_removable=False):
 _NO_HARD_LINKS = (1, 50)         # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED: том без жёстких ссылок (FAT, exFAT)
 
 
+def _drop_published_staging(staged, report):
+    """Резерв уже опубликован (T264-4): временное имя убрать, а не удалось (файл держит другая программа) — не
+    ошибка резерва. Имя остатка — в отчёте (staging_left), сам файл остаётся: его покажет поиск остатков."""
+    try:
+        staged.unlink()
+    except OSError:
+        report.setdefault("staging_left", []).append(staged.name)
+
+
 def _publish_new(staged, destination):
     """Опубликовать проверенный файл под новым именем, не заменяя существующий (БД-7).
 
@@ -1056,7 +1065,7 @@ class Store:
             _remove_unpublished(staged)
             raise
         if not renamed:
-            staged.unlink()
+            _drop_published_staging(staged, report)
         return report
 
     def _backup_via_local(self, destination, allow_damaged_copies, on_stage):
@@ -1081,8 +1090,7 @@ class Store:
             if _file_sha256(outgoing) != expected:
                 raise StorageError("backup copy changed while writing to the removable drive")
             _stage(on_stage, "publish")
-            if not _publish_new(outgoing, destination):
-                outgoing.unlink()
+            renamed = _publish_new(outgoing, destination)
         except BaseException:
             _remove_unpublished(staged)
             if created:
@@ -1091,7 +1099,9 @@ class Store:
                 except OSError:
                     pass
             raise
-        staged.unlink()
+        if not renamed:
+            _drop_published_staging(outgoing, report)
+        _drop_published_staging(staged, report)
         return report
 
     def _backup_staged(self, staged, allow_damaged_copies, on_stage):
