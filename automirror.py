@@ -13,7 +13,8 @@
 
 Место. Папка должна существовать (её создаёт человек), быть локальной (не сеть; съёмный диск можно), не ссылкой и не
 junction, не внутри папки данных и не содержать её. Тот же том, что у папки данных, — предупреждение «копия не
-независима»; папка в OneDrive — предупреждение. Папка не найдена (диск отключён) — шаг откладывается, неудача
+независима»; папка в облачной папке (cloudpaths: OneDrive, Яндекс Диск, Google Drive и др.; а также по переменным
+OneDrive) — предупреждение. Папка не найдена (диск отключён) — шаг откладывается, неудача
 показывается, если так 3 рабочих дня подряд. Подпапка принадлежит одной папке данных: метка в описи auto и в описи
 подпапки; чужая подпапка не трогается.
 
@@ -35,6 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 import autobackup
+import cloudpaths
 import storage
 
 SETTING = "db_backup_mirror_dir"
@@ -58,7 +60,7 @@ FAILURES = {
 WARNINGS = {
     "same_volume": "Копия резерва на «другом диске» лежит на том же диске, что и база: от поломки диска она не "
                    "защитит. Укажите папку на другом диске.",
-    "cloud": "Копия резерва на другом диске лежит в папке OneDrive: файлы базы уйдут в облако. Если это не нужно — "
+    "cloud": "Копия резерва на другом диске лежит в облачной папке: файлы базы уйдут в облако. Если это не нужно — "
              "укажите другую папку.",
 }
 
@@ -136,7 +138,7 @@ def check_place(value, data_dir):
     warnings = []
     if os.stat(root).st_dev == os.stat(data_dir).st_dev:      # Windows: серийный номер тома; Linux: устройство
         warnings.append("same_volume")
-    if any(_inside(real_root, cloud) for cloud in _cloud_roots()):
+    if cloudpaths.classify(root)["kind"] == cloudpaths.CLOUD or             any(_inside(real_root, cloud) for cloud in _cloud_roots()):
         warnings.append("cloud")
     return root, warnings
 

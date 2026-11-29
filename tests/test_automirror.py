@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))
 
 import autobackup  # noqa: E402
 import automirror  # noqa: E402
+import cloudpaths  # noqa: E402
 import dbguard  # noqa: E402
 import paths  # noqa: E402
 import settings  # noqa: E402
@@ -397,6 +398,9 @@ class MirrorTests(unittest.TestCase):
         root, warnings = automirror.check_place(str(self.other), data)
         self.assertEqual((root, warnings), (self.other, ["same_volume"]))
         with mock.patch.dict(os.environ, {"OneDrive": str(self.other.parent)}):
+            self.assertIn("cloud", automirror.check_place(str(self.other), data)[1])
+        cloud = {"kind": cloudpaths.CLOUD, "client": "Яндекс Диск", "basis": "registry"}
+        with mock.patch.object(cloudpaths, "classify", return_value=cloud):     # не только OneDrive
             self.assertIn("cloud", automirror.check_place(str(self.other), data)[1])
 
     def test_screen_sets_checks_and_switches_off(self):
