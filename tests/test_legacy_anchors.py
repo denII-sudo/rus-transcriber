@@ -113,36 +113,42 @@ QUESTIONS = [{"id": rid, "question": "Проверьте", "recommended": 0,
                           {"label": "Другое", "decision": {"text": "другое"}}]} for rid in ("r1", "r2", "r3")]
 
 
+def add_recording(db, folder, name, migrated=True, mutate=None, pack=True, new_store=False):
+    """Запись в базе db (new_store — создать базу) с аудио folder/name: (jp, md, версия пакета, recording_id)."""
+    audio = Path(folder) / name
+    audio.write_bytes(b"synthetic")
+    data = migrated_data(audio)
+    if not migrated:
+        data["quality"].pop("migration")
+    if mutate:
+        mutate(data)
+    layout = recordings.document_layout(audio)
+    layout["root"].mkdir()
+    store = recordings.initialize_store(db, display_name="Тест") if new_store else recordings.open_store(db)
+    try:
+        root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
+        rid = str(uuid.uuid4())
+        recordings.commit_worker_result(
+            store, data, audio, root_id, recordings.operation_context(store, "model"),
+            recording_id=rid, operation_id=str(uuid.uuid4()),
+            generated_at="2026-11-28T00:00:00Z", document_paths=targets)
+        recordings.materialize_recording(store, rid)
+    finally:
+        store.close()
+    jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
+    built = review_pack.build(jp, copy.deepcopy(QUESTIONS)) if pack else {"version": None}
+    return jp, md, built["version"], rid
+
+
 @contextlib.contextmanager
 def record(migrated=True, mutate=None, pack=True):
     """Запись в базе с собранным пакетом (pack=False — без пакета): (jp, md, версия, путь базы, recording_id)."""
     with tempfile.TemporaryDirectory(dir=_TMP) as temp:
-        root = Path(temp)
-        db, audio = root / "state.sqlite3", root / "sample.wav"
-        audio.write_bytes(b"synthetic")
-        data = migrated_data(audio)
-        if not migrated:
-            data["quality"].pop("migration")
-        if mutate:
-            mutate(data)
-        layout = recordings.document_layout(audio)
-        layout["root"].mkdir()
+        db = Path(temp) / "state.sqlite3"
         with mock.patch.object(settings.paths, "STATE_DB", db), \
                 mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
-            store = recordings.initialize_store(db, display_name="Тест")
-            try:
-                root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
-                rid = str(uuid.uuid4())
-                recordings.commit_worker_result(
-                    store, data, audio, root_id, recordings.operation_context(store, "model"),
-                    recording_id=rid, operation_id=str(uuid.uuid4()),
-                    generated_at="2026-11-28T00:00:00Z", document_paths=targets)
-                recordings.materialize_recording(store, rid)
-            finally:
-                store.close()
-            jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
-            built = review_pack.build(jp, copy.deepcopy(QUESTIONS)) if pack else {"version": None}
-            yield jp, md, built["version"], db, rid
+            jp, md, version, rid = add_recording(db, temp, "sample.wav", migrated, mutate, pack, new_store=True)
+            yield jp, md, version, db, rid
 
 
 def mismatches(db, rid):
@@ -409,7 +415,11 @@ class Report(Case):
 def repair(apply=True, approve=None):
     """Ремонт по базе папки данных (в record() это база теста). -> (отчёт, строки окна подтверждения)."""
     shown = []
-    rep = LA.repair_store(apply=apply, approve=approve or (lambda lines, args: shown.append(lines)))
+
+    def asked(lines, _args):
+        shown.append(lines)
+        return "dialog"
+    rep = LA.repair_store(apply=apply, approve=approve or asked)
     return rep, shown
 
 
@@ -675,6 +685,189 @@ class Repair(Case):
             self.assertEqual(asked.call_args[0][0], LA.REPAIR_ACTION)
             self.assertEqual(len(backups(db)), 1)
             self.assertEqual(self.texts(jp, self.place(jp, "r1")["word_ids"]), "подписали договор")
+
+
+def file_bytes(db):
+    """Байты базы и её служебных файлов SQLite (-wal, -shm, -journal); нет файла — None."""
+    return {suffix: (Path(str(db) + suffix).read_bytes() if Path(str(db) + suffix).exists() else None)
+            for suffix in ("", "-wal", "-shm", "-journal")}
+
+
+class RepairReview(Case):
+    """Находки Terra по №270 (T270-1…T270-5) и её сценарии приёмки 1–5, 9, 10 — на синтетике."""
+    texts, card = staticmethod(Repair.texts), staticmethod(Repair.card)
+    as_before_fix = Repair.as_before_fix
+
+    def test_partial_answer_is_taken_back(self):
+        """T270-1, сценарий 1: место привязано к «в» из «в срок», человек подтвердил «как есть» — отметка только на
+        «в». После ремонта место открыто, ответ снят и в истории, «срок» не выглядит подтверждённым."""
+        with record() as (jp, md, version, _db, _rid):
+            self.as_before_fix(jp, md, version, "r2", option=0)
+            self.assertEqual(self.human_marked(jp), ["в"])
+            self.assertEqual(self.place(jp, "r2")["status"], "resolved")
+            rep, shown = repair()
+            self.assertIn("r2", rep["plans"][0]["reopen"])
+            self.assertIn("не на все слова места", " ".join(shown[0]))
+            self.assertEqual(rep["results"][0]["reopened"], ["r2"])
+            self.assertEqual(self.human_marked(jp), [])
+            self.assertEqual(self.place(jp, "r2")["status"], "open")
+            self.assertEqual(self.texts(jp, self.place(jp, "r2")["word_ids"]), "в срок")
+            old = self.card(jp, "r2")["history"][-1]
+            self.assertEqual((old["answer"]["option"], old["applied"], old.get("reverted")), (0, False, True))
+
+    def test_partial_answer_without_snapshot_left(self):
+        with record() as (jp, md, _version, _db, _rid):
+            transcript.apply_review(jp, md, [{"id": "r2"}], by="human")       # внесено без снимка отмены
+            rep, _shown = repair()
+            self.assertEqual(rep["plans"][0]["left"], [{"id": "r2", "why": LA.LEFT_PARTIAL_NO_SNAPSHOT}])
+            self.assertEqual(self.texts(jp, self.place(jp, "r2")["word_ids"]), "в")
+
+    def test_applied_and_waiting_answers_both_in_history(self):
+        """T270-2, сценарий 2: «Другое» внесено на чужие слова, поверх ждёт «как есть» — оба в истории."""
+        with record() as (jp, md, version, _db, _rid):
+            self.as_before_fix(jp, md, version, "r1", option=1)
+            self.answer(jp, version, "r1", option=0)
+            self.assertIn("applied_answer", review_pack.answers_state(jp)["answers"]["r1"])
+            repair()
+            rows = [r for r in self.card(jp, "r1")["history"] if r.get("answer")]
+            self.assertEqual([(r["answer"]["option"], r["applied"], r.get("reverted", False)) for r in rows],
+                             [(1, False, True), (0, False, False)])
+            state = review_pack.answers_state(jp)
+            self.assertNotIn("r1", state["answers"])
+            self.assertNotIn("r1", state.get("applied_answers") or {})
+            self.assertEqual(self.place(jp, "r1")["status"], "open")
+
+    def test_change_while_asking_writes_nothing(self):
+        """T270-3, сценарий 3: пока человек отвечал, слова места правили — план другой: ни резерва, ни ремонта."""
+        with record() as (jp, md, _version, db, rid):
+            def approve(_lines, _args):
+                transcript.edit_span(jp, md, 3.35, 4.05, "в сроки", by="claude", resolve=False)
+                return "dialog"
+            with self.assertRaises(LA.PlanChanged):
+                repair(approve=approve)
+            self.assertEqual(backups(db), [])
+            self.assertEqual(self.texts(jp, self.place(jp, "r1")["word_ids"]), "с вами")
+            self.assertFalse(report(db, rid)["repaired"])
+
+    def test_change_under_lock_stops_before_writing(self):
+        """T270-3: план сверяется ещё раз под замком записи (после резерва)."""
+        with record() as (jp, md, _version, db, rid):
+            real, calls = LA.repair_plan, []
+
+            def plan(store, recording_id):
+                calls.append(recording_id)
+                if len(calls) == 3:       # показ, сверка перед резервом, под замком
+                    transcript.edit_span(jp, md, 3.35, 4.05, "в сроки", by="claude", resolve=False)
+                return real(store, recording_id)
+            with mock.patch.object(LA, "repair_plan", side_effect=plan):
+                rep, _shown = repair()
+            self.assertEqual(len(calls), 3)
+            self.assertIn(LA.PLAN_CHANGED, rep["stopped"]["error"])
+            self.assertEqual(rep["results"], [])
+            self.assertEqual(len(backups(db)), 1)
+            self.assertFalse(report(db, rid)["repaired"])
+            self.assertIn("0 из 1", LA.stopped_text(rep))
+
+    def test_failure_on_second_recording_stops_with_report(self):
+        """T270-4, сценарий 4: две записи, сбой записи второй — первая отремонтирована целиком, вторая не тронута,
+        отчёт есть; повторный запуск доделывает."""
+        with record() as (jp, _md, _version, db, rid):
+            jp2, _md2, _v2, rid2 = add_recording(db, Path(db).parent, "second.wav")
+            real, calls = recordings.commit_recording_data, []
+
+            def commit(*args, **kwargs):
+                calls.append(args[1])
+                if len(calls) == 2:
+                    raise RuntimeError("обрыв")
+                return real(*args, **kwargs)
+            with mock.patch.object(recordings, "commit_recording_data", side_effect=commit):
+                rep, _shown = repair()
+            first, second = calls
+            self.assertEqual(rep["stopped"]["recording_id"], second)
+            self.assertIn("обрыв", rep["stopped"]["error"])
+            self.assertEqual(len(rep["results"]), 1)
+            self.assertTrue(rep["results"][0]["committed"])
+            self.assertEqual(report(db, first)["repaired"], 2)
+            self.assertEqual(report(db, second)["repaired"], 0)
+            other = jp2 if second == rid2 else jp
+            self.assertEqual(self.texts(other, self.place(other, "r1")["word_ids"]), "с вами")
+            text = LA.stopped_text(rep)
+            self.assertIn("1 из 2", text)
+            self.assertIn("Эта запись не изменена", text)
+            again, _shown = repair()
+            self.assertNotIn("stopped", again)
+            self.assertEqual((again["totals"]["fix"], again["totals"]["done"]), (2, 2))
+            self.assertEqual(report(db)["repaired"], 4)
+            self.assertIn(rid, (first, second))
+
+    def test_failure_after_commit_is_reported(self):
+        """T270-4: сбой выгрузки файлов после записи в базу — отчёт говорит, что внесено, а файлы не обновлены."""
+        with record() as (_jp, _md, _version, db, rid):
+            with mock.patch.object(recordings, "materialize_recording", side_effect=OSError("диск занят")):
+                rep, _shown = repair()
+            self.assertTrue(rep["results"][0]["committed"])
+            self.assertIn("диск занят", rep["stopped"]["documents_error"])
+            self.assertIn("внесён в базу", LA.stopped_text(rep))
+            self.assertEqual(report(db, rid)["repaired"], 2)
+
+    def test_confirm_off_does_not_repair(self):
+        """T270-5, сценарий 5: confirm_mode: off ремонт не разрешает; отказ и отсутствие ответа — тоже."""
+        import confirm
+        import rt
+        with record() as (_jp, _md, _version, db, rid):
+            before = head(db, rid)
+            with self.assertRaises(confirm.NotConfirmed) as ex:
+                repair(approve=lambda _lines, _args: "off")
+            self.assertEqual(str(ex.exception), LA.OFF_REFUSED)
+            with mock.patch.object(confirm, "mode", return_value="off"), mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(rt.main(["legacy-anchor-repair", "--apply"]), 2)
+            self.assertIn("confirm_mode: off", err.getvalue())
+            with mock.patch.object(confirm, "mode", return_value="dialog"), \
+                    mock.patch.object(confirm, "dialog_available", return_value=True), \
+                    mock.patch.object(confirm, "ask_dialog", return_value=False), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(rt.main(["legacy-anchor-repair", "--apply"]), 2)
+            self.assertEqual(head(db, rid), before)
+            self.assertEqual(backups(db), [])
+
+    def test_confirmation_bound_to_exact_plan(self):
+        """T270-3, сценарий 5: подтверждение относится к точному плану — отпечаток с местами и их словами."""
+        with record() as (_jp, _md, _version, db, rid):
+            got = []
+
+            def approve(_lines, args):
+                got.append(args)
+                return "terminal"
+            repair(approve=approve)
+            fix = got[0]["plans"][0]["fix"]
+        self.assertEqual(set(fix), {"r1", "r2"})
+        self.assertTrue(all(isinstance(ids, list) and ids for ids in fix.values()))
+        self.assertEqual(got[0]["plans"][0]["recording_id"], rid)
+
+    def test_repeat_adds_no_revision(self):
+        """Сценарий 9: повторный запуск — без ревизий, резервов и снятия ответов."""
+        with record() as (jp, md, version, db, rid):
+            self.as_before_fix(jp, md, version, "r1", option=1)
+            repair()
+            after = head(db, rid)
+            again, shown = repair()
+            self.assertEqual((again["totals"]["fix"], again["totals"]["reopen"], shown), (0, 0, []))
+            self.assertEqual(head(db, rid), after)
+            self.assertEqual(len(backups(db)), 1)
+
+    def test_plan_leaves_database_files_alone(self):
+        """Сценарий 10: без --apply не меняются ни база, ни её служебные файлы, ни файлы записи."""
+        with record() as (jp, md, _version, db, _rid):
+            files = [Path(jp), Path(md)]
+            before, docs = file_bytes(db), [p.read_bytes() for p in files]
+            repair(apply=False)
+            after = file_bytes(db)
+            self.assertEqual([p.read_bytes() for p in files], docs, "файлы записи изменились")
+            self.assertEqual(after[""], before[""], "база изменилась")
+            # чтение базы в режиме WAL (как у всей программы, recordings.open_store) может оставить пустой -wal и
+            # индекс -shm; записей в -wal нет, журнала отката нет
+            self.assertIn(after["-wal"], (before["-wal"], b""))
+            self.assertEqual(after["-journal"], before["-journal"])
 
 
 if __name__ == "__main__":

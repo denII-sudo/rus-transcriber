@@ -27,6 +27,10 @@
   открывается; без снимка место не трогается — его решает человек;
 - карточка открытого места в пакете получает новую редакцию по верным словам; прежний ответ человека не стирается, а
   остаётся в истории карточки с пометкой «не применён», и человек отвечает заново.
+- ответ, подтвердивший не все слова места (неполная привязка), снимается так же (T270-1); внесённый и ждущий ответы
+  карточки оба остаются в её истории (T270-2).
+- подтверждение — только человеком (не confirm_mode: off, T270-5) и на точный план: план изменился — ничего не
+  пишется (T270-3); сбой на записи останавливает ремонт с отчётом, записи до неё целы и отремонтированы целиком (T270-4).
 """
 import copy
 
@@ -246,6 +250,18 @@ LEFT_WORDS_CHANGED = "слова этого времени правили пос
 LEFT_NO_TARGET = "по времени места слов не найдено — какие слова верны, решает человек"
 LEFT_NO_SNAPSHOT = ("ответ человека внесён на чужие слова, а снять его нельзя: нет снимка отмены или участок с тех "
                     "пор меняли — решает человек")
+LEFT_PARTIAL_NO_SNAPSHOT = ("ответ человека подтвердил не все слова места, а снять его нельзя: нет снимка отмены или "
+                            "участок с тех пор меняли — решает человек")
+# T270-3: план под замком записи не совпал с подтверждённым — ничего не записано
+PLAN_CHANGED = ("запись изменилась после того, как ремонт показали на подтверждение: план ремонта стал другим. "
+                "Ничего не записано; запустите ремонт заново — он покажет новый план")
+# T270-5: ремонт данных — только по подтверждению человека, режим без подтверждения его не разрешает
+OFF_REFUSED = ("Ремонт мест записей требует подтверждения человека, а в настройках подтверждение выключено "
+               "(confirm_mode: off). Ничего не выполнено: включите подтверждение и запустите ремонт заново.")
+
+
+class PlanChanged(RuntimeError):
+    """T270-3: план ремонта записи под замком не совпал с подтверждённым."""
 _CARD_FIELDS = ("question", "options", "recommended", "answer_mode", "note")
 
 
@@ -350,9 +366,14 @@ def repair_plan(store, recording_id):
         # ответ человека лёг на чужие слова (как до S24): отметка этой карточки на словах вне времени места — на
         # прежних словах привязки или на словах, которые вписал вариант ответа (на них её перенёс _relink_places)
         wrong = any(_marked_by_card(words_now.get(x), aid) for x in (set(found["bound"]) | set(ids_now)) - set(target))
-        if wrong and not (aid in applied and snapshots.get(aid)):
-            plan["left"].append({"id": aid, "why": LEFT_NO_SNAPSHOT})
+        # T270-1: ответ человека лёг не на все слова места (неполная привязка): он подтвердил часть слов, место
+        # закрыто — после исправления привязки остальные слова выглядели бы подтверждёнными; ответ тоже снимается
+        marked = {x for x in target if _marked_by_card(words_now.get(x), aid)}
+        partial = not wrong and bool(marked) and marked != set(target)
+        if (wrong or partial) and not (aid in applied and snapshots.get(aid)):
+            plan["left"].append({"id": aid, "why": LEFT_PARTIAL_NO_SNAPSHOT if partial else LEFT_NO_SNAPSHOT})
             continue
+        wrong = wrong or partial
         if not wrong and ids_now != found["bound"]:
             plan["left"].append({"id": aid, "why": LEFT_RELINKED})
             continue
@@ -390,8 +411,18 @@ def _undo_marks(jp, md, aid, snapshot):
     return True
 
 
-def _repair_recording(store, recording_id, actor):
-    """Ремонт одной записи одной ревизией (автор — actor). План пересчитывается под замком записи."""
+def plan_fingerprint(plan):
+    """Что именно делает ремонт записи — для сверки с подтверждённым (T270-3) и отпечатка подтверждения."""
+    return {"recording_id": plan["recording_id"], "fix": {aid: sorted(ids) for aid, ids in plan["fix"].items()},
+            "reopen": sorted(plan["reopen"]), "cards": sorted(plan["cards"]),
+            "left": sorted(row["id"] for row in plan["left"])}
+
+
+def _repair_recording(store, recording_id, actor, confirmed=None):
+    """Ремонт одной записи одной ревизией (автор — actor). План пересчитывается под замком записи и сверяется с
+    подтверждённым (confirmed — plan_fingerprint): другой — PlanChanged, ничего не записано (T270-3). Запись
+    в базу — одна транзакция; сбой выгрузки файлов или пересборки конспектов после неё — в out["documents_error"]
+    (T270-4): ремонт в базе есть, файлы записи не обновлены."""
     import conspect
     import documents
     import recordings
@@ -401,6 +432,8 @@ def _repair_recording(store, recording_id, actor):
     jp, md = str(binding["root"] / binding["paths"]["json"]), str(binding["root"] / binding["paths"]["md"])
     with conspect.write_lock(jp):
         plan = repair_plan(store, recording_id)
+        if confirmed is not None and plan_fingerprint(plan) != confirmed:
+            raise PlanChanged(PLAN_CHANGED)
         out = {"recording_id": recording_id, "fixed": [], "reopened": [], "cards": [], "done": plan["done"],
                "left": list(plan["left"]), "written": False}
         if not plan["fix"]:
@@ -421,12 +454,12 @@ def _repair_recording(store, recording_id, actor):
                     cards = [x for x in cards if x != aid]
                     out["left"].append({"id": aid, "why": LEFT_NO_SNAPSHOT})
                     continue
-                # ответ человека не стирается: он больше не внесён и уходит в историю новой редакции карточки
+                # ответ человека не стирается: он больше не внесён и уходит в историю новой редакции карточки. Отметку
+                # внесения и копию внесённого ответа (если поверх ждёт другой) снимает upsert_cards с reverted —
+                # так в истории остаются оба ответа (T270-2); без новой редакции они снимаются ниже
                 pack = draft["state"]
-                for field in ("applied_answers", "undo_snapshots", "outcome_details"):
-                    if isinstance(pack.get(field), dict):
-                        pack[field].pop(aid, None)
-                (pack.get("answers", {}).get(aid) or {}).pop("applied_answer", None)
+                if isinstance(pack.get("outcome_details"), dict):
+                    pack["outcome_details"].pop(aid, None)
                 out["reopened"].append(aid)
             if fix:
                 data = T.load(jp)
@@ -440,10 +473,19 @@ def _repair_recording(store, recording_id, actor):
                 items = {it.get("id"): it for it in (P.manifest(jp) or {}).get("items") or []}
                 questions = [{**{k: items[aid][k] for k in _CARD_FIELDS if items[aid].get(k) is not None}, "id": aid}
                              for aid in cards if aid in items]
-                rep = P.upsert_cards(jp, questions, why=CARD_WHY, actor=actor)
+                rep = P.upsert_cards(jp, questions, why=CARD_WHY, actor=actor, reverted=out["reopened"])
                 out["cards"] = [row["id"] for row in rep.get("replaced") or []]
                 if rep.get("skipped"):
                     out["cards_skipped"] = rep["skipped"]
+            pack = draft["state"]
+            for aid in out["reopened"]:
+                if aid in out["cards"]:
+                    continue
+                # новой редакции нет: снятый ответ остаётся ответом карточки, но больше не внесён
+                for field in ("applied_answers", "undo_snapshots"):
+                    if isinstance(pack.get(field), dict):
+                        pack[field].pop(aid, None)
+                (pack.get("answers", {}).get(aid) or {}).pop("applied_answer", None)
             # пакет не менялся (нет снятых ответов и новых карточек; у записи может не быть пакета вовсе) — его поля
             # в данных записи уже прежние: слияние с состоянием пакета не нужно
             candidate = (recordings.merge_answer_draft(draft["data"], draft["state"]) if draft["state"] != state
@@ -455,12 +497,16 @@ def _repair_recording(store, recording_id, actor):
                 raise storage.Conflict("recording changed while repairing")
         result = recordings.commit_recording_data(store, recording_id, candidate, expected, context=context,
                                                   precommit=verify)
-        if not result.get("unchanged"):
-            completed = recordings.materialize_recording(store, recording_id)
-            documents.require_written(store, recording_id, result["document_revision"], completed)
-            out["written"] = True
-        out.update(source_revision=result["source_revision"], review_revision=result["review_revision"],
-                   conspects=recordings.refresh_conspects(store, recording_id, jp))
+        out.update(committed=not result.get("unchanged"), source_revision=result["source_revision"],
+                   review_revision=result["review_revision"])
+        try:
+            if not result.get("unchanged"):
+                completed = recordings.materialize_recording(store, recording_id)
+                documents.require_written(store, recording_id, result["document_revision"], completed)
+                out["written"] = True
+            out["conspects"] = recordings.refresh_conspects(store, recording_id, jp)
+        except Exception as ex:      # ремонт в базе уже есть: сказать, что файлы не обновлены, а не потерять отчёт
+            out["documents_error"] = f"{type(ex).__name__}: {ex}"
     return out
 
 
@@ -474,7 +520,8 @@ def confirmation_lines(totals, backup_dir):
     """Что увидит человек в окне подтверждения: словами программы, без слов стенограмм."""
     return [f"Записей из переноса старых файлов с ошибочными местами: {totals['recordings']}.",
             f"Местам вернуть слова, которые стоят в стенограмме в их время: {totals['fix']}.",
-            f"Из них снять ответ человека, внесённый на чужие слова, и открыть место: {totals['reopen']} "
+            "Из них снять ответ человека, внесённый на чужие слова или не на все слова места, и открыть место: "
+            f"{totals['reopen']} "
             "(ответ не стирается — он останется в истории карточки, ответить нужно заново).",
             f"Карточек с новой редакцией по верным словам: {totals['cards']}.",
             f"Мест, которые ремонт не трогает (их решает человек): {totals['left']}.",
@@ -485,8 +532,13 @@ def confirmation_lines(totals, backup_dir):
 def repair_store(recording_ids=None, *, apply=False, approve=None, actor="model"):
     """План ремонта по базе папки данных или — при apply — ремонт.
 
-    apply: approve(lines, args) — подтверждение человека (confirm.require; бросает confirm.NotConfirmed), затем
-    резерв базы в db-backups (не удался — ничего не пишется), затем по записи одной ревизией."""
+    apply: approve(lines, args) — подтверждение человека (confirm.require: 'dialog' или 'terminal'; бросает
+    confirm.NotConfirmed). Ответ 'off' (подтверждение выключено) ремонт не разрешает — NotConfirmed(OFF_REFUSED)
+    (T270-5). args — отпечаток точного плана: по нему одобряется ремонт в терминале, и тот же план сверяется перед
+    резервом и под замком каждой записи — другой план ничего не пишет (T270-3). Затем резерв базы в db-backups (не
+    удался — ничего не пишется), затем по записи одной ревизией. Сбой на записи останавливает ремонт: записи до неё
+    отремонтированы целиком, она и следующие не тронуты — report["stopped"], повторный запуск доделает (T270-4)."""
+    import confirm
     import recordings
     from datetime import datetime, timezone
     store = recordings.open_store(readonly=not apply)
@@ -499,17 +551,52 @@ def repair_store(recording_ids=None, *, apply=False, approve=None, actor="model"
         if not apply or not totals["fix"] or not_found:
             return report
         folder = recordings.review_events_backup_dir(store)
-        args = {"recordings": sorted(p["recording_id"] for p in plans if p["fix"]),
-                "fix": sorted([p["recording_id"], aid] for p in plans for aid in p["fix"])}
-        approve(confirmation_lines(totals, folder), args)
+        todo = [p for p in plans if p["fix"]]
+        args = {"plans": [plan_fingerprint(p) for p in todo]}
+        if approve(confirmation_lines(totals, folder), args) not in ("dialog", "terminal"):
+            raise confirm.NotConfirmed(OFF_REFUSED)
+        # T270-3: пока человек отвечал, запись могли изменить — до резерва и записей план должен быть тем же
+        if [plan_fingerprint(repair_plan(store, p["recording_id"])) for p in todo] != args["plans"]:
+            raise PlanChanged(PLAN_CHANGED)
         folder.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         target = folder / f"state-before-legacy-anchor-repair-{stamp}.sqlite3"
-        if target.exists():
-            raise FileExistsError(str(target))
+        n = 1
+        while target.exists():          # повторный запуск в ту же секунду: прежний резерв не затирается
+            n += 1
+            target = folder / f"state-before-legacy-anchor-repair-{stamp}-{n}.sqlite3"
         store.backup(target, allow_damaged_copies=True)
         report["backup"] = str(target)
-        report["results"] = [_repair_recording(store, p["recording_id"], actor) for p in plans if p["fix"]]
+        report["results"] = []
+        for n, (p, confirmed) in enumerate(zip(todo, args["plans"])):
+            try:
+                result = _repair_recording(store, p["recording_id"], actor, confirmed)
+            except Exception as ex:      # запись не тронута (одна транзакция); остальные — не начаты
+                report["stopped"] = {"recording_id": p["recording_id"], "error": f"{type(ex).__name__}: {ex}",
+                                     "not_started": [q["recording_id"] for q in todo[n + 1:]]}
+                break
+            report["results"].append(result)
+            if result.get("documents_error"):
+                report["stopped"] = {"recording_id": p["recording_id"], "documents_error": result["documents_error"],
+                                     "not_started": [q["recording_id"] for q in todo[n + 1:]]}
+                break
         return report
     finally:
         store.close()
+
+
+def stopped_text(report):
+    """Строка человеку об остановленном ремонте (T270-4); None — ремонт не останавливался."""
+    stop = report.get("stopped")
+    if not stop:
+        return None
+    done = sum(1 for r in report.get("results") or [] if r.get("committed"))
+    total = done + (0 if stop.get("documents_error") else 1) + len(stop.get("not_started") or [])
+    head = f"Ремонт остановлен на записи {stop['recording_id']}"
+    if stop.get("documents_error"):
+        head += (f": ремонт этой записи внесён в базу, но её файлы (стенограмма, конспекты) не обновлены — "
+                 f"{stop['documents_error']}. Обновить их можно sync_recording_documents или на экране программы")
+    else:
+        head += f": {stop['error']}. Эта запись не изменена"
+    return (f"{head}. Отремонтировано записей: {done} из {total}; каждая запись пишется одной ревизией — целиком "
+            f"или никак. Повторный запуск ремонта доделает остальное. Резерв базы до ремонта: {report.get('backup')}")

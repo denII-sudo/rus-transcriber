@@ -362,10 +362,16 @@ def run(a):
         except confirm.NotConfirmed as ex:
             say(str(ex))
             return 2
+        except legacy_anchors.PlanChanged as ex:
+            say("Ошибка: " + str(ex))
+            return 1
         out({"database": str(paths.STATE_DB), **report})
         if report["not_found"]:
             say("Ошибка: записи не найдены (или начало ID подходит к нескольким): " + ", ".join(report["not_found"])
                 + ". Ремонт не выполнялся")
+            return 1
+        if report.get("stopped"):
+            say("Ошибка: " + legacy_anchors.stopped_text(report))
             return 1
     elif c == "workflow-list":
         out(core.workflow_list(a.limit))
