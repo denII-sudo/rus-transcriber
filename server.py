@@ -181,9 +181,11 @@ def _cloud_answer(audio_path, cloud_documents):
     if cloud_documents not in question["scopes"]:
         raise ValueError("Клиент облака не определён: ответ возможен только для этой папки (cloud_documents=folder).")
     import cloud_decisions
-    method = confirm.require(CLOUD_DOCUMENTS_ACTION, {"audio": str(audio_path), "scope": cloud_documents},
+    # в окне — путь папки (T276-3); ответ несёт её ключ: папка к запуску другая — вопрос заново (T276-2)
+    method = confirm.require(CLOUD_DOCUMENTS_ACTION, {"audio": str(audio_path), "scope": cloud_documents,
+                                                      "folder": question["folder"]},
                              cloud_decisions.summary_lines(question, cloud_documents))
-    return {"scope": cloud_documents, "how": method}
+    return {"scope": cloud_documents, "how": method, "folder": question["folder"]}
 
 
 def _cloud_question_text(ex):

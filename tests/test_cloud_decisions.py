@@ -74,6 +74,17 @@ class Base(unittest.TestCase):
         return classify_as({self.cloud_a: CLOUD, self.cloud_b: CLOUD,
                             self.other: {"kind": "cloud", "client": "Dropbox", "basis": "tag"}})
 
+    @staticmethod
+    def key(folder):
+        return cloud_decisions.folder_key(Path(folder).resolve())
+
+    def ans(self, scope, how, folder):
+        """Ответ человека на вопрос о папке folder (ключ папки — из вопроса)."""
+        return {"scope": scope, "how": how, "folder": self.key(folder)}
+
+    def count(self, store):
+        return store.db.execute("SELECT COUNT(*) FROM cloud_decisions").fetchone()[0]
+
 
 class TableTests(Base):
     def test_new_store_has_table_and_schema_stays_4(self):
@@ -139,21 +150,31 @@ class TableTests(Base):
 class GateTests(Base):
     def test_local_is_ok_without_question(self):
         with classify_as({}):
-            self.assertEqual(cloud_decisions.require(self.store(), self.cloud_a / "rec.wav"), ([], False))
+            self.assertEqual(cloud_decisions.require(self.store(), self.cloud_a / "rec.wav"), ([], None))
 
     def test_incomplete_check_warns_without_question(self):
         with classify_as({}, {"kind": "unknown", "client": None, "basis": "incomplete"}):
             warnings, allowed = cloud_decisions.require(self.store(), self.cloud_a / "rec.wav")
         self.assertEqual(len(warnings), 1)
         self.assertIn("Не удалось до конца проверить", warnings[0])
-        self.assertFalse(allowed)
-        with classify_as({}, {"kind": "unknown", "client": None, "basis": None}):   # не Windows — без шума
-            self.assertEqual(cloud_decisions.require(self.store(), self.cloud_a / "rec.wav"), ([], False))
+        self.assertIsNone(allowed)
+        with classify_as({}, {"kind": "unknown", "client": None, "basis": None}), \
+                mock.patch.object(cloud_decisions, "_windows", return_value=False):   # не Windows — без шума
+            self.assertEqual(cloud_decisions.require(self.store(), self.cloud_a / "rec.wav"), ([], None))
+
+    def test_t276_5_unknown_without_basis_on_windows_warns(self):
+        # T276-5: общий сбой детектора (unknown без признака) на Windows не проходит молча
+        with classify_as({}, {"kind": "unknown", "client": None, "basis": None}), \
+                mock.patch.object(cloud_decisions, "_windows", return_value=True):
+            warnings, allowed = cloud_decisions.require(self.store(), self.cloud_a / "rec.wav")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Не удалось до конца проверить", warnings[0])
+        self.assertIsNone(allowed)
 
     def test_network_is_refused(self):
         with classify_as({}, {"kind": "network", "client": None, "basis": "unc"}):
             with self.assertRaises(cloud_decisions.CloudRefusal):
-                cloud_decisions.require(self.store(), self.cloud_a / "rec.wav", {"scope": "folder", "how": "dialog"})
+                cloud_decisions.require(self.store(), self.cloud_a / "rec.wav", self.ans("folder", "dialog", self.cloud_a))
 
     def test_cloud_asks_and_text_has_no_path(self):
         with self.clouds():
@@ -163,13 +184,38 @@ class GateTests(Base):
         self.assertEqual((question["client"], question["scopes"]), ("OneDrive", ["folder", "client"]))
         self.assertNotIn(str(self.root), question["text"])
         self.assertIn("OneDrive", question["text"])
+        self.assertEqual(question["folder"], self.key(self.cloud_a))
+        self.assertEqual(question["folder_path"], str(self.cloud_a.resolve()))
+
+    def test_t276_3_summary_shows_folder_path(self):
+        # T276-3: в окне подтверждения и в терминале видно, о какой папке вопрос
+        with self.clouds():
+            with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                cloud_decisions.require(self.store(), self.cloud_a / "rec.wav")
+        for scope in ("folder", "client"):
+            text = "\n".join(cloud_decisions.summary_lines(caught.exception.question, scope))
+            self.assertIn(str(self.cloud_a.resolve()), text)
+
+    def test_t276_2_answer_about_other_folder_is_a_question(self):
+        # T276-2: ответ на вопрос о папке A не разрешает запуск записи из папки B и не записывается
+        store = self.store()
+        with self.clouds():
+            for folder in (self.cloud_b, self.other):
+                with self.assertRaises(cloud_decisions.CloudQuestion):
+                    cloud_decisions.require(store, folder / "rec.wav", self.ans("folder", "screen", self.cloud_a))
+                with self.assertRaises(cloud_decisions.CloudQuestion):
+                    cloud_decisions.require(store, folder / "rec.wav", self.ans("client", "screen", self.cloud_a))
+            with self.assertRaises(cloud_decisions.CloudQuestion):    # папка не названа — тоже не ответ
+                cloud_decisions.require(store, self.cloud_a / "rec.wav", {"scope": "folder", "how": "dialog"})
+        self.assertEqual(self.count(store), 0)
 
     def test_folder_answer_covers_only_that_folder(self):
         store = self.store()
         with self.clouds():
             self.assertEqual(cloud_decisions.require(store, self.cloud_a / "rec.wav",
-                                                     {"scope": "folder", "how": "dialog"}), ([], True))
-            self.assertEqual(cloud_decisions.require(store, self.cloud_a / "rec.wav"), ([], False))
+                                                     self.ans("folder", "dialog", self.cloud_a)),
+                             ([], self.key(self.cloud_a)))
+            self.assertEqual(cloud_decisions.require(store, self.cloud_a / "rec.wav"), ([], None))
             with self.assertRaises(cloud_decisions.CloudQuestion):
                 cloud_decisions.require(store, self.cloud_b / "rec.wav")
         row = store.cloud_decision("folder", cloud_decisions.folder_key(self.cloud_a.resolve()))
@@ -178,8 +224,8 @@ class GateTests(Base):
     def test_client_answer_covers_other_folders_of_that_client_only(self):
         store = self.store()
         with self.clouds():
-            cloud_decisions.require(store, self.cloud_a / "rec.wav", {"scope": "client", "how": "screen"})
-            self.assertEqual(cloud_decisions.require(store, self.cloud_b / "rec.wav"), ([], False))
+            cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("client", "screen", self.cloud_a))
+            self.assertEqual(cloud_decisions.require(store, self.cloud_b / "rec.wav"), ([], None))
             with self.assertRaises(cloud_decisions.CloudQuestion):
                 cloud_decisions.require(store, self.other / "rec.wav")      # другой клиент — свой вопрос
 
@@ -187,8 +233,8 @@ class GateTests(Base):
         store = self.store()
         with self.clouds():
             warnings, allowed = cloud_decisions.require(store, self.cloud_a / "rec.wav",
-                                                        {"scope": "folder", "how": "off"})
-            self.assertTrue(allowed)
+                                                        self.ans("folder", "off", self.cloud_a))
+            self.assertEqual(allowed, self.key(self.cloud_a))
             self.assertIn("не записан", warnings[0])
             with self.assertRaises(cloud_decisions.CloudQuestion):          # при следующем запуске — снова вопрос
                 cloud_decisions.require(store, self.cloud_a / "rec.wav")
@@ -197,7 +243,7 @@ class GateTests(Base):
     def test_answer_not_from_human_is_a_question(self):
         store = self.store()
         with self.clouds():
-            for answer in ({"scope": "folder", "how": "model"}, {"scope": "all", "how": "dialog"}, {}):
+            for answer in (self.ans("folder", "model", self.cloud_a), self.ans("all", "dialog", self.cloud_a), {}):
                 with self.assertRaises(cloud_decisions.CloudQuestion):
                     cloud_decisions.require(store, self.cloud_a / "rec.wav", answer)
         self.assertEqual(store.db.execute("SELECT COUNT(*) FROM cloud_decisions").fetchone()[0], 0)
@@ -205,7 +251,8 @@ class GateTests(Base):
     def test_unknown_client_allows_only_folder(self):
         with classify_as({self.cloud_a: {"kind": "cloud", "client": None, "basis": "tag"}}):
             with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
-                cloud_decisions.require(self.store(), self.cloud_a / "rec.wav", {"scope": "client", "how": "dialog"})
+                cloud_decisions.require(self.store(), self.cloud_a / "rec.wav",
+                                        self.ans("client", "dialog", self.cloud_a))
         self.assertEqual(caught.exception.question["scopes"], ["folder"])
 
     def test_name_basis_is_also_asked_with_note(self):
@@ -218,9 +265,84 @@ class GateTests(Base):
         self.drop_table()
         store = self.store()
         with self.clouds():
-            cloud_decisions.require(store, self.cloud_a / "rec.wav", {"scope": "folder", "how": "terminal"})
+            cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("folder", "terminal", self.cloud_a))
         self.assertTrue(store.has_cloud_decisions())
         self.assertEqual(len(list((self.db.parent / "db-backups").glob("state-before-cloud-decisions-*"))), 1)
+
+
+class LinkTests(Base):
+    """T276-4: аудио — ссылка; вопрос и ответ — о папке, где worker создаст документы (папка цели ссылки)."""
+
+    def linked(self, link_folder, target_folder):
+        """Подмена разрешения ссылки: аудио в link_folder ведёт в target_folder (как Path.resolve у symlink)."""
+        def fake(audio_path):
+            folder = cloud_decisions.folder_of(audio_path)
+            if os.path.normcase(str(folder)) == os.path.normcase(str(link_folder)):
+                return Path(target_folder).resolve()
+            return folder.resolve()
+        return mock.patch.object(cloud_decisions, "documents_folder", side_effect=fake)
+
+    def test_local_link_to_cloud_file_asks_about_target_folder(self):
+        local = self.root / "local"
+        local.mkdir()
+        store = self.store()
+        with self.clouds(), self.linked(local, self.cloud_b):
+            with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                cloud_decisions.require(store, local / "rec.wav")
+            question = caught.exception.question
+            self.assertEqual(question["folder"], self.key(self.cloud_b))
+            self.assertEqual(question["folder_path"], str(self.cloud_b.resolve()))
+            _, allowed = cloud_decisions.require(store, local / "rec.wav", self.ans("folder", "dialog", self.cloud_b))
+        self.assertEqual(allowed, self.key(self.cloud_b))
+        self.assertIsNotNone(store.cloud_decision("folder", self.key(self.cloud_b)))
+        self.assertIsNone(store.cloud_decision("folder", self.key(local)))
+
+    def test_cloud_link_to_other_cloud_folder_is_about_target(self):
+        store = self.store()
+        with self.clouds(), self.linked(self.cloud_a, self.cloud_b):
+            with self.assertRaises(cloud_decisions.CloudQuestion):     # ответ о папке ссылки — не ответ
+                cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("folder", "dialog", self.cloud_a))
+            cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("folder", "dialog", self.cloud_b))
+        self.assertIsNone(store.cloud_decision("folder", self.key(self.cloud_a)))
+        self.assertIsNotNone(store.cloud_decision("folder", self.key(self.cloud_b)))
+
+    def test_cloud_link_to_local_file_needs_no_question(self):
+        local = self.root / "local"
+        local.mkdir()
+        with self.clouds(), self.linked(self.cloud_a, local):
+            self.assertEqual(cloud_decisions.require(self.store(), self.cloud_a / "rec.wav"), ([], None))
+
+    def test_network_link_is_refused_before_resolving(self):
+        with classify_as({self.cloud_a: {"kind": "network", "client": None, "basis": "unc"}}), \
+                mock.patch.object(cloud_decisions, "documents_folder") as resolve:
+            with self.assertRaises(cloud_decisions.CloudRefusal):
+                cloud_decisions.require(self.store(), self.cloud_a / "rec.wav")
+        resolve.assert_not_called()
+
+    def test_worker_permission_for_other_folder_does_not_create_folder(self):
+        # разрешение запуска — ключ папки; worker с папкой документов в другом месте спрашивает базу заново
+        out_dir = self.cloud_b / "rec.rus-transcriber"
+        with self.clouds():
+            with self.assertRaises(RuntimeError):
+                cloud_decisions.prepare_folder(self.store(), self.cloud_b / "rec.wav", out_dir,
+                                               cloud_allowed=self.key(self.cloud_a))
+            with self.assertRaises(RuntimeError):                      # прежний вид разрешения — не ключ
+                cloud_decisions.prepare_folder(self.store(), self.cloud_b / "rec.wav", out_dir, cloud_allowed=True)
+        self.assertFalse(os.path.lexists(out_dir))
+
+    def test_real_symlink_resolves_to_target_folder(self):
+        local = self.root / "local"
+        local.mkdir()
+        link = local / "rec.wav"
+        try:
+            os.symlink(self.cloud_b / "rec.wav", link)
+        except (OSError, NotImplementedError) as ex:
+            self.skipTest(f"символьную ссылку создать нельзя: {ex}")
+        self.assertEqual(cloud_decisions.folder_key(cloud_decisions.documents_folder(link)), self.key(self.cloud_b))
+        with self.clouds():
+            with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                cloud_decisions.require(self.store(), link)
+        self.assertEqual(caught.exception.question["folder"], self.key(self.cloud_b))
 
 
 class WorkerFolderTests(Base):
@@ -236,8 +358,8 @@ class WorkerFolderTests(Base):
         store = self.store()
         with self.clouds():
             cloud_decisions.prepare_folder(store, self.cloud_b / "rec.wav", self.cloud_b / "rec.rus-transcriber",
-                                           cloud_allowed=True)
-            cloud_decisions.require(store, self.cloud_a / "rec.wav", {"scope": "folder", "how": "dialog"})
+                                           cloud_allowed=self.key(self.cloud_b))
+            cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("folder", "dialog", self.cloud_a))
             cloud_decisions.prepare_folder(store, self.cloud_a / "rec.wav", self.cloud_a / "rec.rus-transcriber")
         self.assertTrue((self.cloud_a / "rec.rus-transcriber").is_dir())
         self.assertTrue((self.cloud_b / "rec.rus-transcriber").is_dir())
@@ -247,7 +369,8 @@ class WorkerFolderTests(Base):
         with classify_as({}), mock.patch.object(documents, "checked_root",
                                                 side_effect=ValueError("only local fixed drives are supported")):
             with self.assertRaises(RuntimeError) as caught:
-                cloud_decisions.prepare_folder(self.store(), self.cloud_a / "rec.wav", out_dir, cloud_allowed=True)
+                cloud_decisions.prepare_folder(self.store(), self.cloud_a / "rec.wav", out_dir,
+                                               cloud_allowed=self.key(self.cloud_a))
         self.assertIn("создать нельзя", str(caught.exception))
         self.assertFalse(os.path.lexists(out_dir))
 
@@ -384,9 +507,9 @@ class EntryTests(Base):
         with self.assertRaises(core.CloudQuestion):
             self.run_core(lambda c: c.start_transcription(audio))
         result, launch = self.run_core(lambda c: c.start_transcription(
-            audio, cloud_answer={"scope": "folder", "how": "dialog"}))
+            audio, cloud_answer=self.ans("folder", "dialog", self.cloud_a)))
         self.assertEqual(result["job_id"], "job-1")
-        self.assertTrue(launch.call_args.kwargs["initial_state"]["cloud_allowed"])
+        self.assertEqual(launch.call_args.kwargs["initial_state"]["cloud_allowed"], self.key(self.cloud_a))
         _, launch = self.run_core(lambda c: c.start_transcription(audio))       # ответ запомнен
         launch.assert_called_once()
 
@@ -416,14 +539,16 @@ class EntryTests(Base):
         import server
         audio = str(self.cloud_a / "rec.wav")
         question = {"text": "Запись лежит в облачной папке OneDrive.", "client": "OneDrive",
-                    "scopes": ["folder", "client"]}
+                    "scopes": ["folder", "client"], "folder": "key-a", "folder_path": r"C:\OneDrive\a"}
         with mock.patch.object(core, "cloud_question", return_value=question), \
                 mock.patch.object(core, "start_transcription", return_value={"job_id": "j", "file": audio}) as start, \
                 mock.patch.object(confirm, "require", return_value="dialog") as req:
             out = asyncio.run(server.start_transcription(audio, cloud_documents="client"))
         self.assertEqual(json.loads(out)["job_id"], "j")
-        self.assertEqual(start.call_args.kwargs["cloud_answer"], {"scope": "client", "how": "dialog"})
+        self.assertEqual(start.call_args.kwargs["cloud_answer"], {"scope": "client", "how": "dialog", "folder": "key-a"})
         self.assertIn("всех папках OneDrive", "\n".join(req.call_args.args[2]))
+        self.assertIn(r"C:\OneDrive\a", "\n".join(req.call_args.args[2]))      # T276-3: путь — в окне
+        self.assertEqual(req.call_args.args[1]["folder"], "key-a")              # окна разных папок — разные
         with mock.patch.object(core, "cloud_question", return_value=question), \
                 mock.patch.object(core, "start_transcription") as start, \
                 mock.patch.object(confirm, "require", side_effect=confirm.NotConfirmed("Человек не подтвердил")):
@@ -437,7 +562,7 @@ class EntryTests(Base):
         import server
         audio = str(self.cloud_a / "rec.wav")
         question = {"text": "Запись лежит в облачной папке OneDrive.", "client": "OneDrive",
-                    "scopes": ["folder", "client"]}
+                    "scopes": ["folder", "client"], "folder": "key-a", "folder_path": r"C:\OneDrive\a"}
         with mock.patch.object(core, "start_transcription", side_effect=core.CloudQuestion(question)):
             out = asyncio.run(server.start_transcription(audio))
         self.assertIn('cloud_documents="folder"', out)
@@ -447,7 +572,7 @@ class EntryTests(Base):
                 mock.patch.object(confirm, "require", return_value="off"):
             out = asyncio.run(server.start_workflow(audio, cloud_documents="folder"))
         self.assertEqual(json.loads(out)["request_id"], "r")
-        self.assertEqual(start.call_args.kwargs["cloud_answer"], {"scope": "folder", "how": "off"})
+        self.assertEqual(start.call_args.kwargs["cloud_answer"], {"scope": "folder", "how": "off", "folder": "key-a"})
         out = asyncio.run(server.start_workflow(audio, cloud_documents="всё"))
         self.assertIn("error", json.loads(out))
 
@@ -455,7 +580,7 @@ class EntryTests(Base):
         import core
         import rt
         question = {"text": "Запись лежит в облачной папке OneDrive.", "client": "OneDrive",
-                    "scopes": ["folder", "client"]}
+                    "scopes": ["folder", "client"], "folder": "key-a", "folder_path": r"C:\OneDrive\a"}
         calls = []
 
         def start(answer):
@@ -473,12 +598,13 @@ class EntryTests(Base):
         import core
         import rt
         question = {"text": "Запись лежит в облачной папке OneDrive.", "client": "OneDrive",
-                    "scopes": ["folder", "client"]}
+                    "scopes": ["folder", "client"], "folder": "key-a", "folder_path": r"C:\OneDrive\a"}
 
         class Tty(io.StringIO):
             def isatty(self):
                 return True
-        for reply, expected in (("2", {"scope": "client", "how": "terminal"}), ("нет", None), ("", None)):
+        for reply, expected in (("2", {"scope": "client", "how": "terminal", "folder": "key-a"}), ("нет", None),
+                                ("", None)):
             calls = []
 
             def start(answer):
@@ -486,10 +612,12 @@ class EntryTests(Base):
                 if answer is None:
                     raise core.CloudQuestion(question)
                 return {"job_id": "j"}
+            err = io.StringIO()
             with self.subTest(reply=reply), mock.patch.object(sys, "stdin", Tty(reply + "\n")), \
-                    mock.patch.object(sys, "stdout", Tty()), mock.patch.object(sys, "stderr", io.StringIO()), \
+                    mock.patch.object(sys, "stdout", Tty()), mock.patch.object(sys, "stderr", err), \
                     mock.patch.object(rt, "log"):
                 result = rt.start_with_cloud_answer(start)
+            self.assertIn(r"C:\OneDrive\a", err.getvalue())          # T276-3: путь папки — в терминале
             self.assertEqual(calls[1:], [expected] if expected else [])
             self.assertEqual(result is None, expected is None)
 
@@ -524,27 +652,93 @@ class ScreenTests(Base):
         finally:
             conn.close()
 
-    def test_screen_asks_and_server_requires_answer(self):
+    def screen_start(self, fake=None):
         import core
+
+        def fake_start(audio_path, policy, cloud_answer=None):
+            # настоящая проверка ядра (вопрос, запись ответа), без запроса процесса; соединение — в потоке сервера
+            store = storage.open_store(self.db)
+            try:
+                return {"request_id": "r", "warnings": core._cloud_require(store, audio_path, cloud_answer)[0]}
+            finally:
+                store.close()
+        return mock.patch.object(core, "start_workflow", side_effect=fake or fake_start)
+
+    def test_screen_asks_and_server_requires_answer_with_ticket(self):
         audio = str(self.cloud_a / "rec.wav")
         body = {"audio": audio, "require_conspect": False, "allow_cloud_model": False}
-        with self.clouds():
+        with self.clouds(), self.screen_start() as start:
             status, checked = self.post("api/start/check", {"audio": audio})
             self.assertEqual(status, 200)
-            self.assertEqual(checked["cloud_question"]["scopes"], ["folder", "client"])
-            def fake_start(audio_path, policy, cloud_answer=None):
-                if cloud_answer is None:
-                    raise core.CloudQuestion(checked["cloud_question"])
-                return {"request_id": "r"}
-            with mock.patch.object(core, "start_workflow", side_effect=fake_start) as start:
-                status, refused = self.post("api/start", body)
-                self.assertEqual(status, 409)
-                self.assertIn("cloud_question", refused)
-                status, bad = self.post("api/start", {**body, "cloud_answer": "всё"})
-                self.assertEqual(status, 400)
-                status, started = self.post("api/start", {**body, "cloud_answer": "folder"})
-                self.assertEqual((status, started["request_id"]), (200, "r"))
-            self.assertEqual(start.call_args.kwargs["cloud_answer"], {"scope": "folder", "how": "screen"})
+            question = checked["cloud_question"]
+            self.assertEqual(question["scopes"], ["folder", "client"])
+            self.assertEqual(question["folder_path"], str(self.cloud_a.resolve()))
+            status, refused = self.post("api/start", body)
+            self.assertEqual(status, 409)
+            self.assertTrue(refused["cloud_question"]["ticket"])           # новый вопрос — со своим билетом
+            status, bad = self.post("api/start", {**body, "cloud_answer": "всё", "cloud_ticket": question["ticket"]})
+            self.assertEqual(status, 400)
+            status, started = self.post("api/start", {**body, "cloud_answer": "folder",
+                                                      "cloud_ticket": refused["cloud_question"]["ticket"]})
+            self.assertEqual((status, started["request_id"]), (200, "r"))
+        self.assertEqual(start.call_args.kwargs["cloud_answer"],
+                         {"scope": "folder", "how": "screen", "folder": self.key(self.cloud_a)})
+        self.assertIsNotNone(self.store().cloud_decision("folder", self.key(self.cloud_a)))
+
+    def test_t276_1_direct_answer_without_shown_question_is_refused(self):
+        # T276-1: прямой запрос с ответом, без вопроса, показанного страницей, ничего не записывает и не запускает
+        audio = str(self.cloud_a / "rec.wav")
+        body = {"audio": audio, "require_conspect": False, "allow_cloud_model": False}
+        with self.clouds(), self.screen_start() as start:
+            for extra in ({}, {"cloud_ticket": ""}, {"cloud_ticket": "выдуманный"}):
+                for answer in ("folder", "client"):
+                    status, out = self.post("api/start", {**body, "cloud_answer": answer, **extra})
+                    self.assertEqual(status, 400, (answer, extra))
+                    self.assertIn("не относится к показанному вопросу", out["error"])
+            status, checked = self.post("api/start/check", {"audio": audio})
+            ticket = checked["cloud_question"]["ticket"]
+            status, _ = self.post("api/start", {**body, "cloud_answer": "folder", "cloud_ticket": ticket})
+            self.assertEqual(status, 200)
+            status, _ = self.post("api/start", {**body, "cloud_answer": "client", "cloud_ticket": ticket})
+            self.assertEqual(status, 400)                                  # билет одноразовый
+        self.assertEqual(start.call_count, 1)
+        store = self.store()
+        self.assertEqual(self.count(store), 1)
+        self.assertIsNone(store.cloud_decision("client", "onedrive"))
+
+    def test_t276_2_answer_for_record_a_is_not_applied_to_record_b(self):
+        # T276-2: вопрос показан о записи в папке A, поле сменилось на запись B (другой клиент) — ответ не для B
+        audio_a, audio_b = str(self.cloud_a / "rec.wav"), str(self.other / "rec.wav")
+        with self.clouds(), self.screen_start() as start:
+            _, checked = self.post("api/start/check", {"audio": audio_a})
+            status, out = self.post("api/start", {"audio": audio_b, "require_conspect": False,
+                                                  "allow_cloud_model": False, "cloud_answer": "client",
+                                                  "cloud_ticket": checked["cloud_question"]["ticket"]})
+        self.assertEqual(status, 400)
+        start.assert_not_called()
+        self.assertEqual(self.count(self.store()), 0)
+
+    def test_t276_2_folder_changed_after_question_asks_again(self):
+        # между вопросом и ответом папка документов записи стала другой (ссылка перенаправлена) — вопрос заново
+        audio = str(self.cloud_a / "rec.wav")
+        with self.clouds(), self.screen_start():
+            _, checked = self.post("api/start/check", {"audio": audio})
+            with mock.patch.object(cloud_decisions, "documents_folder", return_value=self.cloud_b.resolve()):
+                status, out = self.post("api/start", {"audio": audio, "require_conspect": False,
+                                                      "allow_cloud_model": False, "cloud_answer": "folder",
+                                                      "cloud_ticket": checked["cloud_question"]["ticket"]})
+        self.assertEqual(status, 409)
+        self.assertEqual(out["cloud_question"]["folder"], self.key(self.cloud_b))
+        self.assertEqual(self.count(self.store()), 0)
+
+    def test_t276_2_page_sends_the_record_the_question_was_about(self):
+        page = (Path(__file__).resolve().parent.parent / "workflow.html").read_text(encoding="utf-8")
+        block = page[page.index("async function startRequest"):page.index('$("refresh").onclick')]
+        start_fn = block[:block.index("function showCloudQuestion")]
+        self.assertNotIn('$("audio").value', start_fn)              # не текущее поле, а запись вопроса
+        self.assertIn("body.cloud_ticket = ticket", start_fn)
+        self.assertIn("startRequest(audio, answer, q.ticket)", block)
+        self.assertIn('$("audio").addEventListener("input"', block)   # смена поля убирает старый вопрос
 
     def test_page_uses_own_buttons_not_browser_dialogs(self):
         page = (Path(__file__).resolve().parent.parent / "workflow.html").read_text(encoding="utf-8")

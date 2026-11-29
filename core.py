@@ -43,7 +43,8 @@ class CoreError(Exception):
 
 class CloudQuestion(CoreError):
     """БД-8б (а): запуск не начат — запись в облачной папке, нужен ответ человека. question — что спросить
-    (text, client, scopes); слой управления получает ответ человека и повторяет запуск с cloud_answer."""
+    (text, client, scopes, folder, folder_path); слой управления получает ответ человека и повторяет запуск с
+    cloud_answer, где folder — ключ папки из вопроса."""
 
     def __init__(self, question):
         super().__init__(question["text"])
@@ -78,7 +79,7 @@ def cloud_question(audio_path):
         store.close()
     if state["state"] != "ask":
         return None
-    return {key: state[key] for key in ("text", "client", "scopes")}
+    return {key: state[key] for key in ("text", "client", "scopes", "folder", "folder_path")}
 
 
 # ---------- процессы и статусы задач ----------
@@ -418,7 +419,7 @@ def start_transcription(audio_path, num_speakers=0, emotions=True, vocab_path=""
                 initial_state["workflow_request_id"] = workflow_request_id
             cloud_warnings, cloud_allowed = _cloud_require(store, src, cloud_answer)
             if cloud_allowed:
-                initial_state["cloud_allowed"] = True
+                initial_state["cloud_allowed"] = cloud_allowed      # ключ папки: worker сверяет со своей
         finally:
             store.close()
     except (OSError, storage.StorageError) as ex:

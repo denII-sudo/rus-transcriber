@@ -1732,7 +1732,7 @@ def main():
         store = recordings.open_store()
         try:
             import cloud_decisions
-            cloud_decisions.prepare_folder(store, src, out_dir, bool(st.data.get("cloud_allowed")))
+            cloud_decisions.prepare_folder(store, src, out_dir, st.data.get("cloud_allowed"))
             root_id, document_paths = recordings.prepare_new_layout(store, out_dir, layout["paths"])
             context = st.data.get("recording_context")
             if context is None and not a.status:

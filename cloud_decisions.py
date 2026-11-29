@@ -9,6 +9,11 @@
 Отвечает только человек: окно подтверждения (MCP), терминал (rt.py) или кнопка локального экрана. При
 confirm_mode=off запуск идёт, но ответ не записывается: это не слово человека. Неполная проверка папки — без
 вопроса, предупреждение в ответе запуска. Сетевой диск — отказ: документы там не пишутся (storage.check_local_path).
+
+Ответ привязан к папке, о которой спрошено: он несёт её ключ (answer["folder"]), и если папка документов к моменту
+запуска другая — вопрос заново (T276-2, T276-4). Папка документов — папка самого аудиофайла после разрешения ссылок:
+там их создаёт worker.py; путь ссылки до разрешения проверяется только на сетевой диск (O268-1). Человек видит путь
+папки в окне, в терминале и на экране (T276-3).
 """
 import os
 import sys
@@ -25,7 +30,7 @@ _BACKUP_DONE = {}
 
 
 class CloudQuestion(Exception):
-    """Запуск не начат: нужен ответ человека. question — что спросить (без пути в тексте)."""
+    """Запуск не начат: нужен ответ человека. question — что спросить (в text пути нет, он в folder_path)."""
 
     def __init__(self, question):
         super().__init__(question["text"])
@@ -39,6 +44,19 @@ class CloudRefusal(Exception):
 def folder_of(audio_path):
     """Папка с аудио без разрешения ссылок: сетевой путь распознаётся до обращения к серверу (O268-1)."""
     return Path(os.path.abspath(Path(audio_path).expanduser())).parent
+
+
+def documents_folder(audio_path):
+    """Папка, где worker.py создаст `<имя>.rus-transcriber`: папка аудиофайла после разрешения ссылок (как в worker:
+    Path(...).expanduser().resolve()); не разрешилось — папка по переданному имени."""
+    try:
+        return Path(audio_path).expanduser().resolve().parent
+    except (OSError, RuntimeError):
+        return folder_of(audio_path)
+
+
+def _windows():
+    return os.name == "nt"
 
 
 def folder_key(folder):
@@ -62,14 +80,20 @@ def check(store, audio_path):
 
     {"state": "ok"} — можно (папка не облачная или ответ уже есть); {"state": "ok", "warning": текст} — можно, но
     проверка папки неполная; {"state": "ask", ...} — нужен ответ человека; сетевой диск — CloudRefusal."""
-    folder = folder_of(audio_path)
-    info = cloudpaths.classify(folder)
+    given = folder_of(audio_path)
+    info = cloudpaths.classify(given)
+    if info.get("kind") == cloudpaths.NETWORK:
+        raise CloudRefusal(_NETWORK_TEXT)
+    folder = documents_folder(audio_path)
+    if folder_key(folder) != folder_key(given):     # аудио — ссылка: решает место документов, не место ссылки (T276-4)
+        info = cloudpaths.classify(folder)
     kind = info.get("kind")
     if kind == cloudpaths.NETWORK:
-        raise CloudRefusal("Запись лежит на сетевом диске: документы записи там не пишутся, обработка не запущена. "
-                           "Скопируйте запись на локальный диск и запустите оттуда.")
+        raise CloudRefusal(_NETWORK_TEXT)
     if kind == cloudpaths.UNKNOWN:
-        if info.get("basis"):            # проверка не довелась (сбой признака): предупреждаем, но не спрашиваем
+        # на Windows «неизвестно» — всегда сбой проверки (частичный или общий): молча не пропускаем (T276-5);
+        # вне Windows признаков облака пока нет — без шума
+        if info.get("basis") or _windows():
             return {"state": "ok", "warning": "Не удалось до конца проверить, не облачная ли папка с записью: "
                                               "если она синхронизируется, документы записи рядом с аудио тоже "
                                               "выгрузятся в облако."}
@@ -77,11 +101,7 @@ def check(store, audio_path):
     if kind != cloudpaths.CLOUD:
         return {"state": "ok"}
     client = info.get("client") or ""
-    try:                                 # ключ — настоящая папка: та же папка через ссылку получает тот же ответ
-        folder = Path(audio_path).expanduser().resolve().parent
-    except (OSError, RuntimeError):
-        pass
-    fkey = folder_key(folder)
+    fkey = folder_key(folder)            # настоящая папка: та же папка через ссылку получает тот же ответ
     if store.cloud_decision("folder", fkey) is not None:
         return {"state": "ok"}
     if client and store.cloud_decision("client", client_key(client)) is not None:
@@ -94,41 +114,48 @@ def check(store, audio_path):
             + " — или не запускать (перенесите запись в локальную папку вне облака и запустите оттуда). "
             "Режима «без файлов рядом» пока нет.")
     return {"state": "ask", "client": client, "basis": info.get("basis") or "", "folder": fkey,
-            "scopes": scopes, "text": text}
+            "folder_path": str(folder), "scopes": scopes, "text": text}
+
+
+_NETWORK_TEXT = ("Запись лежит на сетевом диске: документы записи там не пишутся, обработка не запущена. "
+                 "Скопируйте запись на локальный диск и запустите оттуда.")
 
 
 def require(store, audio_path, answer=None):
-    """Проверка перед запуском. answer — {"scope": "folder"|"client", "how": "dialog"|"terminal"|"screen"|"off"}:
-    ответ, полученный слоем управления от человека (или режим off). Без нужного ответа — CloudQuestion.
+    """Проверка перед запуском. answer — {"scope": "folder"|"client", "how": "dialog"|"terminal"|"screen"|"off",
+    "folder": ключ папки из вопроса}: ответ, полученный слоем управления от человека (или режим off). Без нужного
+    ответа или с ответом о другой папке — CloudQuestion.
 
-    Возвращает (warnings, allowed): allowed=True — запуск разрешён ответом без записи (off) или записанным."""
+    Возвращает (warnings, allowed): allowed — ключ папки документов, если запуск разрешён ответом при этом вызове
+    (записанным или в режиме off без записи), иначе None; worker сверяет его со своей папкой."""
     state = check(store, audio_path)
     if state["state"] == "ok":
-        return ([state["warning"]] if state.get("warning") else []), False
+        return ([state["warning"]] if state.get("warning") else []), None
     if not answer:
         raise CloudQuestion(state)
     scope, how = answer.get("scope"), answer.get("how")
-    if scope not in state["scopes"]:
-        raise CloudQuestion(state)
+    if scope not in state["scopes"] or answer.get("folder") != state["folder"]:
+        raise CloudQuestion(state)       # ответ не на этот вопрос: папка документов другая или не названа
     if how == "off":
         return ["Ответ о документах в облачной папке не записан: подтверждения выключены (confirm_mode=off), это "
-                "не слово человека; при следующем запуске вопрос повторится."], True
+                "не слово человека; при следующем запуске вопрос повторится."], state["folder"]
     if how not in HOW_HUMAN:
         raise CloudQuestion(state)
     ensure_table(store)
     key = state["folder"] if scope == "folder" else client_key(state["client"])
     store.record_cloud_decision(scope, key, state["client"], state["basis"], how)
-    return [], True
+    return [], state["folder"]
 
 
-def prepare_folder(store, audio_path, out_dir, cloud_allowed=False):
+def prepare_folder(store, audio_path, out_dir, cloud_allowed=None):
     """worker.py до создания `<имя>.rus-transcriber`: папка создаётся только после проверок, которые её примут.
 
-    Облачная папка — с ответом человека или разрешением запуска (cloud_allowed: ответ дан при запуске, в том числе
-    при confirm_mode=off); место — локальный диск без запрещённых ссылок (documents.checked_root папки с аудио).
-    Отказ — RuntimeError по-русски, папка не создана."""
+    Облачная папка — с ответом человека или разрешением запуска (cloud_allowed: ключ папки, для которой ответ дан
+    при запуске, в том числе при confirm_mode=off; действует только для этой же папки документов); место —
+    локальный диск без запрещённых ссылок (documents.checked_root папки с аудио). Отказ — RuntimeError по-русски,
+    папка не создана."""
     import documents
-    if not cloud_allowed:
+    if not cloud_allowed or cloud_allowed != folder_key(Path(out_dir).parent):
         try:
             require(store, audio_path)
         except CloudQuestion as ex:
@@ -144,10 +171,10 @@ def prepare_folder(store, audio_path, out_dir, cloud_allowed=False):
 
 
 def summary_lines(question, scope):
-    """Что видит человек в окне подтверждения или в терминале."""
+    """Что видит человек в окне подтверждения или в терминале: с путём папки, о которой спрошено (T276-3)."""
     client = question.get("client")
     target = (f"во всех папках {client}" if scope == "client" else "в этой папке с аудио")
-    return [question["text"], "",
+    return [question["text"], "", "Папка с аудио: " + str(question.get("folder_path") or question.get("folder")), "",
             f"Ответ «да»: класть документы записей рядом с аудио {target}; ответ запомнится, вопрос больше не "
             "появится. «Нет» — обработка не запускается, ничего не записывается."]
 

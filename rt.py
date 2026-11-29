@@ -92,6 +92,7 @@ def start_with_cloud_answer(start):
                 "Не выполнено: обработка не запущена.")
             return None
         say(question["text"])
+        say("Папка с аудио: " + str(question.get("folder_path") or question.get("folder")))
         client = "client" in question["scopes"]
         try:
             reply = input("1 — класть документы рядом для этой папки"
@@ -105,7 +106,7 @@ def start_with_cloud_answer(start):
         if not ok:
             say("Не выполнено: обработка не запущена.")
             return None
-        return start({"scope": scope, "how": "terminal"})
+        return start({"scope": scope, "how": "terminal", "folder": question.get("folder")})
 
 
 def gated(action, lines, run, must_type=None):
