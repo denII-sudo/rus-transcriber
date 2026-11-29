@@ -256,6 +256,8 @@ def run(folder, config, now=None, tz=None):
         if all(bases) and bases[0] != bases[1]:   # M-1: там копии прежней базы — из ротации, как в auto по ответу
             autobackup.retire_copies(mirror, theirs)
             newest = None
+        autobackup.confirm_asides(mirror, theirs, bases[1],      # T294-14: возвращённая — по своей базе
+                                  base_of=lambda item: _base_of(folder, manifest, item))
         if autobackup.set_aside_resized(mirror, theirs):   # T294-8: копия другого размера — после сверки баз
             changed = True
             newest = autobackup._newest(theirs)

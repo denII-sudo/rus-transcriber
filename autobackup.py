@@ -136,7 +136,7 @@ FAILURES = {
                     "тронуты и не удаляются; нужна помощь",
     "move": "копии прежней базы не удалось перенести в отдельную подпапку: файл занят другой программой. Ничего не "
             "удалено, новые копии пока не делаются; перенос повторится при следующем запуске",
-    "set_aside": "изменившуюся копию не удалось отложить: папка suspect — не обычная папка внутри папки резервов "
+    "set_aside": "копию не удалось отложить в подпапку suspect: она — не обычная папка внутри папки резервов "
                  "(ссылка) или файл копии изменился прямо перед переносом. Ничего не перенесено и не удалено; нужна "
                  "помощь",
     "error": "неожиданный сбой авторезерва",
@@ -623,21 +623,28 @@ def _confirm_retired(folder, manifest):
     return changed
 
 
-def _confirm_asides(folder, manifest):
+def confirm_asides(folder, manifest, store_id, base_of=None):
     """T294-13: прежнюю копию после прерванной замены вернули (обычный файл, размер и SHA-256 как в описи) — она снова
-    учтена: копией под вторым именем (keep) или в ожидании удаления. -> изменилась ли опись."""
+    учтена. T294-14: только после чтения базы и сверки store_id (store_id — текущей базы) и по базе самой копии (из
+    описи; иначе из сверенного файла или base_of): той же базы и keep — копией под вторым именем в ротации; другой
+    или неизвестной базы — в ожидании удаления, где копия чужой базы не удаляется. Сохраняет опись сам."""
+    if not store_id:
+        return False
     changed = False
     for item in list(manifest.get("unconfirmed_asides") or []):
         if ASIDE_RE.match(str(item.get("name"))) and _matches(folder.path / item["name"], item):
-            if item.get("keep"):
+            known = _store_id(item.get("kept")) or (base_of(item) if base_of else
+                                                    _file_store_id(folder.path / item["name"], item["sha256"]))
+            if item.get("keep") and known == store_id:
                 manifest["copies"].append({**item["kept"], "name": item["name"]})
             else:
-                known = _store_id(item.get("kept"))
                 manifest.setdefault("aside_pending", []).append(
                     {"name": item["name"], "size": item["size"], "sha256": item["sha256"],
                      **({"store_id": known} if known else {})})
             manifest["unconfirmed_asides"].remove(item)
             changed = True
+    if changed:
+        folder.save_manifest(manifest)
     return changed
 
 
@@ -788,7 +795,6 @@ def recover(folder, manifest, now=None):
         # T269c-4: копию другого размера откладывает set_aside_resized — после чтения базы и сверки store_id (T294-8)
     changed = _return_missing(folder, manifest) or changed
     changed = _confirm_retired(folder, manifest) or changed
-    changed = _confirm_asides(folder, manifest) or changed
     for entry in list(manifest["suspect"]):     # O-4: сбой между удалением промежуточной отложенной и описью
         if entry.get("deleting"):
             if (folder.suspect_path / entry["name"]).exists():
@@ -1178,6 +1184,7 @@ def _decide(folder, path, now, tz, config):
             folder.save_status(status)
         if other:
             raise Failure("other_base")
+        confirm_asides(folder, manifest, current)   # T294-14: возвращённая прежняя копия — по своей базе
         if set_aside_resized(folder, manifest):   # T294-8: после сверки базы; в этот раз ничего не удаляется
             raise Failure("changed")
         finish_deletions(folder, manifest, current)   # T294-1 — после чтения базы и сверки store_id
@@ -1392,6 +1399,8 @@ def _replace(folder, manifest, previous, staged, entry, base_of=None):
 
 def _keep_suspect(folder, manifest, staged, entry):
     folder.suspect_path.mkdir(exist_ok=True)
+    if not _safe_suspect(folder):                 # O294-4: suspect — ссылка или junction — туда не публикуется
+        raise Failure("set_aside")
     name = f"state-{entry['workday']}-{uuid.uuid4().hex[:8]}.sqlite3"
     try:
         renamed = storage._publish_new(staged, folder.suspect_path / name)

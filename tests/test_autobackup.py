@@ -634,6 +634,47 @@ class DailyTests(unittest.TestCase):
         self.assertEqual((manifest.get("unconfirmed_asides"), manifest["aside_pending"]), ([], []))
         self.assertFalse(autobackup.deletions_paused(manifest))
 
+    def test_returned_previous_copy_of_the_old_base_does_not_join_the_new_rotation(self):
+        """T294-14: прежняя копия после прерванной замены пропала, человек подтвердил новую базу, файл вернули позже —
+        её база сверяется: копия прежней базы не встаёт в ротацию новой (там её могли бы удалить), а остаётся в
+        ожидании удаления, где копия чужой базы не удаляется."""
+        entry, body = self.interrupted_replacement(keep=True)
+        aside = self.folder.path / entry["replacing"]["aside"]
+        self.write(local(date(2030, 3, 5), 10, 0))
+        self.launch(local(date(2030, 3, 5), 12, 0))
+        self.assertEqual(len(self.manifest()["unconfirmed_asides"]), 1)
+        self.recreate_base()
+        self.write(local(date(2030, 3, 6), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 6), 12, 0)).get("kind"), "other_base")
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        self.assertEqual(self.launch(local(date(2030, 3, 6), 13, 0))["state"], "added")
+        aside.write_bytes(body)                                         # вернули прежнюю копию прежней базы
+        for day in range(7, 10):
+            self.write(local(date(2030, 3, day), 10, 0))
+            self.assertEqual(self.launch(local(date(2030, 3, day), 12, 0))["state"], "added")
+        manifest = self.manifest()
+        self.assertNotIn(aside.name, [item["name"] for item in manifest["copies"]])
+        self.assertEqual([item["name"] for item in manifest["aside_pending"]], [aside.name])
+        self.assertEqual(manifest.get("unconfirmed_asides"), [])
+        self.assertEqual(aside.read_bytes(), body, "копия прежней базы цела")
+
+    def test_suspicious_copy_is_not_published_into_a_linked_suspect_folder(self):
+        """O294-4: папка suspect — ссылка или junction: подозрительная копия туда не публикуется (set_aside)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        manifest = self.folder.load_manifest()
+        staged = self.folder.path / ("state-2030-03-05.sqlite3.incomplete-" + "12" * 16)
+        staged.write_bytes(b"synthetic")
+        self.folder.suspect_path.mkdir()
+        real = autobackup._is_link
+        with mock.patch.object(autobackup, "_is_link", lambda path: Path(path).name == "suspect" or real(path)), \
+                self.assertRaises(autobackup.Failure) as failed:
+            autobackup._keep_suspect(self.folder, manifest, staged, {**manifest["copies"][0], "workday": "2030-03-05"})
+        self.assertEqual(failed.exception.kind, "set_aside")
+        self.assertEqual((list(self.folder.suspect_path.iterdir()), manifest["suspect"]), ([], []))
+
     def test_link_in_place_of_the_previous_copy_is_not_moved_back(self):
         """T294-9: после обрыва замены на месте .replaced-* ссылка (содержимое как у копии) — она не возвращается под
         имя копии и не признаётся копией: шаг останавливается, ничего не перенесено; свой файл — возвращается."""
