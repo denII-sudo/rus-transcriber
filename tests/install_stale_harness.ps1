@@ -40,7 +40,9 @@ function Has([string]$rel) { Test-Path -LiteralPath (At $rel) }
 # точное имя (с учётом регистра): Test-Path регистр не различает
 function Exact([string]$rel) { $leaf = Split-Path $rel -Leaf; (Test-Path -LiteralPath (At $rel)) -and ((@(Get-ChildItem -LiteralPath (Split-Path (At $rel) -Parent) -Force -Name)) -ccontains $leaf) }
 $docs = @("model-download-certificate.md", "2026-11-17-p3-workflow-handoff.md",
-          "2026-11-17-p4-opencode-openai-handoff.md", "2026-11-17-p5-screen-handoff.md")
+          "2026-11-17-p4-opencode-openai-handoff.md", "2026-11-17-p5-screen-handoff.md",
+          "guide-install.md", "guide-usage.md", "guide-processing.md", "guide-cards.md", "guide-voices.md",
+          "guide-data.md", "guide-settings.md", "guide-tests.md", "guide-mcp-clients.md")
 function New-Source([string]$name, [string[]]$files) {
     $d = Join-Path $base $name
     New-Item -ItemType Directory $d | Out-Null
