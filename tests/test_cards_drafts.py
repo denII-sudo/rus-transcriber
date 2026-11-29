@@ -452,6 +452,29 @@ class Drafts(unittest.TestCase):
           }
         ''')
 
+    def test_older_draft_format_gives_each_field_unknown_revision(self):
+        """T280f-1: в sessionStorage черновик прежней страницы (поля строками и одна общая rev, равная нынешней редакции карточки).
+        Общая rev могла быть поставлена не тому полю, поэтому каждое поле получает неизвестную редакцию: оба предупреждают."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          api = localApi();
+          const store = {"cards-page-state": JSON.stringify({ver: "v1", drafts: {c1: {ver: "v1", rev: 2, free: "свой", note: "заметка"}}, lost: {}})};
+          globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const it = item({rev: 2}); man.items = [it]; reset(); restoreState();
+          const c = cardFor(it);
+          if (freeOf(c).value !== "свой" || noteOf(c).value !== "заметка") throw Error("черновик не восстановлен");
+          await send(it, {option: 0}, c.querySelector(".state"));
+          if (posted.length) throw Error("примечание старого вида ушло с первого нажатия как актуальное");
+          submit(formOf(c)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length) throw Error("свой ответ старого вида ушёл с первого нажатия как актуальный");
+        ''')
+
     def test_page_wiring(self):
         """Запуск страницы: состояние восстанавливается до первого чтения списка, сохраняется при вводе и уходе со страницы."""
         start = HTML.split("async function start()", 1)[1]
