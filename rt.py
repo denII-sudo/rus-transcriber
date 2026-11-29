@@ -25,7 +25,8 @@
         # их ремонт: без --apply — план; --apply — подтверждение человека, резерв базы, ревизия от агента
     python rt.py db-backup НОВЫЙ-ФАЙЛ.sqlite3  # проверенная неактивная копия базы состояния
     python rt.py db-init [--check]           # базы нет — создать и выбрать; есть — проверить чтением и выбрать;
-        # --check — только сказать, что будет; базу и настройки не меняет
+        # --check — только сказать, что будет; данные базы и настройки не меняет (рядом с базой может
+        # остаться пустой -wal/-shm от чтения — их убирает программа)
     python rt.py db-restore РЕЗЕРВ.sqlite3 [--dest ПУТЬ] [--root ID=ПУТЬ]
         # мастер восстановления: новые корни и установка, документы формируются заново,
         # прежняя база сохраняется рядом; спрашивает подтверждение на клавиатуре
@@ -81,6 +82,36 @@ def human_ok(lines, must_type=None):
 
 def log(action, ok):
     confirm._log(action, "разрешено" if ok else "отказ", "cli")
+
+
+def start_with_cloud_answer(start):
+    """БД-8б (а): запись в облачной папке — вопрос человеку в терминале, ответ передаётся в запуск. Без настоящего
+    терминала ответить некому: None (обработка не запущена). start(cloud_answer) — запуск ядра."""
+    try:
+        return start(None)
+    except core.CloudQuestion as ex:
+        question = ex.question
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            say(str(ex))
+            say("Нужен настоящий терминал: ответить может только человек на клавиатуре. "
+                "Не выполнено: обработка не запущена.")
+            return None
+        say(question["text"])
+        say("Папка с аудио: " + str(question.get("folder_path") or question.get("folder")))
+        client = "client" in question["scopes"]
+        try:
+            reply = input("1 — класть документы рядом для этой папки"
+                          + (f"; 2 — для всех папок {question['client']}" if client else "")
+                          + "; другое — не запускать: ").strip()
+        except EOFError:
+            reply = ""
+        scope = {"1": "folder", "2": "client"}.get(reply)
+        ok = scope in question["scopes"]
+        log("Документы записи рядом с аудио в облачной папке", ok)
+        if not ok:
+            say("Не выполнено: обработка не запущена.")
+            return None
+        return start({"scope": scope, "how": "terminal", "folder": question.get("folder")})
 
 
 def gated(action, lines, run, must_type=None):
@@ -298,15 +329,18 @@ def build():
 def run(a):
     c = a.cmd
     if c == "workflow-start":
-        out(core.start_workflow(a.audio, {"require_conspect": a.conspect,
-                                         "allow_cloud_model": bool(a.cloud_model and not a.no_cloud_model),
-                                         "require_named_speakers": a.named_speakers,
-                                         "require_human_verification": a.human_verified,
-                                         "participation": a.participation, "goal": a.goal,
-                                         "question_budget": a.question_budget,
-                                         "speaker_hints": product_policy.hints_from_text(
-                                             a.speakers, a.approx, a.participants, a.group, a.stray_voices,
-                                             not a.no_enroll)}))
+        policy = {"require_conspect": a.conspect,
+                  "allow_cloud_model": bool(a.cloud_model and not a.no_cloud_model),
+                  "require_named_speakers": a.named_speakers,
+                  "require_human_verification": a.human_verified,
+                  "participation": a.participation, "goal": a.goal,
+                  "question_budget": a.question_budget,
+                  "speaker_hints": product_policy.hints_from_text(
+                      a.speakers, a.approx, a.participants, a.group, a.stray_voices, not a.no_enroll)}
+        result = start_with_cloud_answer(lambda answer: core.start_workflow(a.audio, policy, cloud_answer=answer))
+        if result is None:
+            return 2
+        out(result)
     elif c == "workflow-status":
         out(core.workflow_status(a.request))
     elif c == "workflow-task":
@@ -429,8 +463,12 @@ def run(a):
                       "Старый worker больше не сможет сохранить результат; процесс не останавливается."],
                      lambda: core.workflow_abandon(snapshot))
     elif c == "transcribe":
-        out(core.start_transcription(a.audio, a.speakers, not a.no_emotions, a.vocab, a.tag, not a.no_voices,
-                                     a.names, a.whisper, -1, a.group))
+        result = start_with_cloud_answer(lambda answer: core.start_transcription(
+            a.audio, a.speakers, not a.no_emotions, a.vocab, a.tag, not a.no_voices, a.names, a.whisper, -1,
+            a.group, cloud_answer=answer))
+        if result is None:
+            return 2
+        out(result)
     elif c == "status":
         out(core.status(a.job, a.wait))
     elif c == "jobs":

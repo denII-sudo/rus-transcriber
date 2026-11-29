@@ -859,6 +859,21 @@ class P5ScreenHTTPTests(unittest.TestCase):
             self.assertEqual(self.post("api/launch/again", {"request_id": request, "allow_cloud_model": False})[0], 400)
             start.assert_not_called()
 
+    def test_launch_again_asks_about_cloud_folder_before_cancelling_the_old_request(self):
+        """БД-8б: облачная папка без ответа человека — отказ ДО отмены прежнего запроса, ничего не потеряно."""
+        request, _source = self.interrupted_request_with({"require_conspect": False, "allow_cloud_model": False})
+        self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")
+        question = {"text": "Запись лежит в облачной папке.", "client": "x", "scopes": [], "folder": "f",
+                    "folder_path": "p"}
+        with mock.patch.object(settings, "recording_backend", return_value="sqlite"), \
+                mock.patch.object(core, "_cloud_require", side_effect=core.CloudQuestion(question)), \
+                mock.patch.object(core, "start_workflow") as start:
+            status, error = self.post("api/launch/again", {"request_id": request, "allow_cloud_model": False})
+            self.assertEqual(status, 400)
+            self.assertIn("не отменён", error["error"])
+            start.assert_not_called()
+        self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")
+
     def test_launch_again_never_enables_cloud_by_itself_and_ignores_moved_request(self):
         request, _source = self.interrupted_request_with({"require_conspect": True, "allow_cloud_model": False})
         self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")   # так его видит человек

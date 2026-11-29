@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -1065,15 +1066,21 @@ def backup_destination_check(destination):
     return {"warning": warning, "blocked": blocked}
 
 
-def backup_store(destination):
-    """Понятная операция резерва состояния: новый неактивный файл БД и отчёт проверки копии."""
+def backup_store(destination, on_stage=None):
+    """Понятная операция резерва состояния: новый неактивный файл БД и отчёт проверки копии.
+
+    Назначение может быть на съёмном диске (БД-7). on_stage(этап) — ход для фонового резерва экрана."""
     import recordings
     store = recordings.open_store()
     try:
         store.current_identity()
-        report = store.backup(destination, allow_damaged_copies=True)
+        report = store.backup(destination, allow_damaged_copies=True, on_stage=on_stage)
         # облако — первой строкой: строки о повреждённых копиях после первой содержат пути, агент их не получает
         warning = backup_destination_warning(destination) + _damaged_copies_warning(report.get("damaged_copies"))
+        if report.get("staging_left"):         # T264-4: резерв создан, временный файл не удалился
+            warning.append(f"Резерв создан, но временный файл ({len(report['staging_left'])}) рядом с ним или с базой "
+                           "не удалился: его держит другая программа. Это не резерв; удалите его позже вручную "
+                           "(имя оканчивается на .incomplete-…), когда программа его отпустит.")
         return {"destination": str(destination), "report": report, **({"warning": warning} if warning else {})}
     finally:
         store.close()
@@ -1089,7 +1096,11 @@ def leftovers_report():
     import storage
     database = Path(paths.STATE_DB)
     roots, note = [], None
-    if database.is_file():
+    if not database.exists():         # T275-5: поиск неполный — сказать, а не скрыть блок
+        note = "корни документов не проверены: рабочей базы нет"
+    elif not database.is_file():
+        note = "корни документов не проверены: рабочая база — не обычный файл"
+    else:
         try:
             store = recordings.open_store(readonly=True)
             try:
@@ -1108,10 +1119,20 @@ def inspect_backup(backup_path):
     """Прочитать резервную копию только для чтения: корни, пользователи, число записей, повреждённые копии.
 
     Резерв никто не пишет: он открывается как снимок и следов рядом не оставляет (БД-2). Если вместо резерва
-    указана рабочая база программы, её может писать другой процесс — тогда живое чтение (mode=ro)."""
+    указана рабочая база программы, её может писать другой процесс — тогда живое чтение (mode=ro) под её обычным
+    именем. Второе имя рабочей базы (жёсткая ссылка, например оставшийся после восстановления `.incomplete-*`) —
+    отказ, файл не открывается: SQLite искал бы журнал рядом со вторым именем и не видел бы журнал программы
+    (T267-1; решение Архитектора по T264-6 — отказ, а не чтение под основным именем)."""
     import storage
-    opener = storage.open_store_readonly if _is_working_database(backup_path) else storage.open_snapshot_readonly
-    store = opener(str(backup_path))
+    working = _working_database_name(backup_path)
+    if working == "second":
+        raise core.CoreError(_SECOND_NAME_REFUSAL.format(path=backup_path))
+    if working == "same":
+        store = storage.open_store_readonly(str(backup_path))
+    elif _on_removable_drive(backup_path):
+        store = _open_removable_backup(Path(backup_path))
+    else:
+        store = storage.open_snapshot_readonly(str(backup_path))
     try:
         roots = [dict(row) for row in store.db.execute(
             "SELECT root_id, path, requires_remap FROM allowed_roots ORDER BY path")]
@@ -1128,13 +1149,70 @@ def inspect_backup(backup_path):
         store.close()
 
 
-def _is_working_database(path):
-    """path — рабочая база программы (тот же файл, что paths.STATE_DB, в том числе под вторым именем)."""
-    import paths
-    try:
-        return Path(paths.STATE_DB).is_file() and os.path.samefile(path, paths.STATE_DB)
-    except OSError:
+def _on_removable_drive(path):
+    """Резерв лежит на съёмном диске (флешка, карта памяти; Windows). Резерв туда кладёт сама программа (БД-7)."""
+    import storage
+    if os.name != "nt":
         return False
+    try:
+        return storage._drive_type(Path(path).resolve()) == storage._DRIVE_REMOVABLE
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _open_removable_backup(backup):
+    """T264-1: резерв на съёмном диске — только чтение, как его читает шаг 1 восстановления (_copy_backup):
+    без служебных файлов рядом — неизменяемым (следов на носителе нет), иначе mode=ro. Общий читатель хранилища
+    принимает только несъёмный диск: так он защищает живые базы, а резерв никто не пишет."""
+    import storage
+    uri = backup.resolve().as_uri() + ("?mode=ro" if _side_files(backup) else "?mode=ro&immutable=1")
+    try:
+        db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
+    except sqlite3.OperationalError as exc:
+        raise storage.StorageError("cannot open database") from exc
+    db.row_factory = sqlite3.Row
+    try:
+        return storage._readonly_store(db)
+    except sqlite3.DatabaseError as exc:
+        raise storage.UnsupportedSchema("invalid or unsupported database") from exc
+
+
+_SECOND_NAME_REFUSAL = (
+    "«{path}» — не резерв, а второе имя рабочей базы программы (тот же файл под другим именем, жёсткая ссылка). "
+    "Открывать его нельзя, пока работает программа: SQLite не увидел бы журнал программы и прочитал бы прежнее "
+    "состояние, а рядом со вторым именем появился бы второй журнал того же файла. Файл не открыт, ничего не "
+    "изменено. Закройте программу и удалите это имя (сама база при этом останется) или укажите настоящий резерв")
+
+
+_UNKNOWN_NAME_REFUSAL = (
+    "Не удалось проверить, не второе ли «{path}» имя рабочей базы программы ({error}). Файл не открыт, ничего не "
+    "изменено: если это второе имя, SQLite прочитал бы прежнее состояние. Повторите позже или закройте программу")
+
+
+def _working_database_name(path):
+    """Тот ли это файл, что рабочая база paths.STATE_DB: "same" — то же имя (та же папка и то же имя без учёта
+    регистра в Windows: SQLite найдёт тот же -wal), "second" — тот же файл под другим именем, None — другой файл
+    или рабочей базы нет (её имя не найдено — второго имени у неё нет). Любая другая ошибка сравнения, в том числе
+    «нет файла» у указанного пути или папки (компонент пути мог быть временно недоступен), — отказ core.CoreError:
+    файл не открывать, как второе имя (T275-8, T275b-1)."""
+    import paths
+    database = Path(paths.STATE_DB)
+    try:
+        info = os.stat(database)
+    except FileNotFoundError:
+        return None
+    except OSError as ex:
+        raise core.CoreError(_UNKNOWN_NAME_REFUSAL.format(path=path, error=type(ex).__name__)) from ex
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        if not os.path.samefile(path, database):
+            return None
+        given = Path(path)
+        same_folder = os.path.samefile(given.parent if str(given.parent) else ".", database.parent)
+    except OSError as ex:
+        raise core.CoreError(_UNKNOWN_NAME_REFUSAL.format(path=path, error=type(ex).__name__)) from ex
+    return "same" if same_folder and os.path.normcase(given.name) == os.path.normcase(database.name) else "second"
 
 
 _SIDE_SUFFIXES = ("-wal", "-shm", "-journal")     # служебные файлы SQLite рядом с базой: набор с ней одно целое
@@ -1377,9 +1455,10 @@ def _with_leftovers(text, staged, state):
         left.append("журнал прежней базы (-wal) внесён в её основной файл и служебные файлы убраны — так делает и "
                     "сама программа при открытии; данные те же")
     elif state["tidied"]:
-        # БД-2: пустой -wal и -shm оставляет обычное чтение базы; их убрало открытие прежней базы на запись
-        left.append("у прежней базы убраны служебные файлы, которые оставило чтение (пустой журнал -wal и -shm) — "
-                    "так делает и сама программа; данные не менялись")
+        # БД-2: пустые -wal и -shm без данных оставляют обрыв процесса или чтение прежней версией (mode=ro); их убрало
+        # открытие прежней базы на запись
+        left.append("у прежней базы убраны пустые служебные файлы -wal и -shm (их оставляет обрыв программы или "
+                    "чтение базы) — так делает и сама программа; данные не менялись")
     if state["shm"]:
         left.append("у прежней базы мог измениться служебный файл -shm (метки SQLite, данные не затронуты)")
     return f"{text}. " + ("Осталось: " + "; ".join(left) + "." if left else "Ничего не изменено.")
@@ -1399,8 +1478,10 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
     if not backup.is_file():
         raise core.CoreError("файл резерва не найден")
     destination = Path(destination).expanduser()
-    if destination.exists() and destination.resolve() == backup.resolve():
+    if destination.exists() and (destination.resolve() == backup.resolve() or os.path.samefile(destination, backup)):
         raise core.CoreError("нельзя восстанавливать поверх самого резерва")
+    if _working_database_name(backup) == "second":
+        raise core.CoreError(_SECOND_NAME_REFUSAL.format(path=backup))
     if not isinstance(root_mapping, dict) or not root_mapping:
         raise core.CoreError("нужно переназначить все документные корни")
     mapping = {str(key): str(value) for key, value in root_mapping.items()}

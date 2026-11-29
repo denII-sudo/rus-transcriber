@@ -303,7 +303,8 @@ class MoveDataPowerShellGuardTests(unittest.TestCase):
         # T274b-4: отказ именно из-за вложенности через ссылку, а не из-за другой ошибки
         result = self.run_script_utf8("-DryRun")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("вложены друг в друга", result.stdout + result.stderr)
+        # консоль PowerShell переносит длинные строки по ширине окна (в CI и локально по-разному): сравниваем без пробелов и переносов
+        self.assertIn("вложеныдругвдруга", "".join((result.stdout + result.stderr).split()))
         self.assertEqual(self.tree(), before)
 
     def test_destination_behind_a_link_with_unavailable_target_is_refused_with_reason(self):

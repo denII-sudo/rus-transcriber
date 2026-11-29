@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -55,6 +56,20 @@ HYPOTHESES_DDL = """CREATE TABLE hypotheses (
 HYPOTHESES_INDEX_DDL = "CREATE INDEX hypotheses_by_recording ON hypotheses(recording_id)"
 HYPOTHESES_COLUMNS = frozenset(("run_id", "recording_id", "sound_id", "job_id", "format", "record_json",
                                 "size_bytes", "created_at"))
+# Ответы человека «класть документы рядом с аудио в облачной папке» (БД-8б): за папкой с аудио (scope folder,
+# key — папка) или за всем облаком клиента (scope client, key — имя клиента). Хранится только «да»: ответ «нет»
+# не записывается, при следующем запуске вопрос повторится. Таблицы нет в базе, созданной до БД-8б, — её создаёт
+# cloud_decisions.ensure_table (резерв, потом пустая таблица); номер схемы тот же (4), старая версия её не читает.
+CLOUD_DECISIONS_DDL = """CREATE TABLE cloud_decisions (
+            scope TEXT NOT NULL CHECK(scope IN ('folder', 'client')),
+            key TEXT NOT NULL CHECK(length(key) > 0),
+            client TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK(decision = 'files'),
+            basis TEXT NOT NULL,
+            how TEXT NOT NULL CHECK(how IN ('dialog', 'terminal', 'screen')),
+            decided_at TEXT NOT NULL,
+            PRIMARY KEY(scope, key))"""
+CLOUD_DECISIONS_COLUMNS = frozenset(("scope", "key", "client", "decision", "basis", "how", "decided_at"))
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -85,21 +100,66 @@ def _is_busy(exc):
             or "locked" in str(exc).lower() or "busy" in str(exc).lower())
 
 
-def check_local_path(path):
-    """Не принимать UNC и диски Windows, не являющиеся локальными fixed-дисками."""
+_DRIVE_REMOVABLE, _DRIVE_FIXED = 2, 3
+
+
+def _drive_type(path):
+    """Windows: тип диска пути (GetDriveTypeW: 2 — съёмный, 3 — несъёмный, 4 — сетевой…). Вне Windows — None."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(str(Path(path).resolve().anchor))
+
+
+def check_local_path(path, *, allow_removable=False):
+    """Не принимать UNC и диски Windows, не являющиеся локальными fixed-дисками.
+
+    allow_removable=True — ещё и съёмный диск (тип 2): только для назначения резерва (БД-7, решение владельца
+    28.11.2026 по вопросу 8). Папка данных, база и корни документов — как прежде, только несъёмный локальный диск."""
     try:
         path = Path(path).absolute()
         resolved = path.resolve()
     except (OSError, RuntimeError) as exc:
         raise ValueError("invalid path") from exc
     if os.name == "nt":
-        import ctypes
         anchor = resolved.anchor
         if anchor.startswith("\\\\") or not anchor:
             raise ValueError("network paths are not supported")
-        if ctypes.windll.kernel32.GetDriveTypeW(str(anchor)) != 3:
+        kind = _drive_type(resolved)
+        if kind not in ((_DRIVE_FIXED, _DRIVE_REMOVABLE) if allow_removable else (_DRIVE_FIXED,)):
             raise ValueError("only local fixed drives are supported")
     return path
+
+
+_NO_HARD_LINKS = (1, 50)         # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED: том без жёстких ссылок (FAT, exFAT)
+
+
+def _drop_published_staging(staged, report):
+    """Резерв уже опубликован (T264-4): временное имя убрать, а не удалось (файл держит другая программа) — не
+    ошибка резерва. Имя остатка — в отчёте (staging_left), сам файл остаётся: его покажет поиск остатков."""
+    try:
+        staged.unlink()
+    except OSError:
+        report.setdefault("staging_left", []).append(staged.name)
+
+
+def _publish_new(staged, destination):
+    """Опубликовать проверенный файл под новым именем, не заменяя существующий (БД-7).
+
+    Обычно — жёсткая ссылка (staged остаётся, его удаляет вызывающий). Том без жёстких ссылок (FAT, exFAT, часто
+    у внешних дисков) на Windows — переименование: там os.rename не заменяет существующий файл (FileExistsError).
+    Вне Windows rename заменяет молча, поэтому там такой том — отказ. -> True, если staged переименован (его больше
+    нет), False — опубликована ссылка."""
+    try:
+        os.link(staged, destination)
+        return False
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) not in _NO_HARD_LINKS:
+            raise
+    os.rename(staged, destination)
+    return True
 
 
 _FILE_SHARE_DELETE = 0x4
@@ -395,17 +455,28 @@ def validate_pair(transcript, review):
 
 
 def _connect_live_readonly(path):
-    """Соединение только для чтения живой базы (БД-2, S-1): всегда обычное mode=ro.
+    """Соединение только для чтения живой базы (БД-2, S-1): всегда обычное mode=ro, запись запрещена и в самом
+    соединении (`PRAGMA query_only=ON` до первого запроса; касается и validate_copy(live=True)).
 
     Живую базу в любой момент может начать писать другой процесс (сервер, экран, обработка). Режим immutable=1
     обещает SQLite, что файл не меняется, поэтому такой читатель после чужой записи видит прежнее состояние, а
     соседний запрос может получить «database disk image is malformed» (опыты А и Б, 28.11.2026). mode=ro видит
-    всё подтверждённое. Цена: читатель WAL отмечается в -shm, а на закрытой базе создаёт -wal (0 байт) и -shm и
-    не может убрать их при закрытии; их убирает следующее закрытие соединения на запись. Пока читатель открыт,
-    закрывшийся писатель не переносит журнал в основной файл: непустой -wal остаётся до следующего закрытия
-    соединения на запись. Основной файл и -wal читатель не меняет. Для чтения нужно право создать -shm в папке
-    базы (у папки данных программы оно есть)."""
-    return _connect(check_local_path(path).resolve(), "ro")
+    всё подтверждённое.
+
+    Читатель mode=ro никогда не переносит журнал в основной файл: ни журнал после сбоя (требование №215), ни
+    журнал работающего писателя. Основной файл и -wal он не меняет при любом порядке открытия и закрытия
+    (T275-1, T275-2: выбор режима по размеру -wal давал гонку, а читатель на запись, закрываясь последним,
+    переписывал основной файл). Чтобы подтверждённое не оставалось только в -wal, пока читатель открыт (S267-1),
+    журнал переносит писатель при закрытии (Store.close). Цена: на закрытой базе читатель отмечается в -shm и
+    создаёт -wal (0 байт) и -shm и убрать их не может; их убирает следующее закрытие соединения на запись. Для
+    чтения нужно право создать -shm в папке базы (у папки данных программы оно есть)."""
+    db = _connect(check_local_path(path).resolve(), "ro")
+    try:
+        db.execute("PRAGMA query_only=ON")
+    except BaseException:
+        db.close()
+        raise
+    return db
 
 
 def _connect_snapshot_readonly(path):
@@ -608,7 +679,8 @@ def _initialize_at(path, initial_display_name=None):
             kind TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT,
             created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             UNIQUE(run_id, kind));
-        """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";")
+        """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";\n"
+            + CLOUD_DECISIONS_DDL + ";")
         db.execute("INSERT INTO store_meta VALUES (?, ?)", (str(uuid.uuid4()), SCHEMA_VERSION))
         if initial_display_name is not None:
             user_id, installation_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -647,7 +719,14 @@ def initialize(path, *, initial_display_name=None):
     except BaseException:
         _remove_unpublished(staged)       # свой незаконченный файл; каждый повтор иначе оставлял бы ещё один
         raise
-    staged.unlink()
+    left = {}
+    _drop_published_staging(staged, left)      # Б29-1: база уже опубликована и проверена; имя не удалилось — не отказ
+    if left:
+        try:
+            print("[storage] база создана, но временное имя не удалилось (его держит другая программа): это второе имя "
+                  "той же базы, не открывайте его, удалите после закрытия программы", file=sys.stderr)
+        except (OSError, ValueError, UnicodeError):
+            pass                              # предупреждение необязательно: база уже опубликована
     return open_store(path)
 
 
@@ -665,6 +744,23 @@ def _release_wal_files(path):
         db.execute("SELECT count(*) FROM sqlite_master").fetchone()
     finally:
         db.close()
+
+
+def _stage(on_stage, name):
+    """Сообщить этап резерва; сбой наблюдателя резерв не прерывает."""
+    if on_stage is not None:
+        try:
+            on_stage(name)
+        except Exception:
+            pass
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _remove_unpublished(staged):
@@ -736,6 +832,9 @@ def _check_schema(db):
         # таблица гипотез необязательна: базы до Г-1 её не имеют (номер схемы тот же, 4)
         if "hypotheses" in names:
             columns["hypotheses"] = HYPOTHESES_COLUMNS
+        # таблица ответов об облачных папках необязательна: базы до БД-8б её не имеют (номер схемы тот же, 4)
+        if "cloud_decisions" in names:
+            columns["cloud_decisions"] = CLOUD_DECISIONS_COLUMNS
         for table, expected in columns.items():
             if not expected <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
                 raise UnsupportedSchema("required columns missing")
@@ -763,8 +862,9 @@ def open_store(path):
 def open_store_readonly(path, *, snapshot=False):
     """Открыть совместимую БД только для чтения (query_only).
 
-    По умолчанию — живая база (mode=ro): видит всё подтверждённое, в том числе записанное другим процессом после
-    открытия; может оставить рядом -wal/-shm (см. _connect_live_readonly). snapshot=True — файл, который никто не
+    По умолчанию — живая база (без immutable, запись запрещена): видит всё подтверждённое, в том числе записанное
+    другим процессом после открытия; основной файл и -wal не меняет, на закрытой базе оставляет пустой -wal и -shm
+    до следующего закрытия соединения на запись (см. _connect_live_readonly). snapshot=True — файл, который никто не
     пишет (резерв, своя неопубликованная копия): без служебных файлов рядом — неизменяемым, следов не оставляет
     (см. _connect_snapshot_readonly); обычно через open_snapshot_readonly."""
     return _readonly_store(_connect_snapshot_readonly(path) if snapshot else _connect_live_readonly(path))
@@ -776,6 +876,30 @@ def open_snapshot_readonly(path):
     Вызывает open_store_readonly(snapshot=True): у чтения базы одна точка входа (ею пользуются и проверки
     лаборатории, которые следят за штатным чтением источника)."""
     return open_store_readonly(path, snapshot=True)
+
+
+def open_immutable_snapshot(path):
+    """Открыть базу только неизменяемой (immutable=1), что бы ни лежало рядом: ни -wal, ни -shm не создаются, не
+    меняются и не переносятся, основной файл не меняется. Для источника, который нельзя трогать даже служебными
+    файлами (копия базы в песочницу Лаборатории): open_snapshot_readonly при -wal/-shm рядом открывает обычным
+    mode=ro, а оно меняет или создаёт -shm.
+
+    Цена: содержимое -wal не читается. У возвращённого Store признак journal_ignored — True, если непустой -wal
+    был рядом до открытия или после проверки схемы: тогда подтверждённое в журнале не учтено, и чтение могло быть
+    несогласованным (вызывающий проверяет копию или берёт другой путь). Схема проверяется штатно; запись запрещена
+    (query_only)."""
+    resolved = check_local_path(path).resolve()
+    wal = Path(str(resolved) + "-wal")
+
+    def journal():
+        try:
+            return wal.stat().st_size > 0
+        except FileNotFoundError:
+            return False
+    before = journal()
+    store = _readonly_store(_connect(resolved, "ro&immutable=1"))
+    store.journal_ignored = before or journal()
+    return store
 
 
 def _readonly_store(db):
@@ -808,10 +932,13 @@ def validate_copy(path, *, allow_damaged_copies=False, live=False):
     allow_damaged_copies — только для резерва и восстановления (решение владельца 23.11.2026): повреждённая
     копия правки не отказ, а список damaged_copies в отчёте. Любое другое нарушение — отказ, как прежде.
     live — режим чтения (БД-2): False — файл никто не пишет (своя подготовленная копия, резерв), чтение без
-    следов; True — файл может писать открытое соединение (живая база или копия, открытая на запись), mode=ro.
+    следов; True — файл может писать открытое соединение (живая база или копия, открытая на запись): живое
+    чтение, запись запрещена (_connect_live_readonly); живое чтение выполняется одним снимком базы (Б29-2).
     """
     db = _connect_live_readonly(path) if live else _connect_snapshot_readonly(path)
     try:
+        if live:
+            db.execute("BEGIN")             # все запросы проверки — из одного момента, снимок берётся при первом чтении
         _check_schema(db)
         if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise StorageError("integrity check failed")
@@ -959,6 +1086,37 @@ def validate_copy(path, *, allow_damaged_copies=False, live=False):
         db.close()
 
 
+def finish_snapshot(staged, *, allow_damaged_copies=False):
+    """Довести снимок staged до резерва: пометить неактивным (установки, запуски, корни), validate_copy, убрать
+    служебные файлы. -> отчёт validate_copy. Сбой — staged убран (Ф204-2: только свой временный файл)."""
+    try:
+        target = _connect(staged, "rw")
+        try:
+            target.execute("BEGIN IMMEDIATE")
+            target.execute("UPDATE restore_guard SET locked=1 WHERE id=1")
+            target.execute("UPDATE allowed_roots SET requires_remap=1")
+            target.execute("UPDATE installations SET active=0")
+            target.execute("UPDATE workflow_requests SET state='interrupted', job_id=NULL "
+                           "WHERE state IN ('queued', 'starting', 'running')")
+            target.execute("UPDATE workflow_runs SET state='interrupted' WHERE state IN ('queued', 'running')")
+            target.execute("UPDATE workflow_steps SET state='interrupted' WHERE state IN ('queued', 'running')")
+            target.execute("COMMIT")
+        except BaseException:
+            if target.in_transaction:
+                target.execute("ROLLBACK")
+            raise
+        finally:
+            target.close()
+        report = validate_copy(staged, allow_damaged_copies=allow_damaged_copies, live=False)  # свой снимок
+        _release_wal_files(staged)
+    except BaseException:
+        # Ф204-2 (слово владельца 26.11.2026): до публикации убрать только свой временный файл этого вызова;
+        # назначение, база, другие .incomplete-* и резервы не трогаются; не удалось удалить — файл остаётся
+        _remove_unpublished(staged)
+        raise
+    return report
+
+
 class Store:
     def __init__(self, db):
         self.db = db
@@ -966,7 +1124,19 @@ class Store:
         self.path = Path(rows[0]["file"]).resolve() if rows and rows[0]["file"] else None
 
     def close(self):
-        self.db.close()
+        """Закрыть соединение. Соединение на запись перед закрытием переносит журнал в основной файл
+        (`wal_checkpoint(PASSIVE)`, S267-1, T275-3): если в этот момент открыт читатель, SQLite при закрытии не
+        последнего соединения журнал не переносит, а читатель mode=ro перенести его не может — подтверждённое
+        оставалось только в -wal, и копия одного state.sqlite3 его теряла. PASSIVE не ждёт и не блокирует: страницы,
+        которые ещё читает открытая транзакция чтения, остаются в -wal до следующего закрытия писателя. Сбой
+        переноса закрытие не останавливает (данные в -wal целы)."""
+        try:
+            if not self.db.in_transaction and not self.db.execute("PRAGMA query_only").fetchone()[0]:
+                self.db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+        except sqlite3.Error:
+            pass
+        finally:
+            self.db.close()
 
     def current_identity(self):
         """Вернуть единственную активную локальную installation/user привязку."""
@@ -980,45 +1150,94 @@ class Store:
             raise StorageError("store must have exactly one active installation")
         return dict(rows[0])
 
-    def backup(self, destination, *, allow_damaged_copies=False):
-        """SQLite backup в новый файл; восстановленная копия неактивна."""
+    def backup(self, destination, *, allow_damaged_copies=False, on_stage=None):
+        """SQLite backup в новый файл; восстановленная копия неактивна.
+
+        Назначение может быть на съёмном диске (БД-7, решение владельца 28.11.2026 по вопросу 8). Тогда копия делается и
+        проверяется рядом с базой (SQLite не открывает файлов на съёмном носителе), потом переносится туда байтами
+        с проверкой SHA-256 и публикуется без замены. on_stage(этап) — ход для фонового резерва: copy, verify,
+        transfer, publish; сбой в нём резерв не прерывает."""
         if self.db.in_transaction:
             raise Conflict("cannot back up an open transaction")
-        destination = check_local_path(destination)
+        destination = check_local_path(destination, allow_removable=True)
         if destination.exists():
             raise FileExistsError(destination)
+        if _drive_type(destination) == _DRIVE_REMOVABLE and self.path is not None:
+            return self._backup_via_local(destination, allow_damaged_copies, on_stage)
         staged = destination.with_name(destination.name + ".incomplete-" + uuid.uuid4().hex)
+        report = self._backup_staged(staged, allow_damaged_copies, on_stage)
+        try:
+            _stage(on_stage, "publish")
+            renamed = _publish_new(staged, destination)
+        except BaseException:
+            _remove_unpublished(staged)
+            raise
+        if not renamed:
+            _drop_published_staging(staged, report)
+        return report
+
+    def _backup_via_local(self, destination, allow_damaged_copies, on_stage):
+        """Съёмный диск: проверенная копия рядом с базой → байтами на носитель → сверка SHA-256 → публикация."""
+        token = uuid.uuid4().hex
+        staged = self.path.with_name(self.path.name + ".incomplete-" + token)
+        outgoing = destination.with_name(destination.name + ".incomplete-" + token)
+        report = self._backup_staged(staged, allow_damaged_copies, on_stage)
+        created = False                               # T264-6: удалять при сбое только файл, созданный этим вызовом
+        try:
+            _stage(on_stage, "transfer")
+            expected = _file_sha256(staged)
+            with staged.open("rb") as source, outgoing.open("xb") as target:
+                created = True
+                while True:
+                    chunk = source.read(1 << 20)
+                    if not chunk:
+                        break
+                    target.write(chunk)
+                target.flush()
+                os.fsync(target.fileno())
+            if _file_sha256(outgoing) != expected:
+                raise StorageError("backup copy changed while writing to the removable drive")
+            _stage(on_stage, "publish")
+            renamed = _publish_new(outgoing, destination)
+        except BaseException:
+            _remove_unpublished(staged)
+            if created:
+                try:
+                    outgoing.unlink(missing_ok=True)  # свой незаконченный файл на носителе: SQLite его не открывал
+                except OSError:
+                    pass
+            raise
+        if not renamed:
+            _drop_published_staging(outgoing, report)
+        _drop_published_staging(staged, report)
+        return report
+
+    def _backup_staged(self, staged, allow_damaged_copies, on_stage):
+        """Снимок в новый временный файл staged, пометка «неактивна», validate_copy. Сбой — staged убран."""
+        _stage(on_stage, "copy")
+        self.snapshot_into(staged)
+        _stage(on_stage, "verify")
+        return finish_snapshot(staged, allow_damaged_copies=allow_damaged_copies)
+
+    def snapshot_into(self, staged):
+        """Только снимок SQLite backup API в новый файл staged (создаётся здесь, существующий — отказ).
+
+        Для авторезерва (БД-4(б)): снимок — сразу при запуске, до первой записи процесса; доводка копии
+        (finish_snapshot) — потом, в фоне. Сбой — staged убран (свой файл этого вызова)."""
+        if self.db.in_transaction:
+            raise Conflict("cannot back up an open transaction")
+        staged = Path(staged)
         with staged.open("xb"):
             pass
         try:
             target = _connect(staged, "rw")
             try:
                 self.db.backup(target)
-                target.execute("BEGIN IMMEDIATE")
-                target.execute("UPDATE restore_guard SET locked=1 WHERE id=1")
-                target.execute("UPDATE allowed_roots SET requires_remap=1")
-                target.execute("UPDATE installations SET active=0")
-                target.execute("UPDATE workflow_requests SET state='interrupted', job_id=NULL "
-                               "WHERE state IN ('queued', 'starting', 'running')")
-                target.execute("UPDATE workflow_runs SET state='interrupted' WHERE state IN ('queued', 'running')")
-                target.execute("UPDATE workflow_steps SET state='interrupted' WHERE state IN ('queued', 'running')")
-                target.execute("COMMIT")
-            except BaseException:
-                if target.in_transaction:
-                    target.execute("ROLLBACK")
-                raise
             finally:
                 target.close()
-            report = validate_copy(staged, allow_damaged_copies=allow_damaged_copies)
-            _release_wal_files(staged)
-            os.link(staged, destination)
         except BaseException:
-            # Ф204-2 (слово владельца 26.11.2026): до публикации убрать только свой временный файл этого вызова;
-            # назначение, база, другие .incomplete-* и резервы не трогаются; не удалось удалить — файл остаётся
             _remove_unpublished(staged)
             raise
-        staged.unlink()
-        return report
 
     def rebind_restored_copy(self, root_mapping, installation_id, user_id):
         """Явно переназначить все корни и новую установку в подготовленной копии."""
@@ -1698,6 +1917,40 @@ class Store:
             return []
         return [_loads(row["event_json"]) for row in self.db.execute(
             "SELECT event_json FROM review_events WHERE recording_id=? ORDER BY seq", (recording_id,))]
+
+    def has_cloud_decisions(self):
+        """Есть ли в базе таблица ответов об облачных папках (БД-8б)."""
+        return _has_table(self.db, "cloud_decisions")
+
+    def create_cloud_decisions_table(self):
+        """Создать пустую таблицу ответов в базе до БД-8б. Ничего не переносит и не переписывает; резерв перед этим
+        делает вызывающий (cloud_decisions.ensure_table). Повторный вызов ничего не меняет."""
+        with self._transaction():
+            if not self.has_cloud_decisions():
+                self.db.execute(CLOUD_DECISIONS_DDL)
+
+    def cloud_decision(self, scope, key):
+        """Сохранённый ответ {scope, key, client, decision, basis, how, decided_at} или None. Только чтение: в базе
+        без таблицы — None (так же у читателя без записи)."""
+        if scope not in ("folder", "client") or not isinstance(key, str) or not key:
+            raise ValueError("invalid cloud decision key")
+        if not self.has_cloud_decisions():
+            return None
+        row = self.db.execute("SELECT scope, key, client, decision, basis, how, decided_at FROM cloud_decisions "
+                              "WHERE scope=? AND key=?", (scope, key)).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_cloud_decision(self, scope, key, client, basis, how):
+        """Записать ответ человека «класть документы рядом» (повтор заменяет прежний). Таблица должна быть."""
+        if scope not in ("folder", "client") or not isinstance(key, str) or not key:
+            raise ValueError("invalid cloud decision key")
+        if how not in ("dialog", "terminal", "screen"):
+            raise ValueError("cloud decision must come from a human")
+        with self._transaction():
+            if not self.has_cloud_decisions():
+                raise StorageError("cloud decisions table missing")
+            self.db.execute("INSERT OR REPLACE INTO cloud_decisions VALUES (?, ?, ?, 'files', ?, ?, ?)",
+                            (scope, key, str(client or ""), str(basis or ""), how, _now()))
 
     def has_hypotheses(self):
         """Есть ли в базе таблица гипотез моделей (Г-1)."""

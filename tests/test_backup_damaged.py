@@ -7,6 +7,7 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import time
 import unittest
 import uuid
 from types import SimpleNamespace
@@ -120,6 +121,28 @@ class BackupWarningTests(BackupCase):
                     self.store.backup(destination)
                 self.assertFalse(destination.exists())
                 self.break_row(scope + "_conflicts", "observed_bytes", case.saved, "conflict_id=?", (case.id,))
+
+
+class AutoBackupDamagedTests(BackupCase):
+    def test_auto_backup_with_damaged_copy_is_marked_and_reported(self):
+        """T266-13: авторезерв базы с повреждённой копией правки — копия помечена, человек предупреждён."""
+        import autobackup
+        import dbguard
+        from datetime import datetime, timezone
+        case = self.case("document")
+        self.damage(case)
+        dbguard._forget_all()
+        self.addCleanup(dbguard._forget_all)
+        now = datetime.now(timezone.utc)
+        result = autobackup.start_daily(now=now, tz=timezone.utc, background=False,
+                                        config={"db_backup_auto": True, "db_backup_max_gb": 1.0})
+        self.assertEqual(result["state"], "added", result)
+        folder = autobackup.Folder(self.database)
+        entry = folder.load_manifest()["copies"][-1]
+        self.assertEqual(entry["damaged_copies"], 1)
+        lines = autobackup.status_view(self.database)["lines"]
+        self.assertTrue(any("повреждённые сохранённые правки (1)" in line for line in lines), lines)
+        self.assertFalse(any(str(self.base) in line for line in lines), "без путей")
 
 
 class OtherDamageTests(BackupCase):
@@ -343,6 +366,28 @@ class WarningIsShownTests(BackupCase):
         self.assertTrue(destination.exists())
         self.assertEqual(answer["warning"][0], cloud)
 
+    def test_background_backup_also_requires_acceptance(self):
+        """T272-2 и БД-7 вместе: фоновый запуск api/backup/start без согласия на место с предупреждением — отказ."""
+        cloud = "Внимание: Файл резерва базы лежит в облачной папке OneDrive: проверка."
+        destination = self.destination()
+        with mock.patch("cloudpaths.warning", return_value=cloud):
+            for accept in (None, False, "true"):
+                with self.subTest(accept=accept):
+                    body = {"destination": str(destination)}
+                    if accept is not None:
+                        body["accept_warning"] = accept
+                    status, _, raw = self.request("POST", "api/backup/start", body)
+                    self.assertEqual(status, 409)
+                    self.assertEqual(json.loads(raw)["warning"], [cloud])
+            started = self.ok("POST", "api/backup/start", {"destination": str(destination), "accept_warning": True})
+            for _ in range(200):
+                task = self.ok("GET", "api/backup/status?task_id=" + started["task_id"])
+                if task["state"] != "running":
+                    break
+                time.sleep(0.05)
+        self.assertEqual(task["state"], "done", task)
+        self.assertTrue(destination.exists())
+
     def test_network_destination_is_not_offered_anyway_t272_4(self):
         net = "Внимание: Файл резерва базы лежит на сетевом диске: проверка."
         destination = self.destination()
@@ -376,8 +421,11 @@ class WarningIsShownTests(BackupCase):
     @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
     def test_page_shows_warning_as_text(self):
         runner = fixtures.PAGE_RUNNER.replace(
-            '"api/history": {revisions: []}};',
-            '"api/history": {revisions: []}, "api/backup": sc.backup, "api/backup/check": sc.check || {}};'
+            # БД-8а: сначала проверка места; БД-7: резерв в фоне, отчёт из хода задачи (тот же, что у api/backup)
+            '"api/history": {revisions: []}};', '"api/history": {revisions: []}, '
+            '"api/backup/check": sc.check || {}, '
+            '"api/backup/start": {task_id: "t", state: "running"}, '
+            '"api/backup/status": {task_id: "t", state: "done", result: sc.backup}};'
         ).replace('  if (sc.compare || sc.confirm) {', '''  if (sc.backup) {
     await ids["backup"].click();
     await settle();
@@ -420,6 +468,76 @@ class WarningIsShownTests(BackupCase):
         self.assertNotIn("after", seen["clean"], "без предупреждения лишней кнопки нет")
         self.assertIn("сетевой диск", seen["network"]["text"])
         self.assertNotIn("after", seen["network"], "сетевой диск: «создать всё равно» не предлагается")
+
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
+    def test_page_rereads_health_after_refusal_and_every_five_minutes(self):
+        """T264-2, T266-3 (решение владельца 29.11.2026): открытая страница перечитывает состояние базы сразу после
+        отказа записи и раз в 5 минут; чтение (GET) повторного запроса не вызывает."""
+        runner = fixtures.PAGE_RUNNER.replace(
+            "const pageTimeout = (f, delay, ...rest) =>",
+            "const delays = [];\n  const pageTimeout = (f, delay, ...rest) => (delays.push(delay), 0) ||"
+        ).replace('  if (sc.compare || sc.confirm) {', '''  if (sc.refuse) {
+    out.delays = [...delays];
+    requests.length = 0;
+    await context.api("api/status?id=q").catch(() => {});
+    await settle();
+    out.afterRead = [...requests];
+    requests.length = 0;
+    await context.api(sc.refuse, {}).catch(() => {});
+    await settle();
+    out.afterRefusal = [...requests];
+  }
+  if (sc.compare || sc.confirm) {''')
+        result = subprocess.run(
+            [shutil.which("node"), "-e", runner],
+            input=json.dumps({"html": (fixtures.PROJECT / "workflow.html").read_text(encoding="utf-8"),
+                              "scenarios": {"refused": {"refuse": "api/conflict/resolve",
+                                                        "fail": "api/conflict/resolve"}}}, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = json.loads(result.stdout)["refused"]
+        self.assertNotIn("error", seen, seen.get("error"))
+        self.assertIn(5 * 60 * 1000, seen["delays"], "таймер перечитывания — 5 минут")
+        self.assertEqual(seen["afterRead"], ["api/status"])
+        self.assertEqual(seen["afterRefusal"], ["api/conflict/resolve", "api/health"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
+    def test_new_limit_question_with_same_numbers_gets_buttons_again(self):
+        """T264e-1: человек ответил, сервер убрал вопрос; позже новый вопрос с теми же числами — снова кнопки, а не
+        прежнее «Ответ записан». Тот же вопрос без перерыва — прежний блок (ответ человека не пропадает)."""
+        runner = fixtures.PAGE_RUNNER.replace('  if (sc.compare || sc.confirm) {', '''  if (sc.limit) {
+    const health = ids["db-health"];
+    const buttons = () => health.querySelectorAll("button").map(b => b.textContent);
+    out.first = buttons();
+    await health.querySelectorAll("button").find(b => b.textContent === "Оставить как есть").click();
+    await settle();
+    await context.loadHealth();
+    await settle();
+    out.sameQuestion = health.textContent;
+    replies["api/health"] = {lines: []};
+    await context.loadHealth();
+    await settle();
+    replies["api/health"] = sc.limit;
+    await context.loadHealth();
+    await settle();
+    out.again = buttons();
+  }
+  if (sc.compare || sc.confirm) {''').replace('"api/history": {revisions: []}};',
+                                                   '"api/history": {revisions: []}, "api/health": sc.limit || {}};')
+        question = {"kind": "limit", "count": 10, "oldest_workday": "2030-03-04", "limit_gb": 1.0, "needed_gb": 2.0}
+        result = subprocess.run(
+            [shutil.which("node"), "-e", runner],
+            input=json.dumps({"html": (fixtures.PROJECT / "workflow.html").read_text(encoding="utf-8"),
+                              "scenarios": {"limit": {"limit": {"lines": ["предел"], "question": question}}}},
+                             ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = json.loads(result.stdout)["limit"]
+        self.assertNotIn("error", seen, seen.get("error"))
+        self.assertIn("Оставить как есть", seen["first"])
+        self.assertIn("спрошу при следующем запуске", seen["sameQuestion"], "тот же вопрос — ответ человека виден")
+        self.assertEqual(seen["again"], seen["first"], "новый вопрос — снова кнопки")
 
 
 if __name__ == "__main__":

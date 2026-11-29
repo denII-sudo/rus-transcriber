@@ -60,6 +60,9 @@ rus-transcriber: расшифровка речи на этом компьюте�
 1. Запуск: start_transcription(audio_path, names="Анна, Борис", group="…"). names — участники записи, если известны
    (голоса ищутся только среди них); num_speakers — только если число голосов известно точно; group нужен, когда в
    папке данных несколько групп (voice_profiles покажет их). emotions=false ускоряет, если эмоции не нужны.
+   Запись в облачной папке: запуск сначала откажет с вопросом — спросите человека, класть ли документы рядом с
+   аудио; при его согласии повторите с cloud_documents="folder" (или "client" — для всех папок облака), он
+   подтвердит в окне.
 2. Ожидание: transcription_status(job_id, wait_sec=50) — вызов сам ждёт и отвечает раньше при смене этапа; вызывайте
    подряд без пауз и без других опросов. Отменить — cancel_job. Одновременно идут не больше двух тяжёлых задач.
 3. Чтение: read_transcript(job_id) — реплики без служебных разделов. ⟦…⟧ у слов — нерешённые сомнительные места:
@@ -81,7 +84,8 @@ rus-transcriber: расшифровка речи на этом компьюте�
    диагностика и политика warn/reject_clipping; backup_voice_profiles делает открытый резерв биометрии.
 6. Конспект пишете вы: цитаты «…» берите только из стенограммы; check_quotes проверяет их, conspect_link связывает
    с местами стенограммы, conspect_render собирает документ.
-7. После обновления программы — self_check (тесты, проверка файлов на личные данные, морфология).
+7. После обновления программы — self_check (тесты, проверка файлов на личные данные, морфология, целостность базы и
+   авторезерв). Вопрос о пределе автоматических резервов решает человек на экране; передайте его, не отвечайте сами.
 8. Данные: get_settings (папка данных, группы, настройки). export_group, import_group (apply=true), delete_group,
    cleanup_jobs (apply=true), cleanup_hypotheses (apply=true) меняют или выгружают личные данные — только по прямой
    просьбе человека, после отчёта в режиме «без применения». Каждое такое действие дополнительно подтверждает сам
@@ -90,7 +94,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.11.29.3"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.11.29.6"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -162,34 +166,76 @@ def make_conspect(job_id: str, focus: str = "") -> str:
             "только из стенограммы и не из мест ⟦…⟧. Проверь check_quotes, затем conspect_link и conspect_render.")
 
 
+CLOUD_DOCUMENTS_ACTION = "Документы записи рядом с аудио в облачной папке"
+
+
+def _cloud_answer(audio_path, cloud_documents):
+    """БД-8б (а): ответ человека о документах в облачной папке. None — параметр не задан или вопроса нет; иначе
+    {"scope", "how"}. Отвечает человек в окне подтверждения (confirm.py); отказ — confirm.NotConfirmed."""
+    if not cloud_documents:
+        return None
+    if cloud_documents not in ("folder", "client"):
+        raise ValueError('cloud_documents: "folder" (эта папка), "client" (все папки этого облака) или пусто')
+    question = core.cloud_question(audio_path)
+    if question is None:
+        return None
+    if cloud_documents not in question["scopes"]:
+        raise ValueError("Клиент облака не определён: ответ возможен только для этой папки (cloud_documents=folder).")
+    import cloud_decisions
+    # в окне — путь папки (T276-3); ответ несёт её ключ: папка к запуску другая — вопрос заново (T276-2)
+    method = confirm.require(CLOUD_DOCUMENTS_ACTION, {"audio": str(audio_path), "scope": cloud_documents,
+                                                      "folder": question["folder"]},
+                             cloud_decisions.summary_lines(question, cloud_documents))
+    return {"scope": cloud_documents, "how": method, "folder": question["folder"]}
+
+
+def _cloud_question_text(ex):
+    scopes = ex.question.get("scopes") or ["folder"]
+    client = ex.question.get("client")
+    choice = 'cloud_documents="folder" (эта папка)' + (
+        f' или cloud_documents="client" (все папки {client})' if "client" in scopes else "")
+    return (f"Обработка не запущена. {ex} Спросите человека и, если он согласен класть документы рядом, повторите "
+            f"вызов с {choice}: он подтвердит в окне. Не отвечайте за него; если он против — ничего не запускайте.")
+
+
 @mcp.tool()
-def start_workflow(audio_path: str, require_conspect: bool = False,
-                   allow_cloud_model: bool = False,
-                   require_named_speakers: bool = False, require_human_verification: bool = False,
-                   participation: str = "simple", goal: str = "", question_budget: int = 0,
-                   speakers_count: int = 0, speakers_approx: bool = False, participants: str = "",
-                   group: str = "", stray_voices: bool = False, enroll_profile: bool = True) -> str:
+async def start_workflow(audio_path: str, require_conspect: bool = False,
+                         allow_cloud_model: bool = False,
+                         require_named_speakers: bool = False, require_human_verification: bool = False,
+                         participation: str = "simple", goal: str = "", question_budget: int = 0,
+                         speakers_count: int = 0, speakers_approx: bool = False, participants: str = "",
+                         group: str = "", stray_voices: bool = False, enroll_profile: bool = True,
+                         cloud_documents: str = "") -> str:
     """Начать процесс на новой SQLite-схеме. allow_cloud_model=true — только при явном согласии человека
     на отправку текста стенограммы (без аудио, путей и биометрии) в OpenAI для конспекта; по умолчанию false.
     Запись длиннее 10 000 слов отправляется частями; к каждой части прилагается изложение предыдущих,
     составленное моделью. Необязательно (форма «кто на записи»): speakers_count — сколько голосов (с
     speakers_approx — примерно, от N-1 до N+1), participants — «Анна=Аня/Анне, Борис» (имя и формы обращения),
     group, stray_voices — возможны случайные голоса, enroll_profile=false — голоса только сопоставлять.
-    Если что-то из этого задано, голоса ищутся среди названных; без этих параметров — как раньше."""
-    try:
-        import product_policy
-        result = core.start_workflow(audio_path, {
-            "require_conspect": require_conspect,
-            "allow_cloud_model": allow_cloud_model,
-            "require_named_speakers": require_named_speakers,
-            "require_human_verification": require_human_verification,
-            "participation": participation, "goal": goal, "question_budget": question_budget,
-            "speaker_hints": product_policy.hints_from_text(
-                speakers_count, speakers_approx, participants, group, stray_voices, enroll_profile),
-        })
-        return json.dumps(result, ensure_ascii=False)
-    except (core.CoreError, storage.StorageError, ValueError, OSError) as ex:
-        return json.dumps({"error": core.say_error(ex)}, ensure_ascii=False)
+    Если что-то из этого задано, голоса ищутся среди названных; без этих параметров — как раньше.
+    cloud_documents — только если запуск ответил, что запись в облачной папке, и человек согласен класть документы
+    рядом: "folder" — для этой папки, "client" — для всех папок этого облака; человек подтверждает в окне."""
+    def work():
+        try:
+            import product_policy
+            answer = _cloud_answer(audio_path, cloud_documents)
+            result = core.start_workflow(audio_path, {
+                "require_conspect": require_conspect,
+                "allow_cloud_model": allow_cloud_model,
+                "require_named_speakers": require_named_speakers,
+                "require_human_verification": require_human_verification,
+                "participation": participation, "goal": goal, "question_budget": question_budget,
+                "speaker_hints": product_policy.hints_from_text(
+                    speakers_count, speakers_approx, participants, group, stray_voices, enroll_profile),
+            }, cloud_answer=answer)
+            return json.dumps(result, ensure_ascii=False)
+        except core.CloudQuestion as ex:
+            return json.dumps({"error": _cloud_question_text(ex), "cloud_question": ex.question}, ensure_ascii=False)
+        except confirm.NotConfirmed as ex:
+            return json.dumps({"error": str(ex)}, ensure_ascii=False)
+        except (core.CoreError, storage.StorageError, ValueError, OSError) as ex:
+            return json.dumps({"error": core.say_error(ex)}, ensure_ascii=False)
+    return await asyncio.to_thread(work)
 
 
 @mcp.tool()
@@ -455,9 +501,10 @@ def cancel_job(job_id: str) -> str:
 
 
 @mcp.tool()
-def start_transcription(audio_path: str, num_speakers: int = 0, emotions: bool = True,
-                        vocab_path: str = "", tag: str = "", voices: bool = True, names: str = "",
-                        whisper: str = "", whisper_max_repeat: int = -1, group: str = "") -> str:
+async def start_transcription(audio_path: str, num_speakers: int = 0, emotions: bool = True,
+                              vocab_path: str = "", tag: str = "", voices: bool = True, names: str = "",
+                              whisper: str = "", whisper_max_repeat: int = -1, group: str = "",
+                              cloud_documents: str = "") -> str:
     """Запускает расшифровку русской записи с разделением по спикерам и эмоциями.
 
     audio_path: полный путь к файлу на этом компьютере (mp3, m4a, wav, ogg, mp4 и т.д.).
@@ -485,14 +532,26 @@ def start_transcription(audio_path: str, num_speakers: int = 0, emotions: bool =
       именами (rename_speakers).
     Одновременно идут не больше max_heavy_jobs тяжёлых задач (config.json в папке данных, по умолчанию 2), остальные ждут
     в состоянии queued. Отменить — cancel_job(job_id).
+    cloud_documents: только если запуск ответил, что запись в облачной папке, и человек согласен класть документы
+      рядом с аудио: "folder" — для этой папки, "client" — для всех папок этого облака; человек подтверждает в
+      окне, ответ запоминается. Сами не отвечайте за человека.
     Возвращает job_id. Обработка идёт в фоне; проверяйте transcription_status.
     """
-    try:
-        r = core.start_transcription(audio_path, num_speakers, emotions, vocab_path, tag, voices, names,
-                                     whisper, whisper_max_repeat, group)
-    except core.CoreError as ex:
-        return str(ex)
-    return json.dumps({**r, "hint": "Ждите через transcription_status(job_id, wait_sec=50): вызов сам ждёт и отвечает раньше при смене этапа — вызывать подряд без паузы не нужно."}, ensure_ascii=False)
+    def work():
+        try:
+            answer = _cloud_answer(audio_path, cloud_documents)
+            r = core.start_transcription(audio_path, num_speakers, emotions, vocab_path, tag, voices, names,
+                                         whisper, whisper_max_repeat, group, cloud_answer=answer)
+        except core.CloudQuestion as ex:
+            return _cloud_question_text(ex)
+        except confirm.NotConfirmed as ex:
+            return str(ex)
+        except core.CoreError as ex:
+            return str(ex)
+        except (ValueError, storage.StorageError, OSError) as ex:
+            return f"Ошибка: {core.say_error(ex)}"
+        return json.dumps({**r, "hint": "Ждите через transcription_status(job_id, wait_sec=50): вызов сам ждёт и отвечает раньше при смене этапа — вызывать подряд без паузы не нужно."}, ensure_ascii=False)
+    return await asyncio.to_thread(work)
 
 
 @mcp.tool()
@@ -1090,14 +1149,14 @@ async def self_check(tests: bool = True) -> str:
     """Самопроверка программы на этом компьютере — после обновления или при подозрении на сбой: тесты (в отдельном
     процессе, с отдельной временной папкой данных — настоящие данные не трогаются), проверка файлов программы на
     личные данные (tools/check_repo.py: только где нарушение, сами слова не показываются) и морфология
-    (pymorphy3 для подсказок словаря). Только проверки, ничего не меняет. tests=False — без тестов (быстро).
+    (pymorphy3 для подсказок словаря). Только проверки: данные и настройки не меняются (чтение базы может оставить рядом с ней пустые служебные файлы -wal и -shm — их убирает программа). tests=False — без тестов (быстро).
     Тесты идут несколько минут, предел — 12 мин. Итог: ok, summary и подробности по каждой части.
     leftovers — остатки после обрывов старше суток (незавершённые копии базы, временные файлы документов): путь,
     размер, пояснение. Это не ошибка проверки; программа их не удаляет. Покажите человеку список; удалять — только
     ему самому. Файл с пометкой second_name_of_database — второе имя рабочей базы: не открывать и не копировать."""
     import selfcheck
     r = await asyncio.to_thread(selfcheck.run, VERSION, bool(tests), True, True)
-    # объём гипотез моделей в базе этой установки — только числа, ничего не меняется
+    # объём гипотез моделей в базе этой установки — только числа, данные не меняются
     r["hypotheses"] = await asyncio.to_thread(core._hypotheses_summary)
     r["leftovers"] = await asyncio.to_thread(core.leftovers_summary)
     return json.dumps(r, ensure_ascii=False, indent=1)
@@ -1592,4 +1651,6 @@ def list_jobs(limit: int = 10) -> str:
 
 
 if __name__ == "__main__":
+    import autobackup
+    autobackup.start_at_launch("сервер")   # БД-4(б): проверка базы и снимок — до первой записи и переходов схемы
     mcp.run()
