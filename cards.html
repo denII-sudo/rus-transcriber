@@ -754,6 +754,7 @@ audio{width:100%;height:36px}
     editing.delete(it.id);
     const base = answers[it.id] ? {ts: answers[it.id].ts} : null;       // метка ответа до запроса: по ней видно, что записалось
     let note = "";                                                      // отправленное примечание (T277c-1: нужно и при «неизвестно»)
+    const sentRev = revOf(it), sentVer = man.version;                   // T280b-1: редакция и версия — в момент отправки, не после перечитывания
     try {
       // К-2: «Пропустить» примечание не отправляет — оно сохраняется с вариантом, своим ответом или «Оставить человеку»
       const typed = humanNote(it, stateEl), skip = a.kind === "skip";
@@ -781,7 +782,7 @@ audio{width:100%;height:36px}
         let fresh = true;
         try { answers = await api.load(); render(); } catch (_) { fresh = false; }
         const text = lostText(false, fresh, e.message);
-        lostAdd(it, {text, head: e.message, base, sent: a, note, rev: revOf(it), ver: man.version, fresh});
+        lostAdd(it, {text, head: e.message, base, sent: a, note, rev: sentRev, ver: sentVer, fresh});
         resolveLost(answers);            // перечитанный список мог уже показать наш ответ
         if (lostRecords.has(it.id)) flash(it.id, text);
         recheckLater();
@@ -873,7 +874,10 @@ audio{width:100%;height:36px}
     if (!d || d.ver !== man.version) return;
     for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
       const f = el.querySelector(sel);
-      if (f && d[key] !== undefined && f.value !== d[key]) { f.value = d[key]; if (f.dataset) f.dataset.touched = "1"; }
+      if (f && d[key] !== undefined) {      // T280b-2: тронутым помечается и совпавший с подставленным текстом
+        if (f.value !== d[key]) f.value = d[key];
+        if (f.dataset) f.dataset.touched = "1";
+      }
     }
   }
   function cardFor(it) {

@@ -200,6 +200,52 @@ class Drafts(unittest.TestCase):
           if (restoreState() || drafts.size || lostRecords.size) throw Error("восстановлено для другой версии пакета");
         ''')
 
+    def test_unknown_outcome_is_not_confirmed_by_new_pack_loaded_while_rereading(self):
+        """T280b-1: версия пакета отправленного ответа запоминается в момент отправки. Ответ потерян, а при перечитывании
+        загрузился новый пакет (другая версия) с тем же id и той же редакцией; его ответ с тем же вариантом не подтверждает
+        отправленное."""
+        reload_src = "async function reloadManifest(" + HTML.split("  async function reloadManifest(", 1)[1].split("\n  }\n", 1)[0] + "\n  }"
+        self.run_page(r'''
+          global.setTimeout = () => 0;
+          globalThis.reloadManifest = eval("(" + ''' + json.dumps(reload_src) + r''' + ")");
+          globalThis.header = () => {};
+          const mode = {textContent: "", style: {}};
+          document.getElementById = (id) => id === "mode-note" ? mode : null;
+          note = (text) => { mode.textContent = text; };
+          flash = () => {};
+          const it = item(); man.items = [it]; reset();
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url) => {
+            if (url === "api/answer") throw new TypeError("Failed to fetch");
+            if (url === "manifest.json") return reply({version: "v2", pack_rev: 0, items: [it], answer_states: {}});
+            return reply({pack_version: "v2", pack_rev: 0, answers: {c1: {id: "c1", version: "v2", kind: "option", option: 1, ts: "t2", source: "local"}}});
+          };
+          api = localApi();
+          const card1 = cardFor(it);
+          await send(it, {option: 1}, card1.querySelector(".state"));
+          if (man.version !== "v2") throw Error("новый пакет не загружен: " + man.version);
+          if (!lostRecords.has("c1")) throw Error("ответ нового пакета подтвердил отправленное: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения: " + mode.textContent);
+        ''')
+
+    def test_restored_draft_equal_to_prefill_is_kept(self):
+        """T280b-2: восстановленный черновик совпал с подставленным в новое поле текстом: поле тоже помечается тронутым, черновик
+        не удаляется при сохранении состояния и остаётся, когда подставленный ответ позже меняется."""
+        self.run_page(r'''
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const it = item(); man.items = [it]; reset(); editing.add("c1"); answers = {c1: free("текст", "t1")};
+          drafts.set("c1", {ver: "v1", free: "текст"});                    // восстановлен после перезагрузки
+          const first = cardFor(it);
+          if (freeOf(first).value !== "текст") throw Error("поле: " + freeOf(first).value);
+          persistState();                                                  // сохранение состояния: harvest по полям карточки
+          if (!drafts.get("c1") || drafts.get("c1").free !== "текст") throw Error("черновик удалён сохранением состояния");
+          answers = {c1: free("чужой", "t2")};                              // подставленный ответ изменился в другой вкладке
+          const second = cardFor(it);
+          if (second === first) throw Error("карточка не пересобрана");
+          if (freeOf(second).value !== "текст") throw Error("черновик затёрт: " + JSON.stringify(freeOf(second).value));
+        ''')
+
+
     def test_page_wiring(self):
         """Запуск страницы: состояние восстанавливается до первого чтения списка, сохраняется при вводе и уходе со страницы."""
         start = HTML.split("async function start()", 1)[1]
