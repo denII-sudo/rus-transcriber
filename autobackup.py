@@ -45,8 +45,9 @@ auto/suspect, ничего не удаляется, человек предуп�
 снимается каждый новый рабочий день и называется днём снятия (T266-15).
 
 Подозрительная копия с тем же отпечатком и файлом базы, что у последней отложенной, второй раз не сохраняется
-(O-4): та же база день за днём не копится в suspect. Отложенные копии не удаляются и в предел не входят: предел для
-них — решение владельца.
+(O-4): та же база день за днём не копится в suspect. Из подозрительных, снятых после самой свежей чистой копии,
+остаются первая и последняя, промежуточные удаляются (решение владельца 29.11.2026); отложенные изменившиеся копии
+описи не удаляются. В предел отложенные не входят.
 
 Чтение базы для решения и снимка — живым читателем (mode=ro, БД-2): основной файл и -wal не меняются (T266-14).
 
@@ -334,6 +335,8 @@ class Folder:
         _write_json(self.status_path, status)
 
     def record_failure(self, kind, now=None):
+        # T266-3 (решение владельца 29.11.2026): каждая неудача — и в журнал (stderr; stdout у сервера — протокол)
+        print(f"[autobackup] неудача: {kind}", file=sys.stderr, flush=True)
         try:
             self.prepare()
             status = self.load_status()
@@ -464,6 +467,13 @@ def recover(folder, manifest):
         if target.stat().st_size != entry["size"]:              # T269c-4: изменилась — отложить, не останавливаться
             _set_aside_one(folder, manifest, entry)
             spoiled = True
+    for entry in list(manifest["suspect"]):     # O-4: сбой между удалением промежуточной отложенной и описью
+        if entry.get("deleting"):
+            if (folder.suspect_path / entry["name"]).exists():
+                entry.pop("deleting")
+            else:
+                manifest["suspect"].remove(entry)
+            changed = True
     if changed:
         folder.save_manifest(manifest)
     _delete_asides(folder, manifest)
@@ -472,33 +482,53 @@ def recover(folder, manifest):
         raise Failure("changed")
 
 
+def _drop_staging(staged):
+    """Б29-1: копия уже опубликована (жёсткой ссылкой) — временное имя убрать; не удалилось (файл держит другая
+    программа) — не отказ годного резерва: второе имя того же файла уберёт следующий запуск (_drop_second_names),
+    в пределе оно не считается (leftovers)."""
+    try:
+        staged.unlink()
+    except OSError:
+        pass
+
+
+def _published_twin(folder, manifest, leftover):
+    """.incomplete-* — второе имя (жёсткая ссылка) копии описи или отложенной копии в suspect."""
+    targets = [folder.path / entry["name"] for entry in manifest["copies"]] +         [folder.suspect_path / entry["name"] for entry in manifest.get("suspect", [])]
+    for target in targets:
+        try:
+            if not _is_link(leftover) and target.is_file() and os.path.samefile(leftover, target):
+                return True
+        except OSError:
+            return False
+    return False
+
+
 def _drop_second_names(folder, manifest):
-    """T266c-3: обрыв между публикацией и удалением временного имени. .incomplete-* — тот же файл, что копия описи
-    (жёсткая ссылка): второе имя убирается, данных это не трогает. Остальные незаконченные файлы не удаляются."""
+    """T266c-3, Б29-1: обрыв или отказ между публикацией и удалением временного имени. .incomplete-* — тот же файл,
+    что копия описи или отложенная (жёсткая ссылка): второе имя убирается, данных это не трогает. Остальные
+    незаконченные файлы не удаляются."""
     try:
         names = [item.name for item in folder.path.iterdir() if INCOMPLETE_RE.match(item.name)]
     except OSError:
         return
     for name in names:
         leftover = folder.path / name
-        for entry in manifest["copies"]:
-            target = folder.path / entry["name"]
+        if _published_twin(folder, manifest, leftover):
             try:
-                if not _is_link(leftover) and target.is_file() and os.path.samefile(leftover, target):
-                    leftover.unlink()
-                    break
+                leftover.unlink()
             except OSError:
-                break
+                pass
 
 
-def leftovers(folder, older_than=None):
+def leftovers(folder, older_than=None, manifest=None):
     """Незаконченные файлы .incomplete-* в папке, которые не копия описи: [(имя, размер)]. Под замком шага — остатки
     обрыва (свой шаг идёт только под замком); вне замка может попасть и идущий снимок — older_than (секунды) его
-    отсекает."""
+    отсекает. С описью (manifest) второе имя опубликованной копии не считается: это тот же файл (Б29-1)."""
     out = []
     try:
         for item in folder.path.iterdir():
-            if INCOMPLETE_RE.match(item.name) and not _is_link(item):
+            if INCOMPLETE_RE.match(item.name) and not _is_link(item) and                     not (manifest is not None and _published_twin(folder, manifest, item)):
                 st = item.stat()
                 if older_than is None or datetime.now().timestamp() - st.st_mtime > older_than:
                     out.append((item.name, st.st_size))
@@ -589,7 +619,7 @@ def rotate(folder, manifest, limit_bytes):
     while True:
         copies = manifest["copies"]
         total = (sum(entry["size"] for entry in copies) + sum(e["size"] for e in manifest.get("aside_pending", [])) +
-                 sum(size for _, size in leftovers(folder)))          # T266c-3: остатки обрыва — в пределе
+                 sum(size for _, size in leftovers(folder, manifest=manifest)))  # T266c-3: остатки — в пределе
         if len(copies) <= MAX_COPIES and total <= limit_bytes:
             return question
         by_size = total > limit_bytes
@@ -878,7 +908,7 @@ def _publish(folder, manifest, staged, entry):
         folder.save_manifest(manifest)
         raise Failure("publish") from exc
     if not renamed:
-        staged.unlink()
+        _drop_staging(staged)
     for item in manifest["copies"]:
         item.pop("pending", None)
     folder.save_manifest(manifest)
@@ -909,7 +939,7 @@ def _replace(folder, manifest, previous, staged, entry):
         folder.save_manifest(manifest)
         raise Failure("publish") from exc
     if not renamed:
-        staged.unlink()
+        _drop_staging(staged)
     index = manifest["copies"].index(previous)
     if keep:                                      # опору и последнюю чистую не удаляем: остаются под вторым именем
         kept = {key: value for key, value in previous.items() if key != "replacing"}
@@ -934,9 +964,35 @@ def _keep_suspect(folder, manifest, staged, entry):
     except OSError as exc:
         raise Failure("publish") from exc
     if not renamed:
-        staged.unlink()
+        _drop_staging(staged)
     manifest["suspect"].append({**entry, "name": name})
     folder.save_manifest(manifest)
+    _prune_suspects(folder, manifest)
+
+
+def _prune_suspects(folder, manifest):
+    """O-4 (решение владельца 29.11.2026, «Первая и последняя»): из подозрительных копий, снятых после самой свежей
+    чистой копии описи, остаются первая и последняя; промежуточные удаляются. Не трогаются: отложенные изменившиеся
+    копии описи (reason changed), подозрительные до самой свежей чистой, файл не по шаблону, вне auto/suspect, ссылка,
+    с другим размером или SHA-256. Намерение — в описи до удаления (deleting), сбой доводит recover."""
+    clean = _newest(manifest)
+    since = _utc(clean["taken_at"]) if clean and clean.get("taken_at") else None
+    group = [entry for entry in manifest["suspect"] if entry.get("reason") != "changed" and
+             (since is None or (_utc(entry.get("taken_at")) or since) > since)]
+    for entry in group[1:-1]:
+        target = folder.suspect_path / entry["name"]
+        try:
+            if not SUSPECT_RE.match(entry["name"]) or _is_link(folder.suspect_path) or _is_link(target) or                     os.path.normcase(os.path.realpath(target.parent)) !=                     os.path.normcase(os.path.realpath(folder.suspect_path)) or                     target.stat().st_size != entry["size"] or _sha256(target) != entry["sha256"]:
+                continue                          # не та копия — не удаляется, остаётся в описи
+            entry["deleting"] = True
+            folder.save_manifest(manifest)
+            target.unlink()
+        except OSError:
+            entry.pop("deleting", None)           # не удалилась (держит другая программа) — останется до следующего
+            folder.save_manifest(manifest)
+            continue
+        manifest["suspect"].remove(entry)
+        folder.save_manifest(manifest)
 
 
 def answer(choice, limit_gb=None, path=None):
@@ -1001,7 +1057,11 @@ def status_view(path=None, now=None, tz=None):
         lines.append(f"В базе есть запись с датой из будущего ({str(status['future_write'])[:16].replace('T', ' ')} "
                      "UTC) — видимо, часы компьютера были сбиты. Пока эта дата не наступит, автоматическая копия "
                      "снимается каждый новый рабочий день и называется днём снятия.")
-    left = leftovers(folder, older_than=3600)    # свежий может быть идущим снимком другого процесса
+    try:
+        known = folder.load_manifest()
+    except (OSError, ValueError, ManifestError):
+        known = None
+    left = leftovers(folder, older_than=3600, manifest=known)    # свежий может быть идущим снимком другого процесса
     if left:
         lines.append(f"В папке автоматических резервов остались незаконченные файлы после обрыва ({len(left)}, "
                      f"{sum(size for _, size in left) / 2 ** 20:.0f} МБ; имя оканчивается на .incomplete-…). Это не "
