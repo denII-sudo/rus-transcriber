@@ -154,6 +154,10 @@ def s04(ctx):
     g.section("Состояние ответов в конце")
     kit.states(g, jp)
     g.section("Полная пересборка, когда ждущих ответов нет (rebuild=true, место r2)")
+    # Э292-3 (ops notes/deferred-queue.md, пакет I) — эталон фиксирует нынешнее поведение
+    g.line("(известное поведение Э292-3: полная пересборка теряет отмену внесённых ответов (undo_lost); "
+           "исправление — отдельным PR с изменением эталона)")
+
     kit.report(g, _build(job, [_question("r2", ("вчера", ""), ("вечером", "вечером"))], True))
     kit.cards(g, jp)
     kit.states(g, jp)
@@ -221,6 +225,10 @@ def _stale_pack_part(g, ctx):
     g.line("предпросмотр (answer_guard): "
            + kit.dump(P.answer_guard(jp, md, "r4", {"kind": "free", "text": "завтра"})))
     g.section("«Применить» при недоступной исходной версии")
+    # Э292-1 (ops notes/deferred-queue.md, пакет I) — эталон фиксирует нынешнее поведение
+    g.line("(известное поведение Э292-1: отказ говорит «слова места изменились», хотя слова прежние; "
+           "исправление — отдельным PR с изменением эталона)")
+
     kit.report(g, core.apply_answers(job))
     g.section("Стенограмма после отказа")
     g.line(kit.transcript_md(md))
@@ -265,6 +273,10 @@ def s06(ctx):
     g.section("«Применить»")
     kit.report(g, core.apply_answers(job))
     g.section("Стенограмма после решений человека")
+    # Э292-2 (ops notes/deferred-queue.md, пакет I) — эталон фиксирует нынешнее поведение
+    g.line("(известное поведение Э292-2: у решённого пропуска r5 остаётся строка «Возможный пропуск речи»; "
+           "исправление — отдельным PR с изменением эталона)")
+
     g.line(kit.transcript_md(md))
     g.section("Агент правит слово, решённое человеком (edit_span by=claude)")
     contra = _refusal(core.edit_span, job, 0.5, 0.8, "пошли", "", "так распознано", "claude")
