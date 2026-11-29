@@ -45,6 +45,8 @@ FAILURES = {
             "на месте",
     "publish": "не удалось сохранить копию на другом диске",
     "delete": "не удалось удалить вытесняемую копию на другом диске (файл занят или защищён) — она осталась",
+    "changed": "одна из копий на другом диске изменилась после записи (не совпала контрольная сумма): она отложена "
+               "в подпапку suspect, старые копии там в этот раз не удалялись. Диск мог её испортить — нужна помощь",
     "error": "неожиданный сбой копирования на другой диск",
 }
 WARNINGS = {
@@ -73,7 +75,7 @@ class MirrorFolder(autobackup.Folder):
         self.path = self.root / SUBFOLDER
         self.manifest_path = self.path / "manifest.json"
         self.status_path = None
-        self.suspect_path = None
+        self.suspect_path = self.path / "suspect"   # изменившиеся копии (T266-2) откладываются сюда, не удаляются
         self._lock = None
 
     def prepare(self):
@@ -217,7 +219,7 @@ def run(folder, config, now=None, tz=None):
             except OSError as exc:
                 raise Failure("copy") from exc
             entry = {key: source[key] for key in ("name", "workday", "last_write", "taken_at", "size", "sha256",
-                                                  "summary", "restore_verified", "order_at") if key in source}
+                                                  "summary", "restore_verified", "order_at", "damaged_copies") if key in source}
             entry["mirrored_at"] = at
             # копия после восстановления (order_at) прежние не заменяет — как в auto
             if newest is not None and newest["workday"] == entry["workday"] and "order_at" not in entry:

@@ -193,6 +193,34 @@ class MirrorTests(unittest.TestCase):
         for path, body in foreign.items():
             self.assertEqual(path.read_bytes(), body)
 
+    def test_changed_copy_on_the_other_disk_is_set_aside(self):
+        """T266-2 на другом диске: копия там испорчена без смены размера — до удаления она отложена в suspect,
+        ничего не удалено, человек предупреждён; auto прореживается как обычно."""
+        start = date(2030, 3, 4)
+        self.write(local(start, 10, 0))
+        self.launch(local(start, 12, 0))
+        size = self.auto_manifest()["copies"][0]["size"]
+        limit = (size * 5 + size // 2) / autobackup.GIB              # помещается 5 копий
+        for number in range(1, 5):
+            day = start + timedelta(days=number)
+            self.write(local(day, 10, 0))
+            self.launch(local(day, 12, 0), db_backup_max_gb=limit)
+        names = [entry["name"] for entry in self.mirror_manifest()["copies"]]
+        oldest = self.mirror / names[0]
+        body = bytearray(oldest.read_bytes())
+        body[-1] ^= 0xFF
+        oldest.write_bytes(bytes(body))
+        day = start + timedelta(days=5)
+        self.write(local(day, 10, 0))
+        result = self.launch(local(day, 12, 0), db_backup_max_gb=limit)
+        self.assertEqual((result["state"], result["mirror"], result["kind"]), ("added", "failed", "changed"))
+        mirror = self.mirror_manifest()
+        self.assertEqual([entry["name"] for entry in mirror["copies"]], names[1:] + ["state-2030-03-09.sqlite3"])
+        self.assertEqual(len(mirror["suspect"]), 1)
+        self.assertTrue((self.mirror / "suspect" / mirror["suspect"][0]["name"]).is_file())
+        self.assertEqual(len(self.auto_manifest()["copies"]), 5, "auto прорежен как обычно")
+        self.assertTrue(any("изменилась" in line for line in self.lines()))
+
     def test_foreign_subfolder_is_not_touched(self):
         self.mirror.mkdir()
         theirs = {"version": 1, "owner": "f" * 32, "copies": [], "thin_pointer": 1, "thin_done": False,
