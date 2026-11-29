@@ -19,6 +19,10 @@ junction, не внутри папки данных и не содержать �
 
 Что удаляется. Только копии из описи своей подпапки: имя по шаблону, не ссылка, размер и SHA-256 как в описи.
 Остальное в выбранной папке (чужие файлы, ручные резервы) не читается и не удаляется.
+
+Проверка. Раз в рабочий день сверяется SHA-256 самой свежей копии на другом диске (T269b-2): изменившаяся
+откладывается в suspect, на её место заново переносится проверенная автокопия, человек предупреждён — «копия
+актуальна» без этой сверки не объявляется. Перед любым удалением сверяются все копии (T266-2).
 """
 import hashlib
 import os
@@ -203,6 +207,15 @@ def run(folder, config, now=None, tz=None):
         theirs["owner"] = owner
         autobackup.recover(mirror, theirs)
         newest = autobackup._newest(theirs)
+        changed = False
+        verified = (folder.load_status().get("mirror") or {}).get("verified_workday")
+        if newest is not None and verified != today:  # T269b-2: байты самой свежей копии, не только описи
+            try:
+                if autobackup._sha256(mirror.path / newest["name"]) != newest["sha256"]:
+                    changed = autobackup._set_aside_changed(mirror, theirs)
+            except OSError as exc:
+                raise Failure("changed") from exc
+            newest = autobackup._newest(theirs)
         question = None
         if source is None or (newest is not None and (
                 newest["sha256"] == source["sha256"] or
@@ -222,7 +235,9 @@ def run(folder, config, now=None, tz=None):
                                                   "summary", "restore_verified", "order_at", "damaged_copies") if key in source}
             entry["mirrored_at"] = at
             # копия после восстановления (order_at) прежние не заменяет — как в auto
-            if newest is not None and newest["workday"] == entry["workday"] and "order_at" not in entry:
+            # последняя чистая копия заменой не вытесняется (T266b-1): решает _replace по damaged_copies
+            if newest is not None and newest["workday"] == entry["workday"] and "order_at" not in entry and \
+                    autobackup.NAME_RE.match(newest["name"]):
                 autobackup._replace(mirror, theirs, newest, staged, entry)
                 outcome = "replaced"
             else:
@@ -230,9 +245,12 @@ def run(folder, config, now=None, tz=None):
                 outcome = "added"
             staged = None
             question = autobackup.rotate(mirror, theirs, autobackup._limit_bytes(config))
-        _save(folder, {"last_success": {"at": at, "workday": today}, "last_failure": None,
-                       "unavailable_since": None, "warnings": warnings or None,
+        failure = {"kind": "changed", "at": at} if changed else None
+        _save(folder, {"last_success": {"at": at, "workday": today}, "last_failure": failure,
+                       "unavailable_since": None, "warnings": warnings or None, "verified_workday": today,
                        "question": autobackup._question_view(question, theirs, config)})
+        if changed:                               # копия заново на месте, но человеку — что прежняя изменилась
+            return {"mirror": "failed", "kind": "changed", "copied": outcome}
         return {"mirror": outcome}
     except (Failure, autobackup.Failure) as failure:
         kind = failure.kind if failure.kind in FAILURES else "error"

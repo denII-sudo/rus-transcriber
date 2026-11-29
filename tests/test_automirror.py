@@ -221,6 +221,84 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(len(self.auto_manifest()["copies"]), 5, "auto прорежен как обычно")
         self.assertTrue(any("изменилась" in line for line in self.lines()))
 
+    def test_changed_newest_copy_is_not_called_current(self):
+        """T269b-2: последняя копия на другом диске изменилась без смены размера, источник не менялся — зеркало не
+        объявляется актуальным: копия отложена в suspect, заново записана проверенная, человек предупреждён."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.assertEqual(self.launch(local(monday, 12, 0))["mirror"], "added")
+        source = self.auto_manifest()["copies"][0]
+        target = self.mirror / source["name"]
+        body = bytearray(target.read_bytes())
+        body[-1] ^= 0xFF
+        target.write_bytes(bytes(body))
+        result = self.launch(local(monday + timedelta(days=1), 12, 0))         # база не менялась
+        self.assertEqual((result["state"], result["mirror"], result.get("kind")), ("unchanged", "failed", "changed"))
+        mirror = self.mirror_manifest()
+        self.assertEqual([entry["name"] for entry in mirror["copies"]], [source["name"]])
+        self.assertEqual(autobackup._sha256(target), source["sha256"], "проверенная копия записана заново")
+        self.assertEqual([entry["reason"] for entry in mirror["suspect"]], ["changed"])
+        self.assertTrue(any("изменилась" in line for line in self.lines()))
+        self.assertEqual(self.launch(local(monday + timedelta(days=2), 12, 0))["mirror"], "current")
+
+    def test_crash_while_setting_aside_on_the_other_disk_is_resolved(self):
+        """T269b-1: обрыв после переноса изменившейся копии в suspect на другом диске, до описи — следующий запуск
+        не останавливается на описи."""
+        start = date(2030, 3, 4)
+        self.write(local(start, 10, 0))
+        self.launch(local(start, 12, 0))
+        size = self.auto_manifest()["copies"][0]["size"]
+        limit = (size * 5 + size // 2) / autobackup.GIB              # помещается 5 копий
+        for number in range(1, 5):
+            day = start + timedelta(days=number)
+            self.write(local(day, 10, 0))
+            self.launch(local(day, 12, 0), db_backup_max_gb=limit)
+        names = [entry["name"] for entry in self.mirror_manifest()["copies"]]
+        oldest = self.mirror / names[0]
+        body = bytearray(oldest.read_bytes())
+        body[-1] ^= 0xFF
+        oldest.write_bytes(bytes(body))
+
+        class Crash(BaseException):
+            pass
+        real = os.rename
+
+        def rename_then_crash(source, target):
+            real(source, target)
+            if Path(target).parent.name == "suspect":
+                raise Crash
+        day = start + timedelta(days=5)
+        self.write(local(day, 10, 0))
+        with mock.patch("os.rename", rename_then_crash), self.assertRaises(Crash):
+            self.launch(local(day, 12, 0), db_backup_max_gb=limit)
+        self.folder.unlock()
+        result = self.launch(local(day + timedelta(days=1), 12, 0), db_backup_max_gb=limit)
+        self.assertNotEqual(result.get("kind"), "manifest", result)
+        mirror = self.mirror_manifest()
+        self.assertEqual([entry["reason"] for entry in mirror["suspect"]], ["changed"])
+        self.assertNotIn(names[0], [entry["name"] for entry in mirror["copies"]])
+        self.assertFalse(any("setting_aside" in entry for entry in mirror["copies"]))
+
+    def test_clean_copy_on_the_other_disk_is_not_replaced_by_a_damaged_one(self):
+        """T266b-1 на другом диске: копия того же дня с повреждёнными правками не вытесняет чистую и там."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        clean = self.mirror_manifest()["copies"][0]
+        self.write(local(monday, 18, 0))
+        real = storage.finish_snapshot
+
+        def damaged(*args, **kwargs):
+            return {**real(*args, **kwargs), "damaged_copies": [{"scope": "document"}]}
+        with mock.patch.object(storage, "finish_snapshot", damaged):
+            self.assertEqual(self.launch(local(monday + timedelta(days=1), 9, 0))["mirror"], "replaced")
+        copies = self.mirror_manifest()["copies"]
+        kept = [entry for entry in copies if entry["sha256"] == clean["sha256"]]
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("damaged_copies", kept[0])
+        self.assertEqual(autobackup._sha256(self.mirror / kept[0]["name"]), clean["sha256"])
+        self.assertTrue(any(entry.get("damaged_copies") for entry in copies))
+
     def test_foreign_subfolder_is_not_touched(self):
         self.mirror.mkdir()
         theirs = {"version": 1, "owner": "f" * 32, "copies": [], "thin_pointer": 1, "thin_done": False,
