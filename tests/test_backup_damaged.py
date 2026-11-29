@@ -470,5 +470,37 @@ class WarningIsShownTests(BackupCase):
         self.assertNotIn("after", seen["network"], "сетевой диск: «создать всё равно» не предлагается")
 
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
+    def test_page_rereads_health_after_refusal_and_every_five_minutes(self):
+        """T264-2, T266-3 (решение владельца 29.11.2026): открытая страница перечитывает состояние базы сразу после
+        отказа записи и раз в 5 минут; чтение (GET) повторного запроса не вызывает."""
+        runner = fixtures.PAGE_RUNNER.replace(
+            "const pageTimeout = (f, delay, ...rest) =>",
+            "const delays = [];\n  const pageTimeout = (f, delay, ...rest) => (delays.push(delay), 0) ||"
+        ).replace('  if (sc.compare || sc.confirm) {', '''  if (sc.refuse) {
+    out.delays = [...delays];
+    requests.length = 0;
+    await context.api("api/status?id=q").catch(() => {});
+    await settle();
+    out.afterRead = [...requests];
+    requests.length = 0;
+    await context.api(sc.refuse, {}).catch(() => {});
+    await settle();
+    out.afterRefusal = [...requests];
+  }
+  if (sc.compare || sc.confirm) {''')
+        result = subprocess.run(
+            [shutil.which("node"), "-e", runner],
+            input=json.dumps({"html": (fixtures.PROJECT / "workflow.html").read_text(encoding="utf-8"),
+                              "scenarios": {"refused": {"refuse": "api/conflict/resolve",
+                                                        "fail": "api/conflict/resolve"}}}, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = json.loads(result.stdout)["refused"]
+        self.assertNotIn("error", seen, seen.get("error"))
+        self.assertIn(5 * 60 * 1000, seen["delays"], "таймер перечитывания — 5 минут")
+        self.assertEqual(seen["afterRead"], ["api/status"])
+        self.assertEqual(seen["afterRefusal"], ["api/conflict/resolve", "api/health"])
+
 if __name__ == "__main__":
     unittest.main()

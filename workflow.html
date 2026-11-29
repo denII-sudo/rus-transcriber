@@ -164,7 +164,10 @@ async function api(path, body, method) {
     method: method || "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body || {})}).catch(() => { throw new Error(NO_LINK); });
   const data = await res.json().catch(() => ({error: "нечитаемый ответ программы"}));
-  if (!res.ok || data.error) throw new Error(data.error || ("программа ответила с ошибкой, код " + res.status));
+  if (!res.ok || data.error) {
+    if (body !== undefined) loadHealth();     // T264-2: отказ записи — сразу перечитать состояние базы
+    throw new Error(data.error || ("программа ответила с ошибкой, код " + res.status));
+  }
   return data;
 }
 const call = (path, body) => api(path, body);
@@ -1070,13 +1073,17 @@ $("backup").onclick = async () => {
   } catch (ex) { $("backup-report").innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
 };
 // Состояние базы (БД-4): полоса держится, пока проблема не решена; текст — от программы, без путей.
+let shownQuestion = {key: "", box: null};
 async function loadHealth() {
   try {
     const h = await call("api/health");
     const lines = (h.lines || []).filter(Boolean);
     $("db-health").hidden = !lines.length;
     $("db-health").replaceChildren(...lines.map(line => node("p", line, "bad")));
-    if (h.question) $("db-health").append(limitAnswers(h.question));
+    // вопрос тот же — прежний блок с ответом человека и сообщением остаётся (перечитывание раз в 5 минут, T264-2)
+    const key = h.question ? JSON.stringify(h.question) : "";
+    if (key && key !== shownQuestion.key) shownQuestion = {key, box: limitAnswers(h.question)};
+    if (key) $("db-health").append(shownQuestion.box);
   } catch (ex) { /* нет связи — об этом скажут другие части страницы */ }
 }
 // Вопрос о пределе резервов (БД-4(б)): отвечает человек; «оставить» — спросим при следующем запуске программы.
@@ -1106,7 +1113,15 @@ function limitAnswers(q) {
   box.append(...buttons);
   return box;
 }
+// T264-2, T266-3: порча или неудача резерва могут найтись после открытия — состояние перечитывается раз в 5 минут
+// (решение владельца 29.11.2026: «сделай чтение реже») и сразу после отказа записи (api). Таймер не держит страницу.
+const HEALTH_EVERY_MS = 5 * 60 * 1000;
+function watchHealth() {
+  const timer = setTimeout(() => { loadHealth(); watchHealth(); }, HEALTH_EVERY_MS);
+  if (timer && timer.unref) timer.unref();
+}
 loadHealth();
+watchHealth();
 
 // Остатки после обрывов (БД-9а): блок появляется, только если они есть. Программа их не удаляет.
 function fmtSize(bytes) {
