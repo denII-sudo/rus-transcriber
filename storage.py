@@ -55,6 +55,20 @@ HYPOTHESES_DDL = """CREATE TABLE hypotheses (
 HYPOTHESES_INDEX_DDL = "CREATE INDEX hypotheses_by_recording ON hypotheses(recording_id)"
 HYPOTHESES_COLUMNS = frozenset(("run_id", "recording_id", "sound_id", "job_id", "format", "record_json",
                                 "size_bytes", "created_at"))
+# Ответы человека «класть документы рядом с аудио в облачной папке» (БД-8б): за папкой с аудио (scope folder,
+# key — папка) или за всем облаком клиента (scope client, key — имя клиента). Хранится только «да»: ответ «нет»
+# не записывается, при следующем запуске вопрос повторится. Таблицы нет в базе, созданной до БД-8б, — её создаёт
+# cloud_decisions.ensure_table (резерв, потом пустая таблица); номер схемы тот же (4), старая версия её не читает.
+CLOUD_DECISIONS_DDL = """CREATE TABLE cloud_decisions (
+            scope TEXT NOT NULL CHECK(scope IN ('folder', 'client')),
+            key TEXT NOT NULL CHECK(length(key) > 0),
+            client TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK(decision = 'files'),
+            basis TEXT NOT NULL,
+            how TEXT NOT NULL CHECK(how IN ('dialog', 'terminal', 'screen')),
+            decided_at TEXT NOT NULL,
+            PRIMARY KEY(scope, key))"""
+CLOUD_DECISIONS_COLUMNS = frozenset(("scope", "key", "client", "decision", "basis", "how", "decided_at"))
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -85,21 +99,66 @@ def _is_busy(exc):
             or "locked" in str(exc).lower() or "busy" in str(exc).lower())
 
 
-def check_local_path(path):
-    """Не принимать UNC и диски Windows, не являющиеся локальными fixed-дисками."""
+_DRIVE_REMOVABLE, _DRIVE_FIXED = 2, 3
+
+
+def _drive_type(path):
+    """Windows: тип диска пути (GetDriveTypeW: 2 — съёмный, 3 — несъёмный, 4 — сетевой…). Вне Windows — None."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(str(Path(path).resolve().anchor))
+
+
+def check_local_path(path, *, allow_removable=False):
+    """Не принимать UNC и диски Windows, не являющиеся локальными fixed-дисками.
+
+    allow_removable=True — ещё и съёмный диск (тип 2): только для назначения резерва (БД-7, решение владельца
+    28.11.2026 по вопросу 8). Папка данных, база и корни документов — как прежде, только несъёмный локальный диск."""
     try:
         path = Path(path).absolute()
         resolved = path.resolve()
     except (OSError, RuntimeError) as exc:
         raise ValueError("invalid path") from exc
     if os.name == "nt":
-        import ctypes
         anchor = resolved.anchor
         if anchor.startswith("\\\\") or not anchor:
             raise ValueError("network paths are not supported")
-        if ctypes.windll.kernel32.GetDriveTypeW(str(anchor)) != 3:
+        kind = _drive_type(resolved)
+        if kind not in ((_DRIVE_FIXED, _DRIVE_REMOVABLE) if allow_removable else (_DRIVE_FIXED,)):
             raise ValueError("only local fixed drives are supported")
     return path
+
+
+_NO_HARD_LINKS = (1, 50)         # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED: том без жёстких ссылок (FAT, exFAT)
+
+
+def _drop_published_staging(staged, report):
+    """Резерв уже опубликован (T264-4): временное имя убрать, а не удалось (файл держит другая программа) — не
+    ошибка резерва. Имя остатка — в отчёте (staging_left), сам файл остаётся: его покажет поиск остатков."""
+    try:
+        staged.unlink()
+    except OSError:
+        report.setdefault("staging_left", []).append(staged.name)
+
+
+def _publish_new(staged, destination):
+    """Опубликовать проверенный файл под новым именем, не заменяя существующий (БД-7).
+
+    Обычно — жёсткая ссылка (staged остаётся, его удаляет вызывающий). Том без жёстких ссылок (FAT, exFAT, часто
+    у внешних дисков) на Windows — переименование: там os.rename не заменяет существующий файл (FileExistsError).
+    Вне Windows rename заменяет молча, поэтому там такой том — отказ. -> True, если staged переименован (его больше
+    нет), False — опубликована ссылка."""
+    try:
+        os.link(staged, destination)
+        return False
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) not in _NO_HARD_LINKS:
+            raise
+    os.rename(staged, destination)
+    return True
 
 
 _FILE_SHARE_DELETE = 0x4
@@ -608,7 +667,8 @@ def _initialize_at(path, initial_display_name=None):
             kind TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT,
             created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             UNIQUE(run_id, kind));
-        """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";")
+        """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";\n"
+            + CLOUD_DECISIONS_DDL + ";")
         db.execute("INSERT INTO store_meta VALUES (?, ?)", (str(uuid.uuid4()), SCHEMA_VERSION))
         if initial_display_name is not None:
             user_id, installation_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -665,6 +725,23 @@ def _release_wal_files(path):
         db.execute("SELECT count(*) FROM sqlite_master").fetchone()
     finally:
         db.close()
+
+
+def _stage(on_stage, name):
+    """Сообщить этап резерва; сбой наблюдателя резерв не прерывает."""
+    if on_stage is not None:
+        try:
+            on_stage(name)
+        except Exception:
+            pass
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _remove_unpublished(staged):
@@ -736,6 +813,9 @@ def _check_schema(db):
         # таблица гипотез необязательна: базы до Г-1 её не имеют (номер схемы тот же, 4)
         if "hypotheses" in names:
             columns["hypotheses"] = HYPOTHESES_COLUMNS
+        # таблица ответов об облачных папках необязательна: базы до БД-8б её не имеют (номер схемы тот же, 4)
+        if "cloud_decisions" in names:
+            columns["cloud_decisions"] = CLOUD_DECISIONS_COLUMNS
         for table, expected in columns.items():
             if not expected <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
                 raise UnsupportedSchema("required columns missing")
@@ -980,17 +1060,74 @@ class Store:
             raise StorageError("store must have exactly one active installation")
         return dict(rows[0])
 
-    def backup(self, destination, *, allow_damaged_copies=False):
-        """SQLite backup в новый файл; восстановленная копия неактивна."""
+    def backup(self, destination, *, allow_damaged_copies=False, on_stage=None):
+        """SQLite backup в новый файл; восстановленная копия неактивна.
+
+        Назначение может быть на съёмном диске (БД-7, решение владельца 28.11.2026 по вопросу 8). Тогда копия делается и
+        проверяется рядом с базой (SQLite не открывает файлов на съёмном носителе), потом переносится туда байтами
+        с проверкой SHA-256 и публикуется без замены. on_stage(этап) — ход для фонового резерва: copy, verify,
+        transfer, publish; сбой в нём резерв не прерывает."""
         if self.db.in_transaction:
             raise Conflict("cannot back up an open transaction")
-        destination = check_local_path(destination)
+        destination = check_local_path(destination, allow_removable=True)
         if destination.exists():
             raise FileExistsError(destination)
+        if _drive_type(destination) == _DRIVE_REMOVABLE and self.path is not None:
+            return self._backup_via_local(destination, allow_damaged_copies, on_stage)
         staged = destination.with_name(destination.name + ".incomplete-" + uuid.uuid4().hex)
+        report = self._backup_staged(staged, allow_damaged_copies, on_stage)
+        try:
+            _stage(on_stage, "publish")
+            renamed = _publish_new(staged, destination)
+        except BaseException:
+            _remove_unpublished(staged)
+            raise
+        if not renamed:
+            _drop_published_staging(staged, report)
+        return report
+
+    def _backup_via_local(self, destination, allow_damaged_copies, on_stage):
+        """Съёмный диск: проверенная копия рядом с базой → байтами на носитель → сверка SHA-256 → публикация."""
+        token = uuid.uuid4().hex
+        staged = self.path.with_name(self.path.name + ".incomplete-" + token)
+        outgoing = destination.with_name(destination.name + ".incomplete-" + token)
+        report = self._backup_staged(staged, allow_damaged_copies, on_stage)
+        created = False                               # T264-6: удалять при сбое только файл, созданный этим вызовом
+        try:
+            _stage(on_stage, "transfer")
+            expected = _file_sha256(staged)
+            with staged.open("rb") as source, outgoing.open("xb") as target:
+                created = True
+                while True:
+                    chunk = source.read(1 << 20)
+                    if not chunk:
+                        break
+                    target.write(chunk)
+                target.flush()
+                os.fsync(target.fileno())
+            if _file_sha256(outgoing) != expected:
+                raise StorageError("backup copy changed while writing to the removable drive")
+            _stage(on_stage, "publish")
+            renamed = _publish_new(outgoing, destination)
+        except BaseException:
+            _remove_unpublished(staged)
+            if created:
+                try:
+                    outgoing.unlink(missing_ok=True)  # свой незаконченный файл на носителе: SQLite его не открывал
+                except OSError:
+                    pass
+            raise
+        if not renamed:
+            _drop_published_staging(outgoing, report)
+        _drop_published_staging(staged, report)
+        return report
+
+    def _backup_staged(self, staged, allow_damaged_copies, on_stage):
+        """Снимок в новый временный файл staged, пометка «неактивна», validate_copy. Сбой — staged убран."""
         with staged.open("xb"):
             pass
         try:
+            _stage(on_stage, "copy")
             target = _connect(staged, "rw")
             try:
                 self.db.backup(target)
@@ -1009,15 +1146,14 @@ class Store:
                 raise
             finally:
                 target.close()
+            _stage(on_stage, "verify")
             report = validate_copy(staged, allow_damaged_copies=allow_damaged_copies)
             _release_wal_files(staged)
-            os.link(staged, destination)
         except BaseException:
             # Ф204-2 (слово владельца 26.11.2026): до публикации убрать только свой временный файл этого вызова;
             # назначение, база, другие .incomplete-* и резервы не трогаются; не удалось удалить — файл остаётся
             _remove_unpublished(staged)
             raise
-        staged.unlink()
         return report
 
     def rebind_restored_copy(self, root_mapping, installation_id, user_id):
@@ -1698,6 +1834,40 @@ class Store:
             return []
         return [_loads(row["event_json"]) for row in self.db.execute(
             "SELECT event_json FROM review_events WHERE recording_id=? ORDER BY seq", (recording_id,))]
+
+    def has_cloud_decisions(self):
+        """Есть ли в базе таблица ответов об облачных папках (БД-8б)."""
+        return _has_table(self.db, "cloud_decisions")
+
+    def create_cloud_decisions_table(self):
+        """Создать пустую таблицу ответов в базе до БД-8б. Ничего не переносит и не переписывает; резерв перед этим
+        делает вызывающий (cloud_decisions.ensure_table). Повторный вызов ничего не меняет."""
+        with self._transaction():
+            if not self.has_cloud_decisions():
+                self.db.execute(CLOUD_DECISIONS_DDL)
+
+    def cloud_decision(self, scope, key):
+        """Сохранённый ответ {scope, key, client, decision, basis, how, decided_at} или None. Только чтение: в базе
+        без таблицы — None (так же у читателя без записи)."""
+        if scope not in ("folder", "client") or not isinstance(key, str) or not key:
+            raise ValueError("invalid cloud decision key")
+        if not self.has_cloud_decisions():
+            return None
+        row = self.db.execute("SELECT scope, key, client, decision, basis, how, decided_at FROM cloud_decisions "
+                              "WHERE scope=? AND key=?", (scope, key)).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_cloud_decision(self, scope, key, client, basis, how):
+        """Записать ответ человека «класть документы рядом» (повтор заменяет прежний). Таблица должна быть."""
+        if scope not in ("folder", "client") or not isinstance(key, str) or not key:
+            raise ValueError("invalid cloud decision key")
+        if how not in ("dialog", "terminal", "screen"):
+            raise ValueError("cloud decision must come from a human")
+        with self._transaction():
+            if not self.has_cloud_decisions():
+                raise StorageError("cloud decisions table missing")
+            self.db.execute("INSERT OR REPLACE INTO cloud_decisions VALUES (?, ?, ?, 'files', ?, ?, ?)",
+                            (scope, key, str(client or ""), str(basis or ""), how, _now()))
 
     def has_hypotheses(self):
         """Есть ли в базе таблица гипотез моделей (Г-1)."""
