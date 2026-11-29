@@ -486,7 +486,11 @@ audio{width:100%;height:36px}
       async load() { const seq = ++loadSeq; const r = await fetch("api/answers"); if (!r.ok) throw new Error(r.status); const s = await r.json();
         if (seq !== loadSeq) return answers;       // T277b-3: позже начато более новое чтение — оно и покажет состояние
         // карточки заменены или дописаны (pack_rev) или пакет пересобран (version): перечитать manifest.json
-        if (s.pack_version !== undefined && (s.pack_version !== man.version || (s.pack_rev || 0) !== (man.pack_rev || 0))) await reloadManifest();
+        if (s.pack_version !== undefined && (s.pack_version !== man.version || (s.pack_rev || 0) !== (man.pack_rev || 0))) {
+          // T277c-2: пока ждали manifest.json, могло начаться более новое чтение — старое ничего не перезаписывает
+          await reloadManifest(() => seq === loadSeq);
+          if (seq !== loadSeq) return answers;
+        }
         man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; live = pick(Object.values(s.answers || {}));
         const merged = merge(); resolveLost(merged); return merged; },
       async answer(a) {
@@ -571,8 +575,11 @@ audio{width:100%;height:36px}
   function lostAdd(it, record) { lostRecords.set(it.id, record); lostSync(); }
   function lostDrop(id) { if (lostRecords.delete(id)) lostSync(); }
   // подтверждает ли перечитанный ответ то, что отправляли: только точные совпадения, иначе остаётся «неизвестно»
-  function confirms(sent, got) {
+  // T277c-1: если вместе с ответом отправлялось примечание, то и оно должно быть в перечитанном ответе: ту же отметку
+  // без примечания мог записать кто-то другой (другая вкладка) — это не наш ответ, исход остаётся «неизвестно»
+  function confirms(sent, got, note) {
     if (!sent || !got) return false;
+    if (note && got.human_note !== note.slice(0, 2000)) return false;
     if (sent.option != null) return got.kind === "option" && got.option === sent.option;
     if (sent.kind) return got.kind === sent.kind;
     return got.kind === "free" && got.text === sent.text;
@@ -580,7 +587,7 @@ audio{width:100%;height:36px}
   function resolveLost(list) {
     for (const [id, r] of [...lostRecords]) {
       const got = (list || {})[id];
-      if (got && (!r.base || got.ts !== r.base.ts) && confirms(r.sent, got)) {
+      if (got && (!r.base || got.ts !== r.base.ts) && confirms(r.sent, got, r.note)) {
         lostRecords.delete(id); lostSync();
         flash(id, "Ответ записан: список ответов с сервера его показывает");
       }
@@ -743,9 +750,11 @@ audio{width:100%;height:36px}
     stateEl.textContent = "Сохраняю…";
     editing.delete(it.id);
     const base = answers[it.id] ? {ts: answers[it.id].ts} : null;       // метка ответа до запроса: по ней видно, что записалось
+    let note = "";                                                      // отправленное примечание (T277c-1: нужно и при «неизвестно»)
     try {
       // К-2: «Пропустить» примечание не отправляет — оно сохраняется с вариантом, своим ответом или «Оставить человеку»
-      const typed = humanNote(it, stateEl), skip = a.kind === "skip", note = skip ? "" : typed;
+      const typed = humanNote(it, stateEl), skip = a.kind === "skip";
+      note = skip ? "" : typed;
       const r = await api.answer({id: it.id, version: man.version, rev: revOf(it), ...a, ...(note ? {human_note: note} : {})});
       const acc = (r.accepted || [])[0];
       const rejected = r.rejected && r.rejected.length;
@@ -769,7 +778,7 @@ audio{width:100%;height:36px}
         let fresh = true;
         try { answers = await api.load(); render(); } catch (_) { fresh = false; }
         const text = lostText(false, fresh, e.message);
-        lostAdd(it, {text, head: e.message, base, sent: a, fresh});
+        lostAdd(it, {text, head: e.message, base, sent: a, note, fresh});
         resolveLost(answers);            // перечитанный список мог уже показать наш ответ
         if (lostRecords.has(it.id)) flash(it.id, text);
         recheckLater();
@@ -842,10 +851,12 @@ audio{width:100%;height:36px}
     const sig = cardSig(it), hit = cardCache.get(it.id);
     if (hit && hit.sig === sig) return hit.el;
     const el = card(it);
-    // набранный текст и примечание (К-17) переходят в новую редакцию
+    // набранный текст и примечание (К-17) переходят в новую редакцию. T277c-3: переносится всё, что человек изменил в поле
+    // (в том числе стёртое целиком), даже если новая карточка подставила своё («Изменить ответ» — прежний текст);
+    // то, что подставила сама страница и человек не трогал, не переносится
     for (const sel of [".free input", ".human-note"]) {
       const was = hit && hit.el.querySelector(sel), now = el.querySelector(sel);
-      if (was && now && was.value && !now.value) now.value = was.value;
+      if (was && now && was.value !== ((was.dataset || {}).prefill || "") && now.value !== was.value) now.value = was.value;
     }
     cardCache.set(it.id, {sig, el});
     return el;
@@ -1035,6 +1046,7 @@ audio{width:100%;height:36px}
       : "Свой ответ: имя, «не Анна, а Вера» или «Имя: точные слова»";
     const ok = document.createElement("button"); ok.className = "btn"; ok.type = "submit"; ok.textContent = "Записать";
     if (a && kindOf(a) === "free" && editing.has(it.id)) inp.value = a.text || "";   // «Изменить ответ» — с прежним текстом
+    inp.dataset.prefill = inp.value;           // T277c-3: что подставила сама страница; набранное человеком — всё, что отличается
     free.append(inp, ok);
     if (gap) { const h = document.createElement("div"); h.className = "sub gap-hint"; h.textContent = GAP_HINT; free.append(h); }
     if (LOCAL && api.preview) {
@@ -1190,10 +1202,12 @@ audio{width:100%;height:36px}
   }
   // Карточки заменены или дописаны в том же пакете (или пакет пересобран): новый manifest; render перерисует
   // только изменённые и новые карточки.
-  async function reloadManifest() {
+  async function reloadManifest(current) {
     const r = await fetch("manifest.json", {cache: "no-store"});
     if (!r.ok) throw new Error("manifest.json не найден");
-    man = await r.json(); header();
+    const fresh = await r.json();
+    if (current && !current()) return;          // T277c-2: чтение списка устарело, пока ждали manifest.json
+    man = fresh; header();
   }
 
   $("f-open").onclick = () => { showAll = false; $("f-open").setAttribute("aria-pressed", "true"); $("f-all").setAttribute("aria-pressed", "false"); render(); };
