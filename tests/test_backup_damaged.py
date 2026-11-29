@@ -271,6 +271,58 @@ class WarningIsShownTests(BackupCase):
         self.assertIn(case.id, errors.getvalue())
         self.assertIn(case.relative, errors.getvalue())
 
+    def test_cloud_destination_is_asked_before_creation_t268_1(self):
+        cloud = "Внимание: Файл резерва базы лежит в облачной папке OneDrive: проверка."
+
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        for answer in (False, True):
+            with self.subTest(answer=answer):
+                destination = self.destination()
+                errors = io.StringIO()
+                with mock.patch.object(core, "backup_destination_warning", return_value=[cloud]), \
+                        mock.patch.object(rt, "human_ok", return_value=answer) as asked, \
+                        mock.patch("sys.stdin", Tty()), contextlib.redirect_stdout(Tty()), \
+                        contextlib.redirect_stderr(errors):
+                    code = rt.main(["db-backup", str(destination)])
+                self.assertIn(cloud, asked.call_args.args[0], "вопрос называет причину")
+                self.assertEqual(destination.exists(), answer, "без согласия копия не создаётся")
+                if not answer:
+                    self.assertEqual(code, 2)
+                    self.assertIn("резерв не создан", errors.getvalue())
+
+    def test_script_gets_cloud_warning_before_creation(self):
+        cloud = "Внимание: Файл резерва базы лежит в облачной папке OneDrive: проверка."
+        destination = self.destination()
+        order = []
+        real = core.backup_store
+
+        def store(dest):
+            order.append("backup")
+            return real(dest)
+        errors = io.StringIO()
+        with mock.patch.object(core, "backup_destination_warning", return_value=[cloud]), \
+                mock.patch.object(core, "backup_store", store), mock.patch.object(rt, "human_ok") as asked, \
+                mock.patch.object(rt, "say", lambda m: (order.append("say"), errors.write(m))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rt.main(["db-backup", str(destination)])
+        asked.assert_not_called()
+        self.assertTrue(destination.exists(), "политика «Предупреждать»: скрипт резерв создаёт")
+        self.assertEqual(order[0], "say", "предупреждение — до создания копии")
+        self.assertIn(cloud, errors.getvalue())
+
+    def test_screen_check_warns_without_creating_t268_1(self):
+        cloud = "Внимание: Файл резерва базы лежит в облачной папке OneDrive: проверка."
+        destination = self.destination()
+        with mock.patch.object(core, "backup_destination_warning", return_value=[cloud]):
+            answer = self.ok("POST", "api/backup/check", {"destination": str(destination)})
+        self.assertEqual(answer, {"warning": [cloud]})
+        self.assertFalse(destination.exists())
+        with mock.patch.object(core, "backup_destination_warning", return_value=[]):
+            self.assertEqual(self.ok("POST", "api/backup/check", {"destination": str(destination)}), {"warning": []})
+
     def test_wizard_warns_before_question_and_after_restore(self):
         case = self.case("document", "history")
         self.damage(case)
@@ -293,7 +345,8 @@ class WarningIsShownTests(BackupCase):
     @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
     def test_page_shows_warning_as_text(self):
         runner = fixtures.PAGE_RUNNER.replace(
-            '"api/history": {revisions: []}};', '"api/history": {revisions: []}, "api/backup": sc.backup};'
+            '"api/history": {revisions: []}};',
+            '"api/history": {revisions: []}, "api/backup": sc.backup, "api/backup/check": sc.check || {}};'
         ).replace('  if (sc.compare || sc.confirm) {', '''  if (sc.backup) {
     await ids["backup"].click();
     await settle();
@@ -306,7 +359,10 @@ class WarningIsShownTests(BackupCase):
         name = f"- «<img src=x>.md» — конфликт {uuid.uuid4()}"
         scenarios = {"clean": {"backup": {"destination": "c:/b", "report": report}},
                      "damaged": {"backup": {"destination": "c:/b", "report": report,
-                                            "warning": ["Повреждено копий: 1.", name]}}}
+                                            "warning": ["Повреждено копий: 1.", name]}},
+                     # облако: страница спрашивает до создания (confirm в проверке отвечает «нет»)
+                     "cloud": {"check": {"warning": ["Внимание: облако <b>x</b>"]},
+                               "backup": {"destination": "c:/b", "report": report}}}
         result = subprocess.run(
             [shutil.which("node"), "-e", runner],
             input=json.dumps({"html": (fixtures.PROJECT / "workflow.html").read_text(encoding="utf-8"),
@@ -318,6 +374,9 @@ class WarningIsShownTests(BackupCase):
         self.assertIn("с предупреждением", seen["damaged"]["text"])
         self.assertIn(name, seen["damaged"]["text"])
         self.assertNotIn("<img", seen["damaged"]["html"], "имя файла не исполняется как разметка")
+        self.assertIn("Резерв не создан", seen["cloud"]["text"])
+        self.assertNotIn("Проверка копии", seen["cloud"]["text"], "без согласия резерв не запрашивается")
+        self.assertNotIn("<b>", seen["cloud"]["html"])
 
 
 if __name__ == "__main__":

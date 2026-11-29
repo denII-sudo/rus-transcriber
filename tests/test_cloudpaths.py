@@ -5,6 +5,7 @@
 CfGetSyncRootInfoByPath отвечает «не корень синхронизации»."""
 import atexit
 import io
+import json
 import os
 import shutil
 import sys
@@ -158,7 +159,20 @@ class TestSigns(unittest.TestCase):
             finally:
                 mock.patch.stopall()
         self.assertEqual(r["basis"], "client_folder")
-        self.assertEqual(local["kind"], "local")
+        # облако не найдено, но признаки проверены не все: не «локальная» (T268-3)
+        self.assertEqual(local, {"kind": "unknown", "client": None, "basis": "incomplete"})
+
+    def test_client_root_behind_a_link_t268_4(self):
+        class FakePath:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def resolve(self):
+                return {r"c:\link\cloud": r"E:\Real\Cloud"}.get(str(self.raw).casefold(), self.raw)
+        fake = FakeWindows(dirs(r"E:\Real", r"E:\Real\Cloud"), client_folders=[("Dropbox", r"C:\Link\Cloud")])
+        with mock.patch.object(cloudpaths, "Path", FakePath):
+            r = fake.classify(r"E:\Real\Cloud\data")
+        self.assertEqual((r["kind"], r["basis"], r["client"]), ("cloud", "client_folder", "Dropbox"))
 
 
 class TestClassify(unittest.TestCase):
@@ -176,6 +190,43 @@ class TestClassify(unittest.TestCase):
             cloudpaths.clear_cache()
             cloudpaths.classify(_DATA_TMP)
             self.assertEqual(inner.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_incomplete_answer_is_not_cached_t268_3(self):
+        answers = [{"kind": "unknown", "client": None, "basis": "incomplete"},
+                   {"kind": "cloud", "client": "OneDrive", "basis": "tag"}]
+        with mock.patch.object(cloudpaths, "_classify_windows", side_effect=answers) as inner:
+            self.assertEqual(cloudpaths.classify(_DATA_TMP)["kind"], "unknown")
+            self.assertEqual(cloudpaths.classify(_DATA_TMP)["kind"], "cloud", "после сбоя — проверка заново")
+            self.assertEqual(cloudpaths.classify(_DATA_TMP)["kind"], "cloud")
+            self.assertEqual(inner.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_network_found_before_resolve_o268_1(self):
+        def no_resolve(_p):
+            raise AssertionError("resolve() для сетевого пути — соединение с сервером до решения человека")
+        with mock.patch.object(cloudpaths, "_absolute", no_resolve):
+            for path in (r"\\server\share\b.sqlite3", r"\\?\UNC\server\share\b.sqlite3", "//server/share/b"):
+                self.assertEqual(cloudpaths.classify(path), {"kind": "network", "client": None, "basis": "unc"}, path)
+            with mock.patch.object(cloudpaths, "_drive_type", lambda anchor: 4):
+                self.assertEqual(cloudpaths.classify(r"Z:\b.sqlite3")["basis"], "drive")
+        self.assertFalse(cloudpaths._is_remote_text(r"\\?\C:\data"))
+        self.assertFalse(cloudpaths._is_remote_text(r"C:\data"))
+
+    @unittest.skipUnless(os.name == "nt", "реестр Windows")
+    def test_dropbox_info_from_appdata_variables_t268_4(self):
+        home, roaming = Path(tempfile.mkdtemp(prefix="rt-home-")), Path(tempfile.mkdtemp(prefix="rt-appdata-"))
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, roaming, ignore_errors=True)
+        (roaming / "Dropbox").mkdir()
+        (roaming / "Dropbox" / "info.json").write_text(json.dumps({"personal": {"path": r"D:\Box"}}),
+                                                       encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ONEDRIVE")}
+        env.update({"APPDATA": str(roaming), "LOCALAPPDATA": str(roaming)})
+        with mock.patch.object(cloudpaths.Path, "home", lambda: home), mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(cloudpaths, "_reg_subkeys", lambda *_a: []), \
+                mock.patch.object(cloudpaths, "_reg_values", lambda *_a: None):
+            self.assertEqual(cloudpaths._client_folders(), [("Dropbox", r"D:\Box")], "одна запись, без повторов")
 
     @unittest.skipUnless(os.name == "nt", "Windows")
     def test_detector_failure_is_unknown_not_an_error(self):
@@ -224,6 +275,12 @@ class TestWarnings(unittest.TestCase):
             self.assertIn("RUS_TRANSCRIBER_DATA", cloudpaths.warning(secret, "data"))
         with self._with({"*": cases["name"]}):
             self.assertIn("по имени похожа", cloudpaths.warning(secret, "backup"))
+            self.assertIn("можно не учитывать", cloudpaths.warning(secret, "data"))
+        with self._with({"*": cases["cloud"]}):
+            text = cloudpaths.warning(secret, "data")
+            self.assertIn("сначала сделайте резерв", text, "T268-5: перенос — после резерва и остановки")
+            self.assertIn("rt.py", text)
+            self.assertNotIn("можно не учитывать", text)
         with self._with({"*": {"kind": "local", "client": None, "basis": None}}):
             self.assertIsNone(cloudpaths.warning(secret, "data"))
 

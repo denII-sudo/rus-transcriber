@@ -1013,7 +1013,15 @@ $("recordings-refresh").onclick = loadRecordings;
 document.querySelectorAll(".hist").forEach(b => b.onclick = () => loadHistory(b.dataset.kind));
 $("backup").onclick = async () => {
   try {
-    const d = await post("api/backup", {destination: $("backup-dest").value});
+    const destination = $("backup-dest").value;
+    // БД-8а: предупреждение об облаке или сети — до создания копии; без согласия человека резерв не создаётся
+    const check = await post("api/backup/check", {destination});
+    if ((check.warning || []).length
+        && !confirm(check.warning.join("\n\n") + "\n\nСоздать резерв в этом месте всё равно?")) {
+      $("backup-report").innerHTML = `<p class="warn">Резерв не создан: ${esc(check.warning[0])}</p>`;
+      return;
+    }
+    const d = await post("api/backup", {destination});
     const warning = d.warning || [];
     const report = $("backup-report");
     report.innerHTML = `<p class="${warning.length ? "warn" : "ok"}">Резерв создан${warning.length
