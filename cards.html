@@ -750,6 +750,8 @@ audio{width:100%;height:36px}
     return el ? el.value.trim() : "";
   }
   async function send(it, a, stateEl) {
+    // T280c-1: примечание набрано к прежней редакции вопроса — сначала предупреждение (кроме «Пропустить»: оно примечание не отправляет)
+    if (a.kind !== "skip" && humanNote(it, stateEl) && staleDraftBlocks(it, stateEl.parentElement, stateEl, STALE_NOTE_TEXT)) return;
     stateEl.textContent = "Сохраняю…";
     editing.delete(it.id);
     const base = answers[it.id] ? {ts: answers[it.id].ts} : null;       // метка ответа до запроса: по ней видно, что записалось
@@ -858,18 +860,30 @@ audio{width:100%;height:36px}
   const DRAFT_FIELDS = {free: ".free input", note: ".human-note"};
   // тронуто человеком: было ввод (dataset.touched), «Записать» с тем же текстом или значение отличается от подставленного страницей
   const touchedField = (f) => (f.dataset || {}).touched === "1" || f.value !== ((f.dataset || {}).prefill || "");
-  function harvest(id, ver, el) {       // el — прежний элемент карточки: забрать из его полей то, что набрал человек
+  function harvest(id, ver, el, rev) {       // el — прежний элемент карточки: забрать из его полей то, что набрал человек
     let d = drafts.get(id);
     if (d && d.ver !== ver) d = null;
+    // T280c-1: редакция, к которой писался текст; пока человек не подтвердил перенос (staleDraft = "1"), это прежняя редакция
+    const draftRev = el && el.dataset && el.dataset.staleDraft === "1" ? Number(el.dataset.draftRev) : rev;
     for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
       const f = el && el.querySelector(sel);
       if (!f) continue;                 // поля на карточке нет — прежний черновик остаётся
-      if (touchedField(f)) { d = d || {ver}; d[key] = f.value; }
+      if (touchedField(f)) { d = d || {ver}; d[key] = f.value; d.rev = draftRev; }
       else if (d) delete d[key];
     }
     if (d && (d.free !== undefined || d.note !== undefined)) drafts.set(id, d); else drafts.delete(id);
   }
-  function applyDraft(id, el) {
+  // T280c-1: черновик набран к другой редакции вопроса (карточка обновилась в фоне — возврат на вкладку, повторное чтение):
+  // на карточке предупреждение, и первое «Записать» (или ответ с примечанием) только его повторяет — отправляет второе нажатие
+  const STALE_DRAFT_TEXT = "Вопрос обновлён, пока вы набирали: текст в поле написан к прежней редакции вопроса. Прочитайте новый вопрос, проверьте текст и нажмите «Записать» ещё раз";
+  const STALE_NOTE_TEXT = "Вопрос обновлён, пока вы набирали: примечание написано к прежней редакции вопроса. Прочитайте новый вопрос, проверьте примечание и нажмите на ответ ещё раз";
+  function staleDraftBlocks(it, cardEl, stateEl, text) {
+    if (!cardEl || !cardEl.dataset || cardEl.dataset.staleDraft !== "1") return false;
+    cardEl.dataset.staleDraft = "2";            // предупреждение прочитано: следующая отправка пройдёт
+    stateEl.textContent = text;
+    return true;
+  }
+  function applyDraft(id, el, it) {
     const d = drafts.get(id);
     if (!d || d.ver !== man.version) return;
     for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
@@ -879,14 +893,18 @@ audio{width:100%;height:36px}
         if (f.dataset) f.dataset.touched = "1";
       }
     }
+    if (d.rev !== undefined && d.rev !== revOf(it) && el.dataset) {
+      el.dataset.staleDraft = "1"; el.dataset.draftRev = String(d.rev);
+      const st = el.querySelector(".state"); if (st) st.textContent = STALE_DRAFT_TEXT;
+    }
   }
   function cardFor(it) {
     const sig = cardSig(it), hit = cardCache.get(it.id);
     if (hit && hit.sig === sig) return hit.el;
     const el = card(it);
-    if (hit) harvest(it.id, hit.ver, hit.el);
-    applyDraft(it.id, el);
-    cardCache.set(it.id, {sig, el, ver: man.version});
+    if (hit) harvest(it.id, hit.ver, hit.el, hit.rev);
+    applyDraft(it.id, el, it);
+    cardCache.set(it.id, {sig, el, ver: man.version, rev: revOf(it)});
     return el;
   }
   // T280-3: черновики и невыясненные исходы переживают перезагрузку страницы (вкладка, sessionStorage; ключ — версия пакета)
@@ -894,7 +912,7 @@ audio{width:100%;height:36px}
   function persistState() {
     try {
       if (!man || typeof sessionStorage === "undefined") return;
-      for (const [id, e] of cardCache) harvest(id, e.ver, e.el);
+      for (const [id, e] of cardCache) harvest(id, e.ver, e.el, e.rev);
       const out = {ver: man.version, drafts: {}, lost: {}};
       for (const [id, d] of drafts) if (d.ver === man.version) out.drafts[id] = d;
       for (const [id, r] of lostRecords) out.lost[id] = r;
@@ -1109,7 +1127,11 @@ audio{width:100%;height:36px}
       free.append(preview);
     }
     // T280-4: «Записать» с тем же подставленным текстом — тоже его ответ: после пересборки он остаётся в поле
-    free.onsubmit = (e) => { e.preventDefault(); if (inp.value.trim()) { inp.dataset.touched = "1"; send(it, {text: inp.value.trim()}, state); } };
+    free.onsubmit = (e) => {
+      e.preventDefault();
+      if (!inp.value.trim() || staleDraftBlocks(it, c, state, STALE_DRAFT_TEXT)) return;
+      inp.dataset.touched = "1"; send(it, {text: inp.value.trim()}, state);
+    };
     c.append(free);
     if (it.seen_fp) {
       const noteRow = document.createElement("div"); noteRow.className = "free";

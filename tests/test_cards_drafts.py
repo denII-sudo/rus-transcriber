@@ -229,12 +229,17 @@ class Drafts(unittest.TestCase):
         ''')
 
     def test_restored_draft_equal_to_prefill_is_kept(self):
-        """T280b-2: восстановленный черновик совпал с подставленным в новое поле текстом: поле тоже помечается тронутым, черновик
-        не удаляется при сохранении состояния и остаётся, когда подставленный ответ позже меняется."""
+        """T280b-2: черновик набран человеком, страница перезагружена и восстановила его из sessionStorage; он совпал с подставленным
+        в новое поле текстом — поле тоже помечается тронутым, черновик не удаляется при сохранении состояния и остаётся, когда
+        подставленный ответ позже меняется."""
         self.run_page(r'''
           const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
           const it = item(); man.items = [it]; reset(); editing.add("c1"); answers = {c1: free("текст", "t1")};
-          drafts.set("c1", {ver: "v1", free: "текст"});                    // восстановлен после перезагрузки
+          const typed = cardFor(it);
+          type(freeOf(typed), "текст");                                    // человек набрал (в том числе то же, что подставлено)
+          persistState();
+          cardCache.clear(); drafts.clear();                               // «перезагрузка»
+          if (restoreState() !== false || !drafts.get("c1")) throw Error("черновик не восстановлен из хранилища");
           const first = cardFor(it);
           if (freeOf(first).value !== "текст") throw Error("поле: " + freeOf(first).value);
           persistState();                                                  // сохранение состояния: harvest по полям карточки
@@ -245,6 +250,65 @@ class Drafts(unittest.TestCase):
           if (freeOf(second).value !== "текст") throw Error("черновик затёрт: " + JSON.stringify(freeOf(second).value));
         ''')
 
+    def test_draft_for_earlier_revision_is_warned_and_not_sent_at_once(self):
+        """T280c-1: карточка обновилась в фоне (возврат на вкладку, повторное чтение), редакция выросла без отказа сервера:
+        набранный текст переносится, но на карточке предупреждение, а первое «Записать» (или ответ с примечанием) только
+        повторяет его; второе нажатие отправляет. Пересборка на той же редакции предупреждения не даёт; «Пропустить» не блокируется."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          api = localApi();
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it);
+          type(freeOf(first), "для первой редакции");
+          // та же редакция, ответ изменился — предупреждения нет
+          answers = {c1: {id: "c1", version: "v1", option: 0, ts: "t0", source: "local"}};
+          const same = cardFor(it);
+          if (same === first || same.dataset.staleDraft || same.querySelector(".state").textContent === STALE_DRAFT_TEXT) throw Error("предупреждение без смены редакции");
+          // редакция выросла в фоне
+          const revised = {...it, rev: 2, question: "Как теперь?"}; man.items = [revised];
+          const second = cardFor(revised);
+          if (freeOf(second).value !== "для первой редакции") throw Error("текст не перенесён: " + freeOf(second).value);
+          const st = second.querySelector(".state");
+          if (st.textContent !== STALE_DRAFT_TEXT) throw Error("нет предупреждения на карточке: " + st.textContent);
+          submit(formOf(second)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length) throw Error("первое «Записать» отправило текст прежней редакции");
+          submit(formOf(second)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length !== 1 || posted[0].text !== "для первой редакции" || posted[0].rev !== 2) throw Error("второе нажатие: " + JSON.stringify(posted));
+          // перестройка после подтверждения предупреждения не повторяет
+          answers = {c1: {id: "c1", version: "v1", kind: "free", text: "для первой редакции", ts: "t3", source: "local"}};
+          const third = cardFor(revised);
+          if (third.dataset.staleDraft) throw Error("предупреждение повторено после подтверждения");
+          // примечание к прежней редакции: ответ вариантом блокируется один раз, «Пропустить» — нет
+          posted.length = 0; reset();
+          const n1 = cardFor(it); type(noteOf(n1), "заметка");
+          man.items = [revised]; const n2 = cardFor(revised);
+          const state2 = n2.querySelector(".state");
+          await send(revised, {kind: "skip", text: "пропущено"}, state2);
+          if (posted.length !== 1 || "human_note" in posted[0]) throw Error("пропуск заблокирован или отправил примечание: " + JSON.stringify(posted));
+          posted.length = 0;
+          await send(revised, {option: 0}, state2);
+          if (posted.length || state2.textContent !== STALE_NOTE_TEXT) throw Error("ответ с примечанием не остановлен: " + state2.textContent);
+          await send(revised, {option: 0}, state2);
+          if (posted.length !== 1 || posted[0].human_note !== "заметка") throw Error("повторное нажатие: " + JSON.stringify(posted));
+        ''')
+
+    def test_draft_restored_after_reload_for_newer_revision_is_warned(self):
+        """T280c-1 после перезагрузки: черновик восстановлен из sessionStorage, а карточка уже новой редакции — то же предупреждение."""
+        self.run_page(r'''
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it); type(freeOf(first), "набрано"); persistState();
+          cardCache.clear(); drafts.clear(); restoreState();
+          const revised = {...it, rev: 2}; man.items = [revised];
+          const c = cardFor(revised);
+          if (freeOf(c).value !== "набрано" || c.querySelector(".state").textContent !== STALE_DRAFT_TEXT) throw Error("нет предупреждения: " + c.querySelector(".state").textContent);
+        ''')
 
     def test_page_wiring(self):
         """Запуск страницы: состояние восстанавливается до первого чтения списка, сохраняется при вводе и уходе со страницы."""
