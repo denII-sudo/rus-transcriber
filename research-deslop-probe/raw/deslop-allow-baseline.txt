@@ -1,0 +1,21 @@
+# Existing architectural debt suppressed by `deslop-please --allow`.
+# Fixing an entry here never fails CI; new issues not listed here fail.
+field-leak autobackup.Folder::path
+field-leak automirror.MirrorFolder::manifest_path
+field-leak worker.Status::data
+shallow-module core
+shallow-module core_screen
+shallow-module model_tasks
+shallow-module recordings
+shallow-module runinfo
+shallow-module settings
+shallow-module voices
+wide-directory ./
+wide-directory tests/
+long-file core.py
+long-file review_pack.py
+long-file storage.py
+long-file tests/test_conflict_replace.py
+long-file transcript.py
+long-file worker.py
+long-file workflow.py

@@ -1,0 +1,192 @@
+{
+  "ok": false,
+  "count": 19,
+  "fixed_allowed": 0,
+  "diagnostics": [
+    {
+      "lint": "field-leak",
+      "key": "autobackup.Folder::path",
+      "message": "`Folder::path` is known outside `Folder`: 3 places in 2 modules",
+      "notes": [
+        "autobackup.py:1082:1: `autobackup.status_view`",
+        "automirror.py:362:1: `automirror.set_dir`",
+        "automirror.py:401:1: `automirror.screen_view`"
+      ],
+      "file": "autobackup.py",
+      "line": 1082
+    },
+    {
+      "lint": "field-leak",
+      "key": "automirror.MirrorFolder::manifest_path",
+      "message": "`MirrorFolder::manifest_path` is known outside `MirrorFolder`: 2 places in 1 module",
+      "notes": [
+        "automirror.py:235:1: `automirror.run`",
+        "automirror.py:289:1: `automirror.reset_thinning`"
+      ],
+      "file": "automirror.py",
+      "line": 235
+    },
+    {
+      "lint": "field-leak",
+      "key": "worker.Status::data",
+      "message": "`Status::data` is known outside `Status`: 4 places in 2 modules",
+      "notes": [
+        "bench.py:872:1: `bench.main`",
+        "worker.py:1716:1: `worker.main`",
+        "worker.py:1741:1: `worker.main`",
+        "worker.py:1743:1: `worker.main`"
+      ],
+      "file": "bench.py",
+      "line": 872
+    },
+    {
+      "lint": "shallow-module",
+      "key": "core",
+      "message": "`core` is shallow: it shows 58 of its 92 functions",
+      "notes": [
+        "shows 38 things: CoreError, CloudQuestion, WorkflowNotStarted, _hypotheses_summary, _read_job_status, apply_answers_files, apply_review_files, +31 more",
+        "`CoreError` shows 22 functions: apply_answers, build_review_pack, cancel_job, cloud_question, conversation_hotspots, describe_conspect_confirmation, describe_delete, +15 more"
+      ],
+      "file": "core.py",
+      "line": 1
+    },
+    {
+      "lint": "shallow-module",
+      "key": "core_screen",
+      "message": "`core_screen` is shallow: it shows 11 of its 17 functions",
+      "notes": [
+        "shows 11 things: prepare_restore_snapshot, read_recording_revision, recording_conspects, recording_list, recording_revisions, recording_view, restore_recording_revision, +4 more"
+      ],
+      "file": "core_screen.py",
+      "line": 1
+    },
+    {
+      "lint": "shallow-module",
+      "key": "model_tasks",
+      "message": "`model_tasks` is shallow: it shows 12 of its 19 functions",
+      "notes": [
+        "shows 12 things: _point_text, _points, build, canonical, model_view, part_range, part_task, +5 more"
+      ],
+      "file": "model_tasks.py",
+      "line": 1
+    },
+    {
+      "lint": "shallow-module",
+      "key": "recordings",
+      "message": "`recordings` is shallow: it shows 39 of its 52 functions",
+      "notes": [
+        "shows 39 things: _review_events_key, answer_draft, answer_draft_for, append_review_event, commit_recording_data, commit_worker_result, conspect_for_document, +32 more"
+      ],
+      "file": "recordings.py",
+      "line": 1
+    },
+    {
+      "lint": "shallow-module",
+      "key": "runinfo",
+      "message": "`runinfo` is shallow: it shows 21 of its 37 functions",
+      "notes": [
+        "shows 21 things: audio_facts, audio_identity, cache_counts, cache_delta, code_revision, conditions, environment, +14 more"
+      ],
+      "file": "runinfo.py",
+      "line": 1
+    },
+    {
+      "lint": "shallow-module",
+      "key": "settings",
+      "message": "`settings` is shallow: it shows 10 of its 15 functions",
+      "notes": [
+        "shows 10 things: group_voice_lock, group_voice_settings, load_config, load_overrides, recording_backend, recording_backend_warning, save_group_voice_settings, +3 more"
+      ],
+      "file": "settings.py",
+      "line": 1
+    },
+    {
+      "lint": "shallow-module",
+      "key": "voices",
+      "message": "`voices` is shallow: it shows 28 of its 42 functions",
+      "notes": [
+        "shows 27 things: VoiceProfileError, Embedder, _confirmed, _spans, auto_learn_group, backup_profile, centroids, +20 more"
+      ],
+      "file": "voices.py",
+      "line": 1
+    },
+    {
+      "lint": "wide-directory",
+      "key": "./",
+      "message": "`./` is wide: it holds 57 files and directories, more than 15",
+      "notes": [
+        "54 files: autobackup.py, automirror.py, backends.py, bench.py, benchdb.py, buildinfo.py, cloud_decisions.py, +47 more",
+        "3 directories: lab/, tests/, tools/"
+      ],
+      "file": null,
+      "line": null
+    },
+    {
+      "lint": "wide-directory",
+      "key": "tests/",
+      "message": "`tests/` is wide: it holds 164 files and directories, more than 15",
+      "notes": [
+        "163 files: ch0_samples.py, db_record.py, lab_snapshot.py, legacy_sample_loader.py, migrated_record.py, run_parallel.py, test_agent_conspect_quote_marks.py, +156 more",
+        "1 directory: behavior/"
+      ],
+      "file": null,
+      "line": null
+    },
+    {
+      "lint": "long-file",
+      "key": "core.py",
+      "message": "`core.py` is long: it has 2447 lines, more than 2000",
+      "notes": [],
+      "file": "core.py",
+      "line": 1
+    },
+    {
+      "lint": "long-file",
+      "key": "review_pack.py",
+      "message": "`review_pack.py` is long: it has 2579 lines, more than 2000",
+      "notes": [],
+      "file": "review_pack.py",
+      "line": 1
+    },
+    {
+      "lint": "long-file",
+      "key": "storage.py",
+      "message": "`storage.py` is long: it has 2392 lines, more than 2000",
+      "notes": [],
+      "file": "storage.py",
+      "line": 1
+    },
+    {
+      "lint": "long-file",
+      "key": "tests/test_conflict_replace.py",
+      "message": "`tests/test_conflict_replace.py` is long: it has 2100 lines, more than 2000",
+      "notes": [],
+      "file": "tests/test_conflict_replace.py",
+      "line": 1
+    },
+    {
+      "lint": "long-file",
+      "key": "transcript.py",
+      "message": "`transcript.py` is long: it has 2667 lines, more than 2000",
+      "notes": [],
+      "file": "transcript.py",
+      "line": 1
+    },
+    {
+      "lint": "long-file",
+      "key": "worker.py",
+      "message": "`worker.py` is long: it has 2152 lines, more than 2000",
+      "notes": [],
+      "file": "worker.py",
+      "line": 1
+    },
+    {
+      "lint": "long-file",
+      "key": "workflow.py",
+      "message": "`workflow.py` is long: it has 2018 lines, more than 2000",
+      "notes": [],
+      "file": "workflow.py",
+      "line": 1
+    }
+  ]
+}

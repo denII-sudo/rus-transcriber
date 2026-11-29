@@ -1,0 +1,301 @@
+{
+ "modules": 54,
+ "edges": 243,
+ "scc_all_imports": [
+  [
+   "conspect",
+   "dbguard",
+   "documents",
+   "freeform",
+   "quotes",
+   "recordings",
+   "settings",
+   "storage",
+   "transcript",
+   "workflow"
+  ],
+  [
+   "legacy_anchors",
+   "review_pack"
+  ],
+  [
+   "voice_sources",
+   "voices"
+  ],
+  [
+   "core",
+   "core_conflicts",
+   "core_screen",
+   "core_voices",
+   "data_io"
+  ],
+  [
+   "autobackup",
+   "automirror"
+  ]
+ ],
+ "scc_top_level_only": [
+  [
+   "core",
+   "core_conflicts",
+   "core_screen",
+   "core_voices"
+  ]
+ ],
+ "mutual_pairs": [
+  [
+   "autobackup",
+   "automirror"
+  ],
+  [
+   "conspect",
+   "recordings"
+  ],
+  [
+   "conspect",
+   "transcript"
+  ],
+  [
+   "conspect",
+   "workflow"
+  ],
+  [
+   "core",
+   "core_conflicts"
+  ],
+  [
+   "core",
+   "core_screen"
+  ],
+  [
+   "core",
+   "core_voices"
+  ],
+  [
+   "core",
+   "data_io"
+  ],
+  [
+   "documents",
+   "storage"
+  ],
+  [
+   "documents",
+   "transcript"
+  ],
+  [
+   "freeform",
+   "transcript"
+  ],
+  [
+   "legacy_anchors",
+   "review_pack"
+  ],
+  [
+   "recordings",
+   "settings"
+  ],
+  [
+   "voice_sources",
+   "voices"
+  ]
+ ],
+ "mutual_pairs_detail": [
+  {
+   "pair": [
+    "autobackup",
+    "automirror"
+   ],
+   "autobackup->automirror": [
+    742,
+    false
+   ],
+   "automirror->autobackup": [
+    38,
+    true
+   ]
+  },
+  {
+   "pair": [
+    "conspect",
+    "recordings"
+   ],
+   "conspect->recordings": [
+    136,
+    false
+   ],
+   "recordings->conspect": [
+    742,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "conspect",
+    "transcript"
+   ],
+   "conspect->transcript": [
+    142,
+    false
+   ],
+   "transcript->conspect": [
+    23,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "conspect",
+    "workflow"
+   ],
+   "conspect->workflow": [
+    687,
+    false
+   ],
+   "workflow->conspect": [
+    1245,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "core",
+    "core_conflicts"
+   ],
+   "core->core_conflicts": [
+    2366,
+    true
+   ],
+   "core_conflicts->core": [
+    1832,
+    true
+   ]
+  },
+  {
+   "pair": [
+    "core",
+    "core_screen"
+   ],
+   "core->core_screen": [
+    2349,
+    true
+   ],
+   "core_screen->core": [
+    449,
+    true
+   ]
+  },
+  {
+   "pair": [
+    "core",
+    "core_voices"
+   ],
+   "core->core_voices": [
+    2327,
+    true
+   ],
+   "core_voices->core": [
+    850,
+    true
+   ]
+  },
+  {
+   "pair": [
+    "core",
+    "data_io"
+   ],
+   "core->data_io": [
+    31,
+    true
+   ],
+   "data_io->core": [
+    385,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "documents",
+    "storage"
+   ],
+   "documents->storage": [
+    14,
+    true
+   ],
+   "storage->documents": [
+    1255,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "documents",
+    "transcript"
+   ],
+   "documents->transcript": [
+    915,
+    false
+   ],
+   "transcript->documents": [
+    587,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "freeform",
+    "transcript"
+   ],
+   "freeform->transcript": [
+    34,
+    true
+   ],
+   "transcript->freeform": [
+    1931,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "legacy_anchors",
+    "review_pack"
+   ],
+   "legacy_anchors->review_pack": [
+    449,
+    false
+   ],
+   "review_pack->legacy_anchors": [
+    1034,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "recordings",
+    "settings"
+   ],
+   "recordings->settings": [
+    1099,
+    false
+   ],
+   "settings->recordings": [
+    203,
+    false
+   ]
+  },
+  {
+   "pair": [
+    "voice_sources",
+    "voices"
+   ],
+   "voice_sources->voices": [
+    77,
+    false
+   ],
+   "voices->voice_sources": [
+    250,
+    false
+   ]
+  }
+ ]
+}

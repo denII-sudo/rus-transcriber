@@ -1,0 +1,503 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "deslop-please",
+          "version": "0.2.0",
+          "informationUri": "https://github.com/deterministic-machines/deslop-please",
+          "rules": [
+            {
+              "id": "module-cycle",
+              "shortDescription": {
+                "text": "Modules depend on each other in a cycle"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "tangle",
+              "shortDescription": {
+                "text": "Items depend on each other in a cycle across modules or beyond what fits in mind"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "field-leak",
+              "shortDescription": {
+                "text": "A struct field is manipulated outside its owning type"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "shallow-module",
+              "shortDescription": {
+                "text": "A module exposes too much of its interface relative to what it hides"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "wide-directory",
+              "shortDescription": {
+                "text": "A directory holds too many files and subdirectories"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "long-file",
+              "shortDescription": {
+                "text": "A source file exceeds the maximum line count"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "field-leak",
+          "ruleIndex": 2,
+          "level": "error",
+          "message": {
+            "text": "`Folder::path` is known outside `Folder`: 3 places in 2 modules\nautobackup.py:1082:1: `autobackup.status_view`\nautomirror.py:362:1: `automirror.set_dir`\nautomirror.py:401:1: `automirror.screen_view`"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "autobackup.Folder::path"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "autobackup.py"
+                },
+                "region": {
+                  "startLine": 1082,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "field-leak",
+          "ruleIndex": 2,
+          "level": "error",
+          "message": {
+            "text": "`MirrorFolder::manifest_path` is known outside `MirrorFolder`: 2 places in 1 module\nautomirror.py:235:1: `automirror.run`\nautomirror.py:289:1: `automirror.reset_thinning`"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "automirror.MirrorFolder::manifest_path"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "automirror.py"
+                },
+                "region": {
+                  "startLine": 235,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "field-leak",
+          "ruleIndex": 2,
+          "level": "error",
+          "message": {
+            "text": "`Status::data` is known outside `Status`: 4 places in 2 modules\nbench.py:872:1: `bench.main`\nworker.py:1716:1: `worker.main`\nworker.py:1741:1: `worker.main`\nworker.py:1743:1: `worker.main`"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "worker.Status::data"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bench.py"
+                },
+                "region": {
+                  "startLine": 872,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "shallow-module",
+          "ruleIndex": 3,
+          "level": "error",
+          "message": {
+            "text": "`core` is shallow: it shows 58 of its 92 functions\nshows 38 things: CoreError, CloudQuestion, WorkflowNotStarted, _hypotheses_summary, _read_job_status, apply_answers_files, apply_review_files, +31 more\n`CoreError` shows 22 functions: apply_answers, build_review_pack, cancel_job, cloud_question, conversation_hotspots, describe_conspect_confirmation, describe_delete, +15 more"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "core"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "core.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "shallow-module",
+          "ruleIndex": 3,
+          "level": "error",
+          "message": {
+            "text": "`core_screen` is shallow: it shows 11 of its 17 functions\nshows 11 things: prepare_restore_snapshot, read_recording_revision, recording_conspects, recording_list, recording_revisions, recording_view, restore_recording_revision, +4 more"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "core_screen"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "core_screen.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "shallow-module",
+          "ruleIndex": 3,
+          "level": "error",
+          "message": {
+            "text": "`model_tasks` is shallow: it shows 12 of its 19 functions\nshows 12 things: _point_text, _points, build, canonical, model_view, part_range, part_task, +5 more"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "model_tasks"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "model_tasks.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "shallow-module",
+          "ruleIndex": 3,
+          "level": "error",
+          "message": {
+            "text": "`recordings` is shallow: it shows 39 of its 52 functions\nshows 39 things: _review_events_key, answer_draft, answer_draft_for, append_review_event, commit_recording_data, commit_worker_result, conspect_for_document, +32 more"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "recordings"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "recordings.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "shallow-module",
+          "ruleIndex": 3,
+          "level": "error",
+          "message": {
+            "text": "`runinfo` is shallow: it shows 21 of its 37 functions\nshows 21 things: audio_facts, audio_identity, cache_counts, cache_delta, code_revision, conditions, environment, +14 more"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "runinfo"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "runinfo.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "shallow-module",
+          "ruleIndex": 3,
+          "level": "error",
+          "message": {
+            "text": "`settings` is shallow: it shows 10 of its 15 functions\nshows 10 things: group_voice_lock, group_voice_settings, load_config, load_overrides, recording_backend, recording_backend_warning, save_group_voice_settings, +3 more"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "settings"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "settings.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "shallow-module",
+          "ruleIndex": 3,
+          "level": "error",
+          "message": {
+            "text": "`voices` is shallow: it shows 28 of its 42 functions\nshows 27 things: VoiceProfileError, Embedder, _confirmed, _spans, auto_learn_group, backup_profile, centroids, +20 more"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "voices"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "voices.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "wide-directory",
+          "ruleIndex": 4,
+          "level": "error",
+          "message": {
+            "text": "`./` is wide: it holds 57 files and directories, more than 15\n54 files: autobackup.py, automirror.py, backends.py, bench.py, benchdb.py, buildinfo.py, cloud_decisions.py, +47 more\n3 directories: lab/, tests/, tools/"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "./"
+          }
+        },
+        {
+          "ruleId": "wide-directory",
+          "ruleIndex": 4,
+          "level": "error",
+          "message": {
+            "text": "`tests/` is wide: it holds 164 files and directories, more than 15\n163 files: ch0_samples.py, db_record.py, lab_snapshot.py, legacy_sample_loader.py, migrated_record.py, run_parallel.py, test_agent_conspect_quote_marks.py, +156 more\n1 directory: behavior/"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "tests/"
+          }
+        },
+        {
+          "ruleId": "long-file",
+          "ruleIndex": 5,
+          "level": "error",
+          "message": {
+            "text": "`core.py` is long: it has 2447 lines, more than 2000"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "core.py"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "core.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "long-file",
+          "ruleIndex": 5,
+          "level": "error",
+          "message": {
+            "text": "`review_pack.py` is long: it has 2579 lines, more than 2000"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "review_pack.py"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "review_pack.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "long-file",
+          "ruleIndex": 5,
+          "level": "error",
+          "message": {
+            "text": "`storage.py` is long: it has 2392 lines, more than 2000"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "storage.py"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "storage.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "long-file",
+          "ruleIndex": 5,
+          "level": "error",
+          "message": {
+            "text": "`tests/test_conflict_replace.py` is long: it has 2100 lines, more than 2000"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "tests/test_conflict_replace.py"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "tests/test_conflict_replace.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "long-file",
+          "ruleIndex": 5,
+          "level": "error",
+          "message": {
+            "text": "`transcript.py` is long: it has 2667 lines, more than 2000"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "transcript.py"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "transcript.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "long-file",
+          "ruleIndex": 5,
+          "level": "error",
+          "message": {
+            "text": "`worker.py` is long: it has 2152 lines, more than 2000"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "worker.py"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "worker.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "long-file",
+          "ruleIndex": 5,
+          "level": "error",
+          "message": {
+            "text": "`workflow.py` is long: it has 2018 lines, more than 2000"
+          },
+          "partialFingerprints": {
+            "deslop-please/v1": "workflow.py"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "workflow.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
