@@ -28,6 +28,10 @@ ANCHOR_MISMATCH = ("это место перенесено из старых ф�
                    "стенограмме в это время (по стенограмме здесь «{text}»). Этот ответ не внесён и слов не изменил. "
                    "Сначала нужно исправить привязку места — скажите Claude; после этого карточка обновится, и "
                    "ответить на неё нужно будет заново")
+# T265b-1: место уже исправлено ремонтом, а карточка собрана до ремонта (по прежним словам)
+ANCHOR_REBUILD = ("это место перенесено из старых файлов с ошибкой и уже исправлено, а эта карточка собрана до "
+                  "исправления и указывает на прежние слова. Этот ответ не внесён и слов не изменил. Карточку нужно "
+                  "пересобрать — скажите Claude; ответить на неё нужно будет заново")
 # Отметка места после ремонта привязки (ставит ремонт): дальше место сверяется как обычное.
 REPAIRED = "anchor_repaired"
 
@@ -94,14 +98,31 @@ def migration_mismatches(store, recording_id):
     return out
 
 
+def _card_before_repair(card, place, found, data):
+    """T265b-1: карточка исправленного места несёт прежние слова — собрана до ремонта.
+
+    Карточка без своих `word_ids` ложится на исправленную привязку места. Со своими — прежние, если среди них есть
+    слова стенограммы вне нынешней привязки (чужие) или они и есть ошибочная привязка переноса (неполная). Слова,
+    которых в стенограмме уже нет (удалены правкой после ремонта), не в счёт: их отказ — обычная сверка карточки."""
+    ids = card.get("word_ids")
+    if "word_ids" not in card or not ids:
+        return False
+    bound_now = set(place.get("word_ids") or [])
+    if set(ids) == bound_now:
+        return False
+    present = set(ids) & set(_by_id(data))
+    return bool(present - bound_now) or set(ids) == set(found["bound"])
+
+
 def card_conflicts(mismatches, data, cards):
     """{id: причина} для ответов, которые легли бы не на те слова.
 
     mismatches — migration_mismatches; data — нынешняя стенограмма с разбором; cards — {id: карточка или решение}.
     Ответ ложится на `word_ids` карточки, а без них — на `word_ids` места сейчас (transcript.apply_review). Отказ —
     если эти слова не совпадают со словами по времени ни в ревизии переноса, ни в нынешних данных. Нет ID ни там, ни
-    там — место ищется по времени, отказа нет. Место с отметкой ремонта (REPAIRED) не проверяется: после ремонта его
-    слова правят как обычно, и `_relink_places` переносит привязку на слова правок (O265-3)."""
+    там — место ищется по времени, отказа нет. Место с отметкой ремонта (REPAIRED) по переносу не сверяется: после
+    ремонта его слова правят как обычно, и `_relink_places` переносит привязку на слова правок (O265-3). Карточку,
+    собранную до ремонта по прежним словам, — отказ ANCHOR_REBUILD (T265b-1, _card_before_repair)."""
     if not mismatches:
         return {}
     places = {r.get("id"): r for r in data.get("review") or [] if isinstance(r, dict)}
@@ -109,9 +130,13 @@ def card_conflicts(mismatches, data, cards):
     for aid, card in cards.items():
         found = mismatches.get(aid)
         place = places.get(aid) or {}
-        if found is None or place.get(REPAIRED):
+        if found is None:
             continue
         card = card or {}
+        if place.get(REPAIRED):
+            if _card_before_repair(card, place, found, data):
+                out[aid] = ANCHOR_REBUILD
+            continue
         ids = card.get("word_ids") if "word_ids" in card else place.get("word_ids")
         if not ids or set(ids) == set(found["by_time"]):
             continue

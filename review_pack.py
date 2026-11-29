@@ -68,6 +68,7 @@ OUTCOME_REASONS = {
     "apply_conflict": ("не применён: слова этого места изменились после того, как собрали карточку, "
                        "или их уже исправила другая правка"),
     "blocked_preflight": "не применён: ответ затрагивает те же слова, что и ответ другой карточки",
+    # общий текст отказа по привязке перенесённого места — ANCHOR_CONFLICT_WHY ниже (S24, T265b-2)
     "undo_conflict": "отмена не выполнена: место изменилось после ответа или этот ответ нельзя отменить",
     "source_conflict": ("не применён: стенограмма изменилась после того, как собрали карточки, "
                         "или карточки от другой записи"),
@@ -86,6 +87,19 @@ OUTCOME_REASONS = {
     "not_heard": ("не применён: место не прослушано целиком — проиграйте отрезок места до конца (можно частями, "
                   "перемотка не в счёт) и выберите кнопку прослушивания снова"),
 }
+# S24, T265b-2: у отказа по ошибочной привязке места из переноса (уточнение legacy_anchors.ANCHOR_MISMATCH/
+# ANCHOR_REBUILD начинается с ANCHOR_DETAIL_PREFIX) первая строка — не «слова изменились»: слов никто не менял
+ANCHOR_DETAIL_PREFIX = "это место перенесено из старых файлов с ошибкой"
+ANCHOR_CONFLICT_WHY = "не применён: карточка этого места указывает не на те слова"
+
+
+def outcome_why(outcome, details):
+    """Первая строка исхода: OUTCOME_REASONS, у отказа по привязке перенесённого места — ANCHOR_CONFLICT_WHY."""
+    if outcome == "apply_conflict" and any(str(x).startswith(ANCHOR_DETAIL_PREFIX) for x in details or ()):
+        return ANCHOR_CONFLICT_WHY
+    return OUTCOME_REASONS[outcome]
+
+
 # Уточнение к применённому ответу, у которого нет снимка для отмены (например, изменение слишком большое).
 # В-1: страница у такого ответа кнопок не показывает — только эту строку с шагом; {n} — номер карточки.
 UNDO_UNAVAILABLE = ("Этот ответ со страницы не отменить и не заменить: изменение было слишком большим. "
@@ -2351,6 +2365,8 @@ def answer_states_of(store, man, outcome_details=True):
             out[aid]["keep"] = {"ts": accepted.get("ts"), "source": accepted.get("source"), "accepted": True}
         if details:
             out[aid]["detail"] = " — ".join(details)
+            if not out[aid].get("previous_kept"):
+                out[aid]["why"] = outcome_why(state, details)
     return out
 
 

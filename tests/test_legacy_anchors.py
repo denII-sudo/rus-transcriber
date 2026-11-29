@@ -297,6 +297,37 @@ class ReviewFixes(Case):
             rep = core.apply_answers_files(jp, md)
             self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "applied")
 
+    def test_card_built_before_repair_is_refused(self):
+        """T265b-1: место исправлено (верные word_ids и отметка), а карточка собрана до ремонта по прежним словам —
+        старый ответ лёг бы на чужие слова. Отказ с просьбой пересобрать; общая строка исхода — не «слова изменились»
+        (T265b-2)."""
+        with record() as (jp, md, version, db, rid):
+            data = transcript.load(jp)
+            place = next(r for r in data["review"] if r["id"] == "r1")
+            place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
+            transcript.save(data, jp, md)
+            before = transcript.load(jp)["segments"]
+            self.answer(jp, version, "r1", option=1)
+            rep = core.apply_answers_files(jp, md)
+            row = next(r for r in rep["outcomes"] if r["id"] == "r1")
+            self.assertEqual(row["outcome"], "apply_conflict")
+            self.assertEqual(row["why"], review_pack.ANCHOR_CONFLICT_WHY)
+            self.assertNotIn("изменились", row["why"])
+            self.assertIn("собрана до", row["detail"])
+            self.assertIn("пересобрать", row["detail"])
+            self.assertEqual(transcript.load(jp)["segments"], before)
+            self.assertEqual(review_pack.answer_states(jp)["r1"]["why"], review_pack.ANCHOR_CONFLICT_WHY)
+            self.assertIn("собрана до", review_pack.answer_guard(jp, md, "r1", {"kind": "option", "option": 1,
+                                                                                 "version": version}))
+
+    def test_refusal_first_line_names_binding(self):
+        """T265b-2 (остаток O265-7): первая строка исхода отказа по привязке не говорит «слова изменились»."""
+        with record() as (jp, md, version, _db, _rid):
+            self.answer(jp, version, "r1")
+            row = next(r for r in core.apply_answers_files(jp, md)["outcomes"] if r["id"] == "r1")
+            self.assertEqual(row["why"], review_pack.ANCHOR_CONFLICT_WHY)
+            self.assertTrue(row["detail"].startswith(review_pack.ANCHOR_DETAIL_PREFIX))
+
     def test_words_by_time_now_pass(self):
         """Решение агента со словами, которые стоят в это время сейчас (после правки слов места), не отказывается."""
         with record() as (jp, md, _version, _db, _rid):

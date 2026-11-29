@@ -1757,7 +1757,7 @@ def _apply_answers_files_locked(jp, md, revision_conflicts=None):
 
     def row(aid):
         out = {"id": aid, "card": states[aid]["card"], "outcome": outcomes[aid],
-               "why": P.OUTCOME_REASONS[outcomes[aid]]}
+               "why": P.outcome_why(outcomes[aid], details[aid])}
         if aid in rolled_back:
             out["why"] = P.previous_kept_text(out["why"])
         if outcomes[aid] == "applied" and aid in (rep.get("undo_unavailable") or []):
