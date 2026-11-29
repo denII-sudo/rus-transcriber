@@ -1279,8 +1279,41 @@ class DailyTests(unittest.TestCase):
         self.assertTrue(any("нет на месте копии за 2030-03-04" in line for line in lines), lines)
         self.assertNotIn("last_failure", self.folder.load_status())
         self.assertTrue(any("нет на месте" in line for line in autobackup.self_check_report(now=moment, tz=TZ)["lines"]))
-        later = autobackup.status_view(now=moment + timedelta(days=10), tz=TZ)["lines"]
-        self.assertFalse(any("нет на месте" in line for line in later), "строка не вечная")
+        later = autobackup.status_view(now=moment + timedelta(days=30), tz=TZ)
+        self.assertTrue(any("нет на месте" in line for line in later["lines"]), "X-3: сама строка не гаснет")
+        self.assertEqual(later["question"], {"kind": "missing"})
+        files = self.files()
+        self.assertEqual(autobackup.answer("forget_missing"), {"answered": "forget_missing"})
+        view = autobackup.status_view(now=moment, tz=TZ)
+        self.assertFalse(any("нет на месте" in line for line in view["lines"]), "человек ответил «Понятно»")
+        self.assertIsNone(view["question"])
+        self.assertEqual((self.files(), self.manifest().get("missing")), (files, None))
+
+    def test_returned_copy_goes_back_into_the_manifest(self):
+        """X-3: пропавшую копию вернули на место — она снова в описи на своём месте, строки нет; под её именем
+        другой файл — ничего не меняется и не удаляется."""
+        monday = date(2030, 3, 4)
+        for number in range(3):
+            self.write(local(monday + timedelta(days=number), 10, 0))
+            self.launch(local(monday + timedelta(days=number), 12, 0))
+        gone = self.folder.path / "state-2030-03-05.sqlite3"
+        kept = gone.read_bytes()
+        gone.unlink()
+        moment = local(monday + timedelta(days=3), 12, 0)
+        self.launch(moment)
+        self.assertEqual([e["workday"] for e in self.manifest()["missing"]], ["2030-03-05"])
+        gone.write_bytes(kept[:-1] + bytes([kept[-1] ^ 1]))
+        self.launch(moment)
+        self.assertEqual(len(self.names()), 2)
+        self.assertTrue(gone.is_file(), "чужой файл под именем копии не тронут")
+        self.assertTrue(any("нет на месте" in line for line in autobackup.status_view(now=moment, tz=TZ)["lines"]))
+        gone.write_bytes(kept)
+        self.launch(moment)
+        self.assertEqual([name[-10:-8] for name in self.names()], ["04", "05", "06"])
+        self.assertEqual(self.manifest()["missing"], [])
+        view = autobackup.status_view(now=moment, tz=TZ)
+        self.assertFalse(any("нет на месте" in line for line in view["lines"]))
+        self.assertIsNone(view["question"])
 
     def test_interrupted_replacement_with_both_files_gone_is_missing_not_a_stop(self):
         monday = date(2030, 3, 4)
@@ -1349,6 +1382,38 @@ class DailyTests(unittest.TestCase):
         self.assertEqual((result["state"], result.get("kind")), ("failed", "delete"))
         self.assertEqual(len(self.names()), 7)
         self.assertIn("state-2030-03-10.sqlite3", self.names())
+
+    def test_nothing_is_deleted_until_the_base_is_read_and_checked(self):
+        """X-1, X-2: сорванное удаление в запасе, а база пересоздана или не читается — повтор удаления не идёт:
+        лишняя копия прежней базы цела, пока неясно, та ли база."""
+        start = self.six_copies_with_one_failed_deletion()
+        before = self.copy_hashes()
+        with mock.patch.object(autobackup, "last_write", side_effect=sqlite3.DatabaseError("database disk image")):
+            result = self.launch(local(start + timedelta(days=6), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "error"))
+        self.assertEqual(self.copy_hashes(), before, "база не прочиталась — ничего не удалено")
+        self.recreate_base()
+        self.write(local(start + timedelta(days=6), 10, 0))
+        result = self.launch(local(start + timedelta(days=6), 13, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "other_base"))
+        self.assertEqual((self.copy_hashes(), len(self.names())), (before, 6), "другая база — ничего не удалено")
+
+    def test_failure_of_the_step_is_recorded_before_the_lock_is_released(self):
+        """Смысл №288: неудача шага записывается под замком папки, замок снимается после."""
+        self.write(local(date(2030, 3, 4), 10, 0))
+        real, held = autobackup.Folder.record_failure, []
+
+        def record(folder, kind, now=None):
+            held.append(folder._lock is not None)
+            return real(folder, kind, now)
+        for error, kind in ((autobackup.Failure("space"), "space"), (RuntimeError("сбой"), "error")):
+            with mock.patch.object(autobackup.Folder, "record_failure", record), \
+                    mock.patch.object(autobackup, "_decide", side_effect=error):
+                self.assertEqual(self.launch(local(date(2030, 3, 4), 12, 0)).get("kind"), kind)
+            self.assertEqual(self.folder.load_status()["last_failure"]["kind"], kind)
+        self.assertEqual(held, [True, True])
+        self.assertTrue(self.folder.try_lock(), "замок после неудачи свободен")
+        self.folder.unlock()
 
     def recreate_base(self):
         for suffix in ("", "-wal", "-shm"):
@@ -1452,21 +1517,110 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.names(), ["state-2030-03-06.sqlite3"])
         self.assertNotEqual(self.copy_hashes()["state-2030-03-06.sqlite3"], before["state-2030-03-06.sqlite3"])
 
-    def test_copy_without_store_id_is_taken_as_a_copy_of_this_base(self):
-        """M-1: в сводке копии — store_id базы; копия, снятая до сборки (без него), вопроса о другой базе не вызывает."""
+    def other_base(self, copies=3):
+        """Копии прежней базы, база пересоздана, запуск дал вопрос о другой базе. -> (первый день, суммы копий)."""
+        start = date(2030, 3, 4)
+        for number in range(copies):
+            self.write(local(start + timedelta(days=number), 10, 0))
+            self.launch(local(start + timedelta(days=number), 12, 0))
+        before = self.copy_hashes()
+        self.recreate_base()
+        self.write(local(start + timedelta(days=copies), 10, 0))
+        self.assertEqual(self.launch(local(start + timedelta(days=copies), 12, 0)).get("kind"), "other_base")
+        return start, before
+
+    def without_store_id(self):
+        """Опись как у версии до сверки: в сводках копий нет store_id. -> store_id, стоявший в сводках."""
+        manifest = self.manifest()
+        known = {entry["summary"].pop("store_id") for entry in manifest["copies"]}
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        return known.pop()
+
+    def test_store_id_of_an_old_copy_is_read_from_its_file(self):
+        """M-1: у копии, снятой до сверки, store_id читается из её файла: та же база — вопроса нет, поле записано."""
         monday = date(2030, 3, 4)
         self.write(local(monday, 10, 0))
         self.launch(local(monday, 12, 0))
-        manifest = self.manifest()
-        store = storage.open_store_readonly(self.main)
-        try:
-            current = store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
-        finally:
-            store.close()
-        self.assertEqual(manifest["copies"][0]["summary"].pop("store_id"), current)
-        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        current = self.without_store_id()
+        manifest = self.folder.load_manifest()
+        with mock.patch.object(storage, "open_snapshot_readonly", side_effect=OSError("не читается")):
+            self.assertIsNone(autobackup.copy_store_id(self.folder, manifest, manifest["copies"][0]), "неизвестно")
         self.write(local(monday + timedelta(days=1), 10, 0))
         self.assertEqual(self.launch(local(monday + timedelta(days=2), 9, 0))["state"], "added")
+        self.assertEqual([entry["summary"]["store_id"] for entry in self.manifest()["copies"]], [current] * 2)
+
+    def test_base_recreated_before_the_first_launch_with_the_check_is_noticed(self):
+        """M-1: опись без store_id, а база пересоздана ещё до первого запуска со сверкой — «принять текущий» было
+        бы потерей прежних копий; store_id из файла свежей копии даёт вопрос, все копии целы."""
+        start = date(2030, 3, 4)
+        for number in range(3):
+            self.write(local(start + timedelta(days=number), 10, 0))
+            self.launch(local(start + timedelta(days=number), 12, 0))
+        self.without_store_id()
+        before = self.copy_hashes()
+        self.recreate_base()
+        for number in range(3, 6):
+            self.write(local(start + timedelta(days=number), 10, 0))
+            result = self.launch(local(start + timedelta(days=number), 12, 0))
+            self.assertEqual((result["state"], result.get("kind")), ("failed", "other_base"))
+        self.assertEqual((self.copy_hashes(), len(self.names())), (before, 3))
+
+    def test_answer_is_refused_while_the_manifest_is_unfinished(self):
+        """Ответ «это новая база» при незаконченном шаге в описи не принимается: ничего не переносится."""
+        _, before = self.other_base()
+        manifest = self.manifest()
+        manifest["copies"][1]["deleting"] = {"pointer": 1, "done": False}
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with mock.patch.object(autobackup, "start_daily") as step, self.assertRaises(storage.Busy):
+            autobackup.answer("new_base")
+        step.assert_not_called()
+        self.assertEqual((self.copy_hashes(), self.manifest()), (before, manifest))
+        self.assertEqual(autobackup.status_view()["question"]["kind"], "other_base")
+        self.assertTrue(self.folder.try_lock(), "замок после отказа свободен")
+        self.folder.unlock()
+
+    def test_move_of_previous_copies_is_checked_and_shown_by_the_files_in_place(self):
+        """Перенос в previous-*: копии, которой не оказалось на месте, — строка человеку; при занятом имени копия
+        уходит под запасное имя (сироты в auto нет, чужой файл цел); число «лежат отдельно» — по файлам на месте."""
+        _, before = self.other_base()
+        (self.folder.path / "state-2030-03-04.sqlite3").unlink()        # пропала до переноса
+        kept = self.folder.path / "previous-abababab"
+        kept.mkdir()
+        (kept / "state-2030-03-05.sqlite3").write_bytes(b"foreign file")
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}), \
+                mock.patch.object(autobackup.uuid, "uuid4", return_value=mock.Mock(hex="ab" * 16)):
+            autobackup.answer("new_base")
+        self.assertEqual(self.copy_hashes(), {}, "в auto не осталось копий прежней базы")
+        self.assertEqual((kept / "state-2030-03-05.sqlite3").read_bytes(), b"foreign file")
+        spare = "state-2030-03-05.sqlite3." + before["state-2030-03-05.sqlite3"][:8]
+        self.assertEqual({p.name: autobackup._sha256(p) for p in kept.iterdir() if p.name != "state-2030-03-05.sqlite3"},
+                         {spare: before["state-2030-03-05.sqlite3"],
+                          "state-2030-03-06.sqlite3": before["state-2030-03-06.sqlite3"]})
+        self.assertEqual([entry["workday"] for entry in self.manifest()["previous"] if entry.get("unconfirmed")],
+                         ["2030-03-04"])
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("копии прежней базы за 2030-03-04" in line and "нет на месте" in line for line in lines),
+                        lines)
+        self.assertTrue(any("копии прежней базы (2) лежат" in line for line in lines), lines)
+        (kept / spare).unlink()
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("копии прежней базы (1) лежат" in line for line in lines), lines)
+
+    def test_copy_changed_before_the_move_is_moved_and_reported(self):
+        """Перенос в previous-*: файл копии не совпал с описью (SHA-256) — перенесён, не удалён, человеку строка."""
+        self.other_base(copies=1)
+        target = self.folder.path / "state-2030-03-04.sqlite3"
+        changed = target.read_bytes()[:-1] + b"\0"
+        changed = changed if changed != target.read_bytes() else changed[:-1] + b"\1"
+        target.write_bytes(changed)
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        entry = self.manifest()["previous"][0]
+        self.assertTrue(entry["unconfirmed"])
+        self.assertEqual((self.folder.path / entry["folder"] / entry["name"]).read_bytes(), changed)
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("не совпала с описью" in line for line in lines), lines)
+        self.assertFalse(any("лежат в папке резервов отдельно" in line for line in lines), lines)
 
     def test_question_and_answers(self):
         copies_dir = self.folder

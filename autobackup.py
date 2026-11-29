@@ -28,7 +28,8 @@
 (setting_aside): сбой посреди переноса следующий запуск доводит и сообщает о порче, в этот раз ничего не удаляя
 (T266b-4, T266c-4). Копия описи другого размера — тоже изменившаяся: откладывается, а не останавливает резервы
 (T269c-4). Пропавшая копия (файла нет) резервы не останавливает: запись уходит из описи копий в её список missing,
-человек видит, какой копии нет (M-a); под именем копии лежит не обычный файл — ошибка описи. Незаконченный файл .incomplete-* после обрыва: второе имя той же копии
+человек видит, какой копии нет (M-a), пока копия за это имя не появится снова, файл не вернут на место (тогда копия
+возвращается в опись) или человек не ответит «Понятно» (X-3); под именем копии лежит не обычный файл — ошибка описи. Незаконченный файл .incomplete-* после обрыва: второе имя той же копии
 убирается, другой остаётся (решает человек), учитывается в пределе и показывается (T266c-3).
 
 Защита от вытеснения испорченными (3.4). Сводка копии: число строк основных таблиц и время последней записи. Если
@@ -52,11 +53,14 @@ auto/suspect, обычные копии не удаляются (из отлож
 после неё остаётся, человек предупреждён (О-db4-1). Отложенные изменившиеся копии описи не удаляются. В предел
 отложенные не входят.
 
-Другая база (M-1). У копии в сводке — store_id базы. База с другим store_id (пересоздана, подложена) — копия не
+Другая база (M-1). У копии в сводке — store_id базы; у копии, снятой до этой сверки, он читается из её файла
+(сверенного по SHA-256). База с другим store_id (пересоздана, подложена) — копия не
 снимается и ничего не удаляется, пока человек не ответит на экране «это новая база»: тогда копии прежней базы
 переносятся в auto/previous-<8 hex> (программа их больше не удаляет и в предел не считает), и резерв идёт заново.
+После переноса каждая сверяется по SHA-256; не сошлась или не оказалась на месте — строка человеку, ничего не удаляется.
 
-Сорванное удаление (файл держит другая программа) повторяется при каждом запуске до проверки места (K-1).
+Сорванное удаление (файл держит другая программа) повторяется при каждом запуске до проверки места (K-1), но после
+чтения базы и сверки store_id: пока неясно, та ли база, ничего не удаляется.
 
 Чтение базы для решения и снимка — живым читателем (mode=ro, БД-2): основной файл и -wal не меняются (T266-14).
 
@@ -129,7 +133,6 @@ FAILURES = {
                   "(программа их не удаляет), и резерв продолжится. Если нет — нужна помощь",
     "error": "неожиданный сбой авторезерва",
 }
-MISSING_SHOWN_DAYS = 7                            # сколько рабочих дней человеку показывается пропавшая копия
 FUTURE_MARGIN = timedelta(hours=1)                # запись позже «сейчас» больше чем на это — часы были сбиты
 # Таблицы, которые восстановление (rebind_restored_copy) обязано менять: в отпечаток не входят (T266c-1)
 RESTORE_TABLES = ("installations", "allowed_roots", "file_locations", "conspect_file_locations", "document_outbox",
@@ -442,20 +445,64 @@ def _note_missing(manifest, entry, now):
     manifest["copies"].remove(entry)
     if index < manifest["thin_pointer"]:
         manifest["thin_pointer"] = max(1, manifest["thin_pointer"] - 1)
-    manifest["missing"] = (manifest.get("missing") or [])[-19:] + [
-        {"name": entry["name"], "workday": entry.get("workday"), "noticed": workday(_now(now))}]
+    manifest["missing"] = (manifest.get("missing") or [])[-19:] + [     # запись целиком: вернут файл — вернётся и она
+        {**{key: value for key, value in entry.items() if key != "replacing"}, "noticed": workday(_now(now))}]
     print(f"[autobackup] копии {entry['name']} нет на месте — убрана из описи", file=sys.stderr, flush=True)
 
 
-def missing_line(manifest, today, where="Автоматический резерв базы"):
-    """Строка человеку о недавно пропавших копиях или None."""
-    days = sorted({str(item.get("workday")) for item in (manifest or {}).get("missing") or []
-                   if _days_between(item.get("noticed"), today) < MISSING_SHOWN_DAYS})
+def _return_missing(folder, manifest):
+    """X-3: запись о пропавшей копии уходит, когда копия за это имя снова в описи или файл вернули на место (тот же
+    SHA-256) — тогда копия возвращается в опись на своё место по порядку. -> изменилась ли опись."""
+    changed = False
+    for item in list(manifest.get("missing") or []):
+        name = str(item.get("name"))
+        back = any(entry["name"] == name for entry in manifest["copies"])
+        target = folder.path / name
+        if not back and (NAME_RE.match(name) or ASIDE_RE.match(name)) and "sha256" in item and \
+                target.is_file() and not _is_link(target) and _sha256(target) == item["sha256"]:
+            entry = {key: value for key, value in item.items() if key != "noticed"}
+            index = sum(1 for other in manifest["copies"] if _order(other) <= _order(entry))
+            manifest["copies"].insert(index, entry)
+            if index < manifest["thin_pointer"]:
+                manifest["thin_pointer"] += 1
+            back = True
+        if back:
+            manifest["missing"].remove(item)
+            changed = True
+    return changed
+
+
+def missing_line(manifest, where="Автоматический резерв базы"):
+    """Строка человеку о пропавших копиях или None. Сама не гаснет (X-3): см. _return_missing и answer."""
+    days = sorted({str(item.get("workday")) for item in (manifest or {}).get("missing") or []})
     if not days:
         return None
     return (f"{where}: нет на месте копии за {', '.join(days)} — файл пропал из папки резервов. Запись о ней убрана "
             "из описи, остальные копии на месте, резерв продолжается. Если файл убрали не вы — диск или другая "
-            "программа могли его удалить: нужна помощь.")
+            "программа могли его удалить: нужна помощь. Строка останется, пока файл не вернут на место или вы не "
+            "ответите «Понятно» на экране программы.")
+
+
+def copy_store_id(folder, manifest, entry):
+    """store_id базы, с которой снята копия: из сводки; у копии, снятой до сверки (поля нет), — из её файла,
+    сверенного по SHA-256, и запоминается в сводке. Файл не тот или не читается — None: неизвестно, вопроса нет."""
+    known = _store_id(entry)
+    if known or entry is None:
+        return known
+    target = folder.path / entry["name"]
+    try:
+        if _is_link(target) or _sha256(target) != entry["sha256"]:
+            return None
+        store = storage.open_snapshot_readonly(target)
+        try:
+            known = store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
+        finally:
+            store.close()
+    except (OSError, storage.StorageError, sqlite3.Error, TypeError):
+        return None
+    entry["summary"] = {**(entry.get("summary") or {}), "store_id": known}
+    folder.save_manifest(manifest)
+    return known
 
 
 def retire_copies(folder, manifest):
@@ -473,21 +520,63 @@ def retire_copies(folder, manifest):
     _move_retired(folder, manifest)
 
 
+PREVIOUS_RE = re.compile(r"^previous-[0-9a-f]{8}$")
+
+
+def _retired_places(folder, entry):
+    """Где лежит копия прежней базы: под своим именем или, если оно в подпапке занято, под именем с началом своего
+    SHA-256 (в auto она не остаётся: там под этим именем может появиться копия новой базы)."""
+    base = folder.path / entry["folder"]
+    return base / entry["name"], base / f"{entry['name']}.{entry['sha256'][:8]}"
+
+
 def _move_retired(folder, manifest):
+    """Довести перенос копий прежней базы. После переноса каждая сверяется: обычный файл с SHA-256 как в описи; нет —
+    пометка unconfirmed (строка человеку), ничего не удаляется и не заменяется."""
     name = manifest.get("retiring")
     if not name:
         return
-    if not re.fullmatch(r"previous-[0-9a-f]{8}", str(name)):
+    if not PREVIOUS_RE.match(str(name)):
         raise ManifestError("bad retiring record")
     (folder.path / name).mkdir(exist_ok=True)
     if _is_link(folder.path / name):
         raise ManifestError("previous folder is a link")
     for entry in manifest["previous"]:
-        source, target = folder.path / entry["name"], folder.path / name / entry["name"]
-        if entry.get("folder") == name and source.is_file() and not _is_link(source) and not target.exists():
-            os.rename(source, target)
+        if entry.get("folder") != name:
+            continue
+        if not (NAME_RE.match(entry["name"]) or ASIDE_RE.match(entry["name"])):
+            raise ManifestError("bad previous record")
+        source, places = folder.path / entry["name"], _retired_places(folder, entry)
+        free = next((place for place in places if not os.path.lexists(place)), None)
+        if free is not None and source.is_file() and not _is_link(source):
+            os.rename(source, free)
+        if not any(place.is_file() and not _is_link(place) and _sha256(place) == entry["sha256"] for place in places):
+            entry["unconfirmed"] = True
     del manifest["retiring"]
     folder.save_manifest(manifest)
+
+
+def unconfirmed_line(manifest, where="Автоматический резерв базы"):
+    """Строка человеку: перенос копий прежней базы не подтвердился (нет на месте, не та) — или None."""
+    days = sorted({str(entry.get("workday")) for entry in (manifest or {}).get("previous") or []
+                   if entry.get("unconfirmed")})
+    if not days:
+        return None
+    return (f"{where}: копии прежней базы за {', '.join(days)} после переноса в отдельную подпапку нет на месте, или "
+            "она не совпала с описью. Программа ничего не удаляла; проверьте папку резервов — нужна помощь.")
+
+
+def previous_line(folder, manifest):
+    """Строка человеку о копиях прежней базы — по файлам, которые действительно лежат на месте, или None."""
+    count = 0
+    for entry in (manifest or {}).get("previous") or []:
+        if PREVIOUS_RE.match(str(entry.get("folder"))) and not entry.get("unconfirmed") and                 (NAME_RE.match(entry["name"]) or ASIDE_RE.match(entry["name"])):
+            count += any(place.is_file() and place.stat().st_size == entry["size"]
+                         for place in _retired_places(folder, entry))
+    if not count:
+        return None
+    return (f"Автоматические копии прежней базы ({count}) лежат в папке резервов отдельно, в подпапках previous-…: "
+            "программа их не удаляет и в предел не считает.")
 
 
 def recover(folder, manifest, now=None):
@@ -560,6 +649,7 @@ def recover(folder, manifest, now=None):
         if target.stat().st_size != entry["size"]:              # T269c-4: изменилась — отложить, не останавливаться
             _set_aside_one(folder, manifest, entry)
             spoiled = True
+    changed = _return_missing(folder, manifest) or changed
     for entry in list(manifest["suspect"]):     # O-4: сбой между удалением промежуточной отложенной и описью
         if entry.get("deleting"):
             if (folder.suspect_path / entry["name"]).exists():
@@ -870,14 +960,12 @@ def _decide(folder, path, now, tz, config):
     today = workday(_now(now), tz)
     if status.get("checked_workday") == today:
         return {"state": "done_today"}
-    _retry_rotation(folder, manifest, config)
-    status = folder.load_status()
     identity = file_identity(path)
     store = storage.open_store_readonly(path)     # живой читатель (T266-14): основной файл и -wal не меняются
     try:
         live = last_write(store.db)
         newest = _newest(manifest)
-        known = _store_id(newest)                 # M-1: копии описи — от другой базы; решает человек (answer)
+        known = copy_store_id(folder, manifest, newest)   # M-1: копии описи — от другой базы; решает человек (answer)
         other = bool(known) and known != store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
         if other != _asked_other_base(status):    # вопрос появился или отпал (прежнюю базу вернули на место)
             status.pop("question", None)
@@ -889,6 +977,7 @@ def _decide(folder, path, now, tz, config):
             folder.save_status(status)
         if other:
             raise Failure("other_base")
+        _retry_rotation(folder, manifest, config)  # K-1 — после чтения базы и сверки store_id (X-1, X-2)
         future = live is not None and live > _now(now) + FUTURE_MARGIN   # T266-15: «без изменений» не верим
         deep = _days_between(status.get("content_checked_workday"), today) >= STALE_DAYS   # T266c-2
         if live is None or (not future and not deep and newest is not None and
@@ -1154,11 +1243,12 @@ def _prune_suspects(folder, manifest):
 
 def answer(choice, limit_gb=None, path=None):
     """Ответ человека на вопрос о пределе (экран). raise — поднять предел до limit_gb ГБ; thin — проредить ещё
-    раз (новый проход того же правила); keep — оставить как есть (вопрос повторится при следующем запуске)."""
+    раз (новый проход того же правила); keep — оставить как есть (вопрос повторится при следующем запуске);
+    new_base — база новая: копии прежней уходят из ротации (M-1); forget_missing — «Понятно» о пропавших копиях (X-3)."""
     folder = Folder(_store_path(path))
     if choice == "keep":
         return {"answered": "keep"}
-    if choice not in ("raise", "thin", "new_base"):
+    if choice not in ("raise", "thin", "new_base", "forget_missing"):
         raise ValueError("неизвестный ответ")
     folder.prepare()
     if not folder.try_lock():
@@ -1168,7 +1258,12 @@ def answer(choice, limit_gb=None, path=None):
             status = folder.load_status()
             if not _asked_other_base(status):
                 raise ValueError("вопроса о другой базе сейчас нет")
-            retire_copies(folder, folder.load_manifest())
+            manifest = folder.load_manifest()
+            if manifest.get("retiring") or manifest["aside_pending"] or any(
+                    entry.get(key) for entry in manifest["copies"]
+                    for key in ("pending", "replacing", "deleting", "setting_aside")):
+                raise storage.Busy("опись резервов в незаконченном состоянии — перезапустите программу и повторите")
+            retire_copies(folder, manifest)
             status.pop("question", None)
             if (status.get("last_failure") or {}).get("kind") == "other_base":
                 status.pop("last_failure")
@@ -1181,19 +1276,24 @@ def answer(choice, limit_gb=None, path=None):
             if not isinstance(limit_gb, (int, float)) or isinstance(limit_gb, bool) or limit_gb <= current:
                 raise ValueError(f"новый предел должен быть больше нынешнего ({current:g} ГБ)")
             settings.update(db_backup_max_gb=float(limit_gb))
+        forget = choice == "forget_missing"       # X-3: человек видел строку о пропавших копиях — записи убираются
         manifest = folder.load_manifest()             # и «поднять», и «проредить» начинают новый проход (находка m)
-        manifest["thin_done"], manifest["thin_pointer"] = False, 1
+        if forget:
+            manifest.pop("missing", None)
+        else:
+            manifest["thin_done"], manifest["thin_pointer"] = False, 1
         folder.save_manifest(manifest)
         try:
             import automirror
             import settings
-            automirror.reset_thinning(settings.load_config())
+            automirror.reset_thinning(settings.load_config(), forget_missing=forget)
         except (OSError, storage.StorageError):
             pass                                  # другой диск отключён: его вопрос повторится при следующем шаге
         status = folder.load_status()
-        status.pop("question", None)
+        if not forget:
+            status.pop("question", None)
         if isinstance(status.get("mirror"), dict):
-            status["mirror"].pop("question", None)
+            status["mirror"].pop("missing" if forget else "question", None)
         folder.save_status(status)
         return {"answered": choice}
     finally:
@@ -1229,9 +1329,8 @@ def status_view(path=None, now=None, tz=None):
         known = folder.load_manifest()
     except (OSError, ValueError, ManifestError):
         known = None
-    gone = missing_line(known, workday(_now(now), tz))
-    if gone:
-        lines.append(gone)
+    gone = missing_line(known)
+    lines.extend(line for line in (gone, unconfirmed_line(known), previous_line(folder, known)) if line)
     if known is not None and _repeated_losses(_suspects_since_clean(known)):
         lines.append("Автоматический резерв базы: потеря данных повторилась — отложенная копия меньше предыдущей "
                      "отложенной. Копии до и после каждой потери сохранены в папке подозрительных; проверьте записи и "
@@ -1263,7 +1362,10 @@ def status_view(path=None, now=None, tz=None):
         copies = len(folder.load_manifest()["copies"])
     except (ManifestError, OSError):
         copies = None
-    return {"lines": lines, "question": question or mirror_question, "last_success": status.get("last_success"),
+    asked = question or mirror_question
+    if not asked and (gone or (isinstance(status.get("mirror"), dict) and status["mirror"].get("missing"))):
+        asked = {"kind": "missing"}               # X-3: строка о пропавшей копии уходит по ответу человека
+    return {"lines": lines, "question": asked, "last_success": status.get("last_success"),
             "copies": copies, "mirror": automirror.self_check_part(status)}
 
 

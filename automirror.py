@@ -217,7 +217,7 @@ def run(folder, config, now=None, tz=None):
                 raise
             changed = True
         newest = autobackup._newest(theirs)
-        bases = autobackup._store_id(newest), autobackup._store_id(source)
+        bases = autobackup.copy_store_id(mirror, theirs, newest), autobackup._store_id(source)
         if all(bases) and bases[0] != bases[1]:   # M-1: там копии прежней базы — из ротации, как в auto по ответу
             autobackup.retire_copies(mirror, theirs)
             newest = None
@@ -264,7 +264,10 @@ def run(folder, config, now=None, tz=None):
         failure = {"kind": "changed", "at": at} if changed else None
         _save(folder, {"last_success": {"at": at, "workday": today}, "last_failure": failure,
                        "unavailable_since": None, "warnings": warnings or None, "verified_workday": None,
-                       "verified": {"workday": today, "place": place}, "missing": theirs.get("missing") or None,
+                       "verified": {"workday": today, "place": place},
+                       "missing": [{"workday": item.get("workday")} for item in theirs.get("missing") or ()] or None,
+                       "previous": [{"workday": item.get("workday"), "unconfirmed": True}
+                                    for item in theirs.get("previous") or () if item.get("unconfirmed")] or None,
                        "question": autobackup._question_view(question, theirs, config)})
         if changed:                               # копия заново на месте, но человеку — что прежняя изменилась
             return {"mirror": "failed", "kind": "changed", "copied": outcome}
@@ -284,8 +287,9 @@ def run(folder, config, now=None, tz=None):
     return {"mirror": "failed", "kind": kind}
 
 
-def reset_thinning(config):
-    """Ответ «проредить ещё раз»: новый проход и в подпапке на другом диске, если она доступна."""
+def reset_thinning(config, forget_missing=False):
+    """Ответ «проредить ещё раз»: новый проход и в подпапке на другом диске, если она доступна. forget_missing —
+    ответ «Понятно» о пропавших копиях: вместо этого убрать записи о них."""
     value = configured(config)
     if value is None:
         return
@@ -293,7 +297,10 @@ def reset_thinning(config):
     if not mirror.manifest_path.is_file():
         return
     manifest = mirror.load_manifest()
-    manifest["thin_done"], manifest["thin_pointer"] = False, 1
+    if forget_missing:
+        manifest.pop("missing", None)
+    else:
+        manifest["thin_done"], manifest["thin_pointer"] = False, 1
     mirror.save_manifest(manifest)
 
 
@@ -307,12 +314,12 @@ def view(status, now=None, tz=None):
     if failure:
         lines.append("Копия резерва на другом диске: " + FAILURES.get(failure.get("kind"), FAILURES["error"]) +
                      f" (с {str(failure.get('at', ''))[:16].replace('T', ' ')} UTC).")
-    today = autobackup.workday(autobackup._now(now), tz)
-    gone = autobackup.missing_line(mirror, today, "Копия резерва на другом диске")
-    if gone:
-        lines.append(gone)
+    where = "Копия резерва на другом диске"
+    lines.extend(line for line in (autobackup.missing_line(mirror, where),
+                                   autobackup.unconfirmed_line(mirror, where)) if line)
     since = mirror.get("unavailable_since")
     if since:
+        today = autobackup.workday(autobackup._now(now), tz)
         try:
             gap = (datetime.fromisoformat(today) - datetime.fromisoformat(since)).days
         except ValueError:

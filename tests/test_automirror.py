@@ -458,6 +458,12 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual([c["workday"] for c in self.mirror_manifest()["copies"]], ["2030-03-05", "2030-03-06"])
         self.assertTrue(any("на другом диске: нет на месте копии за 2030-03-04" in line for line in self.lines(moment)),
                         self.lines(moment))
+        self.assertTrue(any("на другом диске: нет на месте" in line
+                            for line in self.lines(moment + timedelta(days=30))), "X-3: сама строка не гаснет")
+        with mock.patch("settings.load_config", return_value=self.config):
+            autobackup.answer("forget_missing")
+        self.assertFalse(any("нет на месте" in line for line in self.lines(moment)))
+        self.assertNotIn("missing", self.mirror_manifest())
 
     def test_copies_of_the_previous_base_leave_the_rotation_on_the_other_disk_too(self):
         """M-1: после ответа «это новая база» копии прежней базы и на другом диске уходят в previous-*, целые."""
@@ -467,6 +473,10 @@ class MirrorTests(unittest.TestCase):
             self.launch(local(monday + timedelta(days=number), 12, 0))
         before = {p.name: storage._file_sha256(p) for p in self.mirror.glob("state-*.sqlite3")}
         self.assertEqual(len(before), 2)
+        manifest = self.mirror_manifest()                               # копии там сняты до сверки: store_id — из файла
+        for entry in manifest["copies"]:
+            del entry["summary"]["store_id"]
+        (self.mirror / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         for suffix in ("", "-wal", "-shm"):
             Path(str(self.main) + suffix).unlink(missing_ok=True)
         dbguard._forget_all()
