@@ -210,37 +210,70 @@ function launchBox(s) {
     <button id="launch-cancel">Отменить</button></div><div id="launch-confirm"></div></div>`;
 }
 
-const POLICY_KEYS = ["require_conspect", "allow_cloud_model", "participation", "goal", "question_budget",
-  "speaker_hints"];
+// Все требования запроса переносятся в новый запрос (в том числе «имена всех говорящих» и «проверка человеком»).
+const POLICY_KEYS = ["require_conspect", "allow_cloud_model", "require_named_speakers", "require_human_verification",
+  "participation", "goal", "question_budget", "speaker_hints"];
 function launchAgainBody(s) {
-  const body = {audio: s.source};
+  // без сведений о запросе облако выключено: согласие на отправку само не появляется
+  const body = {audio: s.source, require_conspect: false, allow_cloud_model: false};
   POLICY_KEYS.forEach(key => { if (s.policy && s.policy[key] !== undefined && s.policy[key] !== null) body[key] = s.policy[key]; });
   return body;
+}
+
+// Пока идёт запрос, кнопки блока недоступны: двойное нажатие не создаёт два новых запроса.
+let launchBusy = false;
+async function launchLocked(action) {
+  if (launchBusy) return;
+  launchBusy = true;
+  const buttons = Array.from(document.querySelectorAll("#launch-box button"));
+  buttons.forEach(b => { b.disabled = true; });
+  try { await action(); }
+  catch (ex) { say(ex.message, true); }
+  finally { launchBusy = false; buttons.forEach(b => { b.disabled = false; }); }
+}
+
+async function startAgain(body) {
+  const d = await post("api/start", body);
+  say(`Запрос сохранён заново: ${d.request_id}. Прежний запрос остался как был; если он вам не нужен, отмените его.`);
+  openRequest(d.request_id); loadRequests();
+}
+
+async function launchAgain() {
+  // Экран мог устареть: настройки берутся из текущего состояния запроса, а не из того, что было при открытии.
+  const fresh = await call(`api/status?request_id=${encodeURIComponent(requestId)}`);
+  if (!fresh.launch_note || fresh.recording_id) {
+    say("Состояние запроса изменилось, запускать снова не нужно. Экран обновлён.", true);
+    loadStatus();
+    return;
+  }
+  const body = launchAgainBody(fresh);
+  if (body.allow_cloud_model !== true) { await startAgain(body); return; }
+  // Отправка текста в облако не переносится молча: человек решает заново для нового запроса.
+  $("launch-confirm").innerHTML = `<p>В прежнем запросе вы разрешили отправить текст стенограммы в OpenAI. Разрешить
+    отправку и для нового запроса?</p><button id="launch-again-cloud">Да, разрешить отправку в OpenAI</button>
+    <button id="launch-again-local">Нет, запустить без отправки в облако</button>`;
+  $("launch-again-cloud").onclick = () => launchLocked(() => startAgain({...body, allow_cloud_model: true}));
+  $("launch-again-local").onclick = () => launchLocked(() => startAgain({...body, allow_cloud_model: false}));
+}
+
+async function launchCancel() {
+  const box = $("launch-confirm");
+  const snap = await post("api/abandon/prepare", {request_id: requestId});
+  box.innerHTML = `<p>Отказаться от запуска? Файл: <code>${esc(snap.source)}</code>. Если прежний запуск всё же
+    работает, он больше не сможет сохранить результат; программа его процесс не останавливает. Для новой
+    попытки понадобится новый запрос.</p><button id="launch-cancel-yes">Да, отменить запуск</button>`;
+  $("launch-cancel-yes").onclick = () => launchLocked(async () => {
+    await post("api/abandon/confirm", {snapshot: snap});
+    say("Запуск отменён.");
+    loadStatus(); loadRequests();
+  });
 }
 
 function bindLaunchBox(s) {
   const again = $("launch-again"), cancel = $("launch-cancel");
   if (!again || !cancel) return;
-  again.onclick = async () => {
-    try {
-      const d = await post("api/start", launchAgainBody(s));
-      say(`Запрос сохранён заново: ${d.request_id}. Прежний запрос остался как был; если он вам не нужен, отмените его.`);
-      openRequest(d.request_id); loadRequests();
-    } catch (ex) { say(ex.message, true); }
-  };
-  cancel.onclick = async () => {
-    const box = $("launch-confirm");
-    try {
-      const snap = await post("api/abandon/prepare", {request_id: requestId});
-      box.innerHTML = `<p>Отказаться от запуска? Файл: <code>${esc(snap.source)}</code>. Если прежний запуск всё же
-        работает, он больше не сможет сохранить результат; программа его процесс не останавливает. Для новой
-        попытки понадобится новый запрос.</p><button id="launch-cancel-yes">Да, отменить запуск</button>`;
-      $("launch-cancel-yes").onclick = async () => {
-        try { await post("api/abandon/confirm", {snapshot: snap}); say("Запуск отменён."); loadStatus(); loadRequests(); }
-        catch (ex) { say(ex.message, true); }
-      };
-    } catch (ex) { say(ex.message, true); }
-  };
+  again.onclick = () => launchLocked(launchAgain);
+  cancel.onclick = () => launchLocked(launchCancel);
 }
 
 async function showVerify() {

@@ -117,6 +117,54 @@ class MoveDataGuardTests(unittest.TestCase):
         self.assertEqual(db.read_bytes(), b"live")
         self.assertEqual([p.name for p in self.tmp.glob("src*")], ["src"])         # не переименована в .moved-*
 
+    def test_link_git_and_nested_folders_are_refused_before_any_change(self):
+        """T262-3: ссылка/junction внутри источника, рабочая копия Git, вложенность источника и назначения."""
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "foreign.txt").write_text("чужая папка", encoding="utf-8")
+        link = self.src / "link"
+        if not make_folder_link(link, outside):
+            self.skipTest("ссылку или junction создать не удалось")
+        before = self.snapshot()
+        code, _out = self.run_tool()
+        self.assertIsInstance(code, str)
+        self.assertIn("ссылка или junction", code)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((outside / "foreign.txt").read_text(encoding="utf-8"), "чужая папка")
+
+    def test_working_copy_with_git_is_refused(self):
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        (self.src / ".git").mkdir()
+        code, _out = self.run_tool("--dry-run")
+        self.assertIsInstance(code, str)
+        self.assertIn("рабочая копия Git", code)
+        self.assertFalse(self.dest.exists())
+
+    def test_nested_source_and_destination_are_refused(self):
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        for dest in (self.src / "inside", self.tmp):                     # назначение в источнике и источник в назначении
+            with self.subTest(dest=str(dest)):
+                self.dest = dest
+                before = self.snapshot()
+                code, _out = self.run_tool()
+                self.assertIsInstance(code, str)
+                self.assertIn("вложены", code)
+                self.assertEqual(self.snapshot(), before)
+
+
+def make_folder_link(link, target):
+    """Папка-ссылка: junction на Windows (права не нужны), иначе символическая ссылка. False — не получилось."""
+    try:
+        if os.name == "nt":
+            done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+            return done.returncode == 0
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
 
 POWERSHELL = shutil.which("powershell")        # Windows PowerShell 5.1 (powershell.exe); pwsh 7 — другой файл
 
@@ -187,6 +235,34 @@ class MoveDataPowerShellGuardTests(unittest.TestCase):
                     self.assertIn("SQLite", result.stdout + result.stderr)
                     self.assertEqual(self.tree(), before)
                 self.assertFalse(self.dest.exists())
+
+    def test_link_git_and_nested_folders_are_refused_before_any_change(self):
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "foreign.txt").write_text("чужая папка", encoding="utf-8")
+        if not make_folder_link(self.src / "link", outside):
+            self.skipTest("ссылку или junction создать не удалось")
+        before = self.tree()
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("junction", result.stdout + result.stderr)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual((outside / "foreign.txt").read_text(encoding="utf-8"), "чужая папка")
+        os.rmdir(self.src / "link")                         # убрать junction, не трогая содержимое цели
+        (self.src / ".git").mkdir()                          # рабочая копия Git
+        result = self.run_script("-DryRun")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Git", result.stdout + result.stderr)
+        self.assertFalse(self.dest.exists())
+        (self.src / ".git").rmdir()
+        for dest in (self.src / "inside", self.tmp):         # вложенность в обе стороны
+            self.dest = dest
+            before = self.tree()
+            result = self.run_script()
+            self.assertNotEqual(result.returncode, 0, str(dest))
+            self.assertEqual(self.tree(), before)
 
     def test_database_header_and_destination_are_checked(self):
         con = sqlite3.connect(self.src / "copy.bin")

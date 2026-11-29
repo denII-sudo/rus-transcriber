@@ -314,10 +314,14 @@ def make_server(port):
                     for key in ("require_conspect", "allow_cloud_model"):
                         if type(body.get(key)) is not bool:
                             raise ValueError(f"{key}: требуется логическое значение")
+                    for key in ("require_named_speakers", "require_human_verification"):
+                        if key in body and type(body[key]) is not bool:
+                            raise ValueError(f"{key}: требуется логическое значение")
                     import product_policy
                     policy = product_policy.resolve({
                         key: body[key] for key in (
-                            "require_conspect", "allow_cloud_model", "participation",
+                            "require_conspect", "allow_cloud_model", "require_named_speakers",
+                            "require_human_verification", "participation",
                             "goal", "question_budget", "speaker_hints") if key in body
                     })
                     return self._send(200, core.start_workflow(audio, policy))
