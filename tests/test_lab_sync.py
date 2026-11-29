@@ -249,6 +249,46 @@ class CopyRacesTest(unittest.TestCase):
         self.assertFalse(self.dest.exists(), "неполной копии нет")
         self.assertFalse(self.staging.exists())
 
+    def rewrite_same_size(self, path, offset):
+        """Перезапись части файла на месте: размер тот же, время изменения возвращено прежним (так ведёт себя
+        -wal, который SQLite после checkpoint пишет с начала, когда время на Windows не сдвинулось)."""
+        st = path.stat()
+        with open(path, "r+b") as f:
+            f.seek(offset)
+            old = f.read(64)
+            f.seek(offset)
+            f.write(bytes(b ^ 0xFF for b in old))
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (st.st_size, st.st_mtime_ns))
+
+    def stage_with_rewrite(self, victim, offset):
+        real_read, reads = lab_sandbox._read_stable, []
+
+        def read_then_rewrite(path, *a, **k):
+            out = real_read(path, *a, **k)
+            reads.append(path.name)
+            if path.name == victim.name and reads.count(victim.name) == 1:
+                self.rewrite_same_size(victim, offset)
+            return out
+        with mock.patch.object(lab_sandbox, "_read_stable", read_then_rewrite):
+            staged = lab_sandbox.stage_database(self.src, self.staging)
+        return staged, reads
+
+    def test_c_wal_rewritten_same_size_is_reread(self):
+        """Перезапись -wal того же размера и времени во время копии — копия перечитана, журнал в ней текущий."""
+        self.write_late("0")
+        wal = self.src.with_name(self.src.name + "-wal")
+        staged, reads = self.stage_with_rewrite(wal, 64)
+        self.assertGreaterEqual(reads.count(wal.name), 2, "журнал перечитан")
+        self.assertEqual(staged.with_name(staged.name + "-wal").read_bytes(), wal.read_bytes())
+        self.assertEqual(staged.read_bytes(), self.src.read_bytes())
+
+    def test_c_db_rewritten_same_size_is_reread(self):
+        """Перезапись базы того же размера и времени во время копии — копия перечитана и совпадает с файлом."""
+        staged, reads = self.stage_with_rewrite(self.src, 2048)
+        self.assertGreaterEqual(reads.count(self.src.name), 2, "база перечитана")
+        self.assertEqual(staged.read_bytes(), self.src.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

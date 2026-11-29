@@ -21,6 +21,7 @@
 Настоящая папка данных не меняется ни при каких условиях: в неё ничего не пишется.
 Модуль не импортирует paths.py (у его импорта побочные эффекты), только storage, runinfo и hypstore.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -211,6 +212,18 @@ def _read_stable(path, attempts=5):
     raise SandboxError("база записей меняется во время копирования: закройте программу и повторите")
 
 
+def _same_bytes(path, data):
+    """Содержимое файла сейчас совпадает с прочитанным раньше (SHA-256, чтение по частям)."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    except FileNotFoundError:
+        return False
+    return h.digest() == hashlib.sha256(data).digest()
+
+
 def stage_database(src_db, staging, attempts=5):
     """Побайтная копия базы и журнала -wal в staging; источник только читается.
 
@@ -220,12 +233,14 @@ def stage_database(src_db, staging, attempts=5):
     for _ in range(attempts):
         db_bytes, db_state = _read_stable(src_db)
         wal_bytes, wal_state = _read_stable(wal) if wal.is_file() else (None, None)
-        # журнал, появившийся после проверки (wal_state is None), — тоже повод перечитать (T273-3).
-        # Сверка размера и времени: дописанный кадр журнала может не сдвинуть время изменения (CI на
-        # Windows, 29.11.2026), но всегда меняет размер -wal.
-        if _file_state(src_db) == db_state and \
+        # Перечитать, если за время чтения что-то изменилось: журнал появился после проверки (T273-3); у базы или
+        # -wal другой размер или время; или другое содержимое при том же размере и времени. Дописанный кадр
+        # журнала может не сдвинуть время изменения (CI на Windows, 29.11.2026), а после checkpoint SQLite пишет
+        # -wal с начала поверх старых кадров — размер тот же. Поэтому оба файла сверяются ещё и по SHA-256
+        # (повторное чтение; база записей невелика, а копия всё равно читает её целиком).
+        if _file_state(src_db) == db_state and _same_bytes(src_db, db_bytes) and \
                 (not wal.exists() if wal_state is None else
-                 (wal.is_file() and _file_state(wal) == wal_state)):
+                 (wal.is_file() and _file_state(wal) == wal_state and _same_bytes(wal, wal_bytes))):
             break
     else:
         raise SandboxError("база записей меняется во время копирования: закройте программу и повторите")
