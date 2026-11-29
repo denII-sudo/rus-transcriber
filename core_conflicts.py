@@ -1056,7 +1056,7 @@ def backup_store(destination):
 def inspect_backup(backup_path):
     """Прочитать резервную копию только для чтения: корни, пользователи, число записей, повреждённые копии."""
     import storage
-    store = storage.open_store_readonly(str(backup_path))
+    store = storage.open_store_readonly(str(backup_path), allow_removable=True)
     try:
         roots = [dict(row) for row in store.db.execute(
             "SELECT root_id, path, requires_remap FROM allowed_roots ORDER BY path")]

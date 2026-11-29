@@ -557,7 +557,8 @@ finally:
         for where, patcher in (
                 ("validate_copy", mock.patch("storage.validate_copy", side_effect=fail_with_service_files)),
                 ("release", mock.patch("storage._release_wal_files", side_effect=OSError("injected"))),
-                ("link", mock.patch("storage.os.link", side_effect=OSError("injected")))):
+                ("publish", mock.patch("storage.os.rename" if os.name == "nt" else "storage.os.link",
+                                       side_effect=OSError("injected")))):
             with self.subTest(where=where):
                 with patcher, self.assertRaises((storage.StorageError, OSError)):
                     self.store.backup(target)

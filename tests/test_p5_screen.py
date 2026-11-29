@@ -208,6 +208,29 @@ class P5ServiceTests(unittest.TestCase):
         finally:
             copy.close()
 
+    @unittest.skipUnless(os.name == "nt", "публикация без жёсткой ссылки проверяется в Windows")
+    def test_backup_windows_does_not_require_hard_links(self):
+        destination = self.base / "backup.sqlite3"
+        with mock.patch.object(storage.os, "link", side_effect=AssertionError("hard link used")):
+            report = core.backup_store(destination)
+        self.assertEqual(report["report"]["integrity"], "ok")
+        self.assertTrue(destination.is_file())
+
+    @unittest.skipUnless(os.name == "nt", "переименование без замены проверяется в Windows")
+    def test_backup_does_not_replace_file_created_during_validation(self):
+        destination = self.base / "backup.sqlite3"
+        validate = storage.validate_copy
+
+        def competing_file(*args, **kwargs):
+            result = validate(*args, **kwargs)
+            destination.write_bytes(b"other")
+            return result
+
+        with mock.patch.object(storage, "validate_copy", side_effect=competing_file):
+            with self.assertRaises(FileExistsError):
+                core.backup_store(destination)
+        self.assertEqual(destination.read_bytes(), b"other")
+
     def test_restore_wizard_round_trip(self):
         ident, root_id, _ = self.make_recording()
         binding = recordings.document_binding(self.store, ident)
