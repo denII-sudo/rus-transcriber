@@ -92,7 +92,7 @@ class TestSigns(unittest.TestCase):
     def test_o276_1_sync_roots_carry_account_from_key_name(self):
         # О276-1: имя ключа «провайдер!SID!учётная запись» — учётная запись после второго «!»; без неё — None
         import winreg
-        names = ["OneDrive!S-1-5-21-1!Personal", "OneDrive!S-1-5-21-1!Business1", "Odd!S-1-5-21-1"]
+        names = ["OneDrive!S-1-5-21-1!Personal|" + "a" * 32, "OneDrive!S-1-5-21-1!Business1", "Odd!S-1-5-21-1"]
         values = {name: [("S-1-5-21-1", f"C:\\R\\{i}", 1)] for i, name in enumerate(names)}
 
         class Key:
@@ -114,7 +114,7 @@ class TestSigns(unittest.TestCase):
                 mock.patch.object(winreg, "OpenKey", lambda hive, path: Key(path.split("\\")[-2])), \
                 mock.patch.object(winreg, "EnumValue", enum_value):
             got = cloudpaths._sync_roots()
-        self.assertEqual(got, [("OneDrive", "C:\\R\\0", "Personal"), ("OneDrive", "C:\\R\\1", "Business1"),
+        self.assertEqual(got, [("OneDrive", "C:\\R\\0", "Personal|" + "a" * 32), ("OneDrive", "C:\\R\\1", "Business1"),
                                ("облако", "C:\\R\\2", None)])
 
     def test_cloud_files_tag_on_a_parent(self):

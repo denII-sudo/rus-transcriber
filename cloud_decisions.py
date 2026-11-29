@@ -22,6 +22,7 @@ SyncRootManager (cloudpaths, `account`); в ключе ответа она хр�
 """
 import hashlib
 import os
+import re
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -80,13 +81,19 @@ def client_key(client, account):
 
 
 def client_label(client, account):
-    """Как назвать облако человеку: клиент и учётная запись (OneDrive — личная или рабочая, у других — без номера)."""
-    acc = (account or "").strip()
+    """Как назвать облако человеку: клиент и учётная запись (OneDrive — личная или рабочая, у других — без номера).
+
+    В реестре учётная запись OneDrive идёт с идентификатором корня: «Personal|<32 hex>», «Business1|<32 hex>». В
+    подпись (вопрос — окно, экран, ответ ИИ-агенту; колонка client в базе) идёт только слот до «|», рабочий — лишь
+    в виде BusinessN; идентификатор остаётся только в хэше ключа (О276-5)."""
+    slot = (account or "").split("|")[0].strip()
     if client == "OneDrive":
-        if acc.casefold() == "personal":
+        if slot.casefold() == "personal":
             return "OneDrive (личная учётная запись)"
-        if acc.casefold().startswith("business"):
-            return f"OneDrive (рабочая учётная запись {acc}, с её библиотеками SharePoint)"
+        if re.fullmatch(r"business\d{1,3}", slot, re.IGNORECASE):
+            return f"OneDrive (рабочая учётная запись {slot})"
+        if slot.casefold().startswith("business"):
+            return "OneDrive (рабочая учётная запись)"
     return f"{client} (только эта учётная запись)"
 
 

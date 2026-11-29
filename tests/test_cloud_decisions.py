@@ -8,6 +8,7 @@ import asyncio
 import atexit
 import io
 import json
+import re
 import os
 import shutil
 import sqlite3
@@ -353,6 +354,39 @@ class GateTests(Base):
                            "Яндекс Диск (только эта учётная запись)")])
         self.assertNotIn("1234567890", str(tuple(rows[0])))
         self.assertEqual(cloud_decisions.client_label("OneDrive", "Personal"), "OneDrive (личная учётная запись)")
+
+    def test_o276_5_real_key_form_keeps_root_id_out_of_label_and_store(self):
+        # О276-5: настоящее имя ключа — «OneDrive!SID!Personal|<32 hex>»: подпись по слоту, идентификатора нет ни в
+        # вопросе (окно, экран, ответ ИИ-агенту), ни в колонке client; различение — по полному имени (хэш)
+        hex_id = re.compile(r"[0-9a-fA-F]{32}")
+        personal = dict(CLOUD, account="Personal|0123456789abcdef0123456789ABCDEF")
+        work = dict(CLOUD, account="Business1|fedcba9876543210fedcba9876543210")
+        odd = dict(CLOUD, account="Business|1234567890")
+        store = self.store()
+        cases = ((self.cloud_a, personal, PERSONAL), (self.cloud_b, work, "OneDrive (рабочая учётная запись Business1)"),
+                 (self.other, odd, "OneDrive (рабочая учётная запись)"))
+        with classify_as({folder: info for folder, info, _label in cases}):
+            for folder, info, label in cases:
+                with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                    cloud_decisions.require(store, folder / "rec.wav")
+                question = caught.exception.question
+                self.assertEqual(question["client"], label)
+                self.assertIn("для всех папок " + label, question["text"])
+                shown = json.dumps({k: question[k] for k in ("text", "client", "scopes", "folder", "folder_path")},
+                                   ensure_ascii=False)            # то, что уходит из core.cloud_question
+                self.assertIsNone(hex_id.search(shown))
+                self.assertNotIn("|", question["client"])
+                self.assertNotIn("1234567890", shown)
+                cloud_decisions.require(store, folder / "rec.wav", self.ans("client", "screen", folder))
+        rows = store.db.execute("SELECT key, client FROM cloud_decisions ORDER BY rowid").fetchall()
+        self.assertEqual([r[1] for r in rows], [label for _f, _i, label in cases])
+        self.assertEqual(len({r[0] for r in rows}), 3)
+        for key, client in rows:
+            self.assertIsNone(hex_id.search(client))
+            self.assertNotIn("|", key + client)
+        # тот же слот с другим идентификатором корня — другой ключ: ответ на него не переходит
+        self.assertNotEqual(cloud_decisions.client_key("OneDrive", "Personal|" + "a" * 32),
+                            cloud_decisions.client_key("OneDrive", "Personal|" + "b" * 32))
 
     def test_o276_2_name_basis_offers_only_folder(self):
         # О276-2: папка «похожа на облачную по имени» — «для всех папок» не предлагается, даже если учётная запись задана
