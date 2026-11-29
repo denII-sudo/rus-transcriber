@@ -575,6 +575,31 @@ class LiveReaderUpperLevel(unittest.TestCase):
         with mock.patch.object(storage, "_connect_live_readonly", lambda path: Proxy(real(path))):
             self.assertEqual(storage.validate_copy(self.db, live=True)["integrity"], "ok")
 
+    def test_live_validation_closes_connection_when_snapshot_fails(self):
+        """T279-2: отказ при открытии снимка не оставляет соединение открытым."""
+        closed = []
+
+        class Failing:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args):
+                if sql == "BEGIN":
+                    raise sqlite3.OperationalError("synthetic")
+                return self._inner.execute(sql, *args)
+
+            def close(self):
+                closed.append(True)
+                self._inner.close()
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+        real = storage._connect_live_readonly
+        with mock.patch.object(storage, "_connect_live_readonly", lambda path: Failing(real(path))):
+            with self.assertRaises(storage.StorageError):
+                storage.validate_copy(self.db, live=True)
+        self.assertEqual(closed, [True])
+
 
 @unittest.skipUnless(os.name == "nt", "замена существующей базы при восстановлении пока только в Windows")
 class RestoreAfterLiveReader(unittest.TestCase):
