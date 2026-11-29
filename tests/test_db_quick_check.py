@@ -144,6 +144,22 @@ class QuickCheckTests(unittest.TestCase):
         with self.assertRaises(dbguard.Damaged):
             recordings.open_store()
 
+    def test_self_check_of_a_busy_base_still_says_writes_are_refused(self):
+        """T264b-1: провал запомнен, свежая проверка не выполнена (база занята) — отказ записи не скрывается."""
+        make_store(self.main)
+        bad = {"ok": False, "messages": ["database disk image is malformed"], "seconds": 0}
+        with mock.patch.object(dbguard, "quick_check", return_value=bad):
+            with self.assertRaises(dbguard.Damaged):
+                recordings.open_store()
+        for reason in ("busy", "read"):
+            with mock.patch.object(dbguard, "quick_check",
+                                   return_value={"ok": None, "reason": reason, "messages": [], "seconds": 0}):
+                report = dbguard.self_check_report()
+            self.assertEqual((report["ok"], report["state"]), (False, "refused"), reason)
+            self.assertIn("запись в неё остановлена", report["note"])
+            self.assertIn("проверка сейчас не выполнена", report["note"])
+            self.assertNotIn("свежая проверка сейчас прошла", report["note"])
+
     def test_result_of_a_file_replaced_during_the_check_is_not_kept(self):
         """T264-5: файл заменили посреди проверки — итог старого файла не привязывается к новому."""
         make_store(self.main)

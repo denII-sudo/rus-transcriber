@@ -47,6 +47,12 @@ REFUSED_TEXT = ("Раньше в этом процессе база записе
                 "перезапуска программы; свежая проверка сейчас прошла. Перезапустите программу: база будет проверена "
                 "заново. Если и тогда проверка не пройдёт — восстановите базу из резерва командой python rt.py "
                 "db-restore РЕЗЕРВ.sqlite3 или попросите помощи.")
+# T264b-1: тот же запрет, когда свежая проверка не выполнена (база занята или не прочиталась)
+REFUSED_UNCHECKED_TEXT = ("Раньше в этом процессе база записей не прошла проверку целостности, и запись в неё "
+                          "остановлена до перезапуска программы; свежая проверка сейчас не выполнена (база занята "
+                          "или не прочиталась). Перезапустите программу: база будет проверена заново. Если и тогда "
+                          "проверка не пройдёт — восстановите базу из резерва командой python rt.py db-restore "
+                          "РЕЗЕРВ.sqlite3 или попросите помощи.")
 
 
 class Damaged(storage.StorageError):
@@ -223,9 +229,15 @@ def self_check_report():
         known = _RESULTS.get(key) if key is not None else None
         if result["ok"] is False and key is not None:   # T264-3: провал виден не только в отчёте — запись тоже стоит
             _RESULTS[key] = {**result, "checked_at": datetime.now(timezone.utc).isoformat()}
-    if result["ok"] is True and known is not None and known["ok"] is False:
-        # T264-1: свежая проверка прошла, но запрет записи этого процесса остаётся до перезапуска — не «всё в порядке»
-        return {"ok": False, "state": "refused", "seconds": result["seconds"], "note": REFUSED_TEXT}
+    if known is None and key is None:             # файл не открылся: запрет мог запомниться по прежнему ключу
+        current = _key(path)
+        with _LOCK:
+            known = _RESULTS.get(current) if current is not None else None
+    if result["ok"] is not False and known is not None and known["ok"] is False:
+        # T264-1, T264b-1: свежая проверка прошла или не выполнена, но запрет записи этого процесса остаётся до
+        # перезапуска — не «всё в порядке» и не «просто занята»
+        return {"ok": False, "state": "refused", "seconds": result["seconds"],
+                "note": REFUSED_TEXT if result["ok"] else REFUSED_UNCHECKED_TEXT}
     if result["ok"] is None and result.get("reason") == "busy":
         return {"ok": True, "state": "not_checked", "seconds": result["seconds"],
                 "note": "база занята — проверка не выполнена, повторите позже"}
