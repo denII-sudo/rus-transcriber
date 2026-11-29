@@ -136,6 +136,9 @@ FAILURES = {
                     "тронуты и не удаляются; нужна помощь",
     "move": "копии прежней базы не удалось перенести в отдельную подпапку: файл занят другой программой. Ничего не "
             "удалено, новые копии пока не делаются; перенос повторится при следующем запуске",
+    "set_aside": "изменившуюся копию не удалось отложить: папка suspect — не обычная папка внутри папки резервов "
+                 "(ссылка) или файл копии изменился прямо перед переносом. Ничего не перенесено и не удалено; нужна "
+                 "помощь",
     "error": "неожиданный сбой авторезерва",
 }
 FUTURE_MARGIN = timedelta(hours=1)                # запись позже «сейчас» больше чем на это — часы были сбиты
@@ -520,7 +523,8 @@ def deletions_paused(manifest):
     """T294-4: перенос копии прежней базы не подтвердился (unconfirmed) — пока её не вернут, в этой папке ничего не
     удаляется: ни ротация, ни прежние копии .replaced-*, ни промежуточные отложенные, ни вторые имена. Так строка
     человеку «программа эту копию не удаляла и не удаляет другие резервы» остаётся правдой."""
-    return any(entry.get("unconfirmed") for entry in (manifest or {}).get("previous") or [])
+    return any(entry.get("unconfirmed") for entry in (manifest or {}).get("previous") or []) or \
+        bool((manifest or {}).get("unconfirmed_asides"))      # T294-13
 
 
 def retire_copies(folder, manifest):
@@ -619,6 +623,34 @@ def _confirm_retired(folder, manifest):
     return changed
 
 
+def _confirm_asides(folder, manifest):
+    """T294-13: прежнюю копию после прерванной замены вернули (обычный файл, размер и SHA-256 как в описи) — она снова
+    учтена: копией под вторым именем (keep) или в ожидании удаления. -> изменилась ли опись."""
+    changed = False
+    for item in list(manifest.get("unconfirmed_asides") or []):
+        if ASIDE_RE.match(str(item.get("name"))) and _matches(folder.path / item["name"], item):
+            if item.get("keep"):
+                manifest["copies"].append({**item["kept"], "name": item["name"]})
+            else:
+                known = _store_id(item.get("kept"))
+                manifest.setdefault("aside_pending", []).append(
+                    {"name": item["name"], "size": item["size"], "sha256": item["sha256"],
+                     **({"store_id": known} if known else {})})
+            manifest["unconfirmed_asides"].remove(item)
+            changed = True
+    return changed
+
+
+def unconfirmed_aside_line(manifest, where="Автоматический резерв базы"):
+    """T294-13: строка человеку о прежней копии, не подтвердившейся после прерванной замены, — или None."""
+    days = sorted({str(item.get("workday")) for item in (manifest or {}).get("unconfirmed_asides") or []})
+    if not days:
+        return None
+    return (f"{where}: прежней копии за {', '.join(days)} после прерванной замены нет на месте или она не совпала с "
+            "описью. Программа эту копию не удаляла и, пока её не вернут на место, не удаляет в этой папке и другие "
+            "резервы (они могут превысить предел); проверьте папку резервов — нужна помощь.")
+
+
 def unconfirmed_line(manifest, where="Автоматический резерв базы", folder=None):
     """Строка человеку: перенос копий прежней базы не подтвердился (нет на месте, не та) — или None. folder — сказать
     и о файле под именем такой копии, лежащем в папке резервов вне описи (G-2): программа его не трогает."""
@@ -646,6 +678,7 @@ def stray_asides_line(folder, manifest):
     known = {entry["name"] for entry in manifest.get("copies") or []} | \
         {entry["name"] for entry in manifest.get("aside_pending") or []} | \
         {entry["name"] for entry in manifest.get("previous") or []} | \
+        {entry["name"] for entry in manifest.get("unconfirmed_asides") or []} | \
         {(entry.get("replacing") or {}).get("aside") for entry in manifest.get("copies") or []}
     try:
         count = sum(1 for item in folder.path.iterdir() if ASIDE_RE.match(item.name) and item.name not in known)
@@ -706,6 +739,14 @@ def recover(folder, manifest, now=None):
                     manifest.setdefault("aside_pending", []).append(
                         {"name": replacing["aside"], "size": entry["size"], "sha256": entry["sha256"],
                          **({"store_id": known} if known else {})})
+                elif replacing.get("keep") or os.path.lexists(aside):
+                    # T294-13: прежней копии нет, она не та или ссылка — не снимать молча: неподтверждённая (строка
+                    # человеку, удаления в папке остановлены, пока её не вернут). Исключение: она шла под удаление
+                    # (не keep) и файла нет — удалять больше нечего, ждать возврата незачем.
+                    kept = {key: value for key, value in entry.items() if key != "replacing"}
+                    manifest.setdefault("unconfirmed_asides", []).append(
+                        {"name": replacing["aside"], "size": entry["size"], "sha256": entry["sha256"],
+                         "workday": entry["workday"], "keep": bool(replacing.get("keep")), "kept": kept})
                 folder.save_manifest(manifest)
             elif not os.path.lexists(target) and _matches(aside, entry):
                 os.rename(aside, target)          # вернуть прежнюю копию под её имя
@@ -747,6 +788,7 @@ def recover(folder, manifest, now=None):
         # T269c-4: копию другого размера откладывает set_aside_resized — после чтения базы и сверки store_id (T294-8)
     changed = _return_missing(folder, manifest) or changed
     changed = _confirm_retired(folder, manifest) or changed
+    changed = _confirm_asides(folder, manifest) or changed
     for entry in list(manifest["suspect"]):     # O-4: сбой между удалением промежуточной отложенной и описью
         if entry.get("deleting"):
             if (folder.suspect_path / entry["name"]).exists():
@@ -888,9 +930,10 @@ def choose_victim(manifest):
 def _set_aside_changed(folder, manifest):
     """T266-2: сверить SHA-256 всех копий описи. Изменившиеся — в auto/suspect (не удаляются), из описи копий — в
     отложенные. -> были ли такие."""
-    changed = [entry for entry in manifest["copies"] if _sha256(folder.path / entry["name"]) != entry["sha256"]]
-    for entry in changed:
-        _set_aside_one(folder, manifest, entry)
+    observed = [(entry, _sha256(folder.path / entry["name"])) for entry in manifest["copies"]]
+    changed = [(entry, digest) for entry, digest in observed if digest != entry["sha256"]]
+    for entry, digest in changed:
+        _set_aside_one(folder, manifest, entry, digest)
     return bool(changed)
 
 
@@ -903,17 +946,42 @@ def set_aside_resized(folder, manifest):
         target = folder.path / entry["name"]
         if not entry.get("pending") and target.is_file() and not _is_link(target) and \
                 target.stat().st_size != entry["size"]:
-            resized.append(entry)
-    for entry in resized:
-        _set_aside_one(folder, manifest, entry)
+            resized.append((entry, _sha256(target)))
+    for entry, observed in resized:
+        _set_aside_one(folder, manifest, entry, observed)
     return bool(resized)
 
 
-def _set_aside_one(folder, manifest, entry):
+def _safe_suspect(folder):
+    """T294-12: папка suspect — обычная папка прямо в папке резервов (не ссылка, не junction, realpath — внутри)."""
+    try:
+        return not _is_link(folder.path) and not _is_link(folder.suspect_path) and folder.suspect_path.is_dir() and \
+            os.path.normcase(os.path.realpath(folder.suspect_path)) == \
+            os.path.normcase(os.path.join(os.path.realpath(folder.path), folder.suspect_path.name))
+    except OSError:
+        return False
+
+
+def _set_aside_one(folder, manifest, entry, observed):
+    """Отложить изменившуюся копию в suspect. observed — SHA-256 файла, по которому решено отложить. T294-12: папка
+    назначения проверяется (_safe_suspect), файл — ещё раз прямо перед переносом (обычный, не ссылка, тот же
+    SHA-256); сомнение — Failure("set_aside"), ничего не перенесено. Гонку это не закрывает полностью: между
+    последней проверкой и os.rename окно остаётся, оно сужено до одной проверки."""
+    source = folder.path / entry["name"]
     folder.suspect_path.mkdir(exist_ok=True)
+    if not _safe_suspect(folder):
+        raise Failure("set_aside")
     entry["setting_aside"] = f"state-{entry['workday']}-{uuid.uuid4().hex[:8]}.sqlite3"
     folder.save_manifest(manifest)                # T266b-4: намерение — в описи до переноса
-    os.rename(folder.path / entry["name"], folder.suspect_path / entry["setting_aside"])
+    try:
+        ready = _safe_suspect(folder) and source.is_file() and not _is_link(source) and _sha256(source) == observed
+    except OSError:
+        ready = False
+    if not ready:
+        entry.pop("setting_aside")
+        folder.save_manifest(manifest)
+        raise Failure("set_aside")
+    os.rename(source, folder.suspect_path / entry["setting_aside"])
     _finish_setting_aside(folder, manifest, entry)
 
 
@@ -1277,7 +1345,7 @@ def _publish(folder, manifest, staged, entry):
     folder.save_manifest(manifest)
 
 
-def _replace(folder, manifest, previous, staged, entry):
+def _replace(folder, manifest, previous, staged, entry, base_of=None):
     """Замена копии того же рабочего дня (9.3): прежняя → .replaced-<hex>, новая → имя дня, опись, прежняя удаляется.
     Сбой между шагами: прежняя копия лежит под .replaced-* и в описи действующая, recover доведёт или вернёт.
     Прежняя не удаляется, а остаётся копией под вторым именем, если она опора или копия без повреждённых правок, а в
@@ -1318,7 +1386,7 @@ def _replace(folder, manifest, previous, staged, entry):
         {"name": aside, "size": previous["size"], "sha256": previous["sha256"],
          **({"store_id": store_id} if store_id else {})})
     folder.save_manifest(manifest)
-    if not _delete_asides(folder, manifest, store_id):
+    if not _delete_asides(folder, manifest, store_id, base_of):   # O294-2: на другом диске файлы баз не открываются
         raise Failure("delete")
 
 
@@ -1478,8 +1546,8 @@ def status_view(path=None, now=None, tz=None):
     except (OSError, ValueError, ManifestError):
         known = None
     gone = missing_line(known)
-    lines.extend(line for line in (gone, unconfirmed_line(known, folder=folder), previous_line(folder, known),
-                                   stray_asides_line(folder, known)) if line)
+    lines.extend(line for line in (gone, unconfirmed_line(known, folder=folder), unconfirmed_aside_line(known),
+                                   previous_line(folder, known), stray_asides_line(folder, known)) if line)
     if known is not None and _repeated_losses(_suspects_since_clean(known)):
         lines.append("Автоматический резерв базы: потеря данных повторилась — отложенная копия меньше предыдущей "
                      "отложенной. Копии до и после каждой потери сохранены в папке подозрительных; проверьте записи и "

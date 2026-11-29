@@ -535,6 +535,105 @@ class DailyTests(unittest.TestCase):
         self.assertEqual([entry["reason"] for entry in suspect], ["changed"])
         self.assertEqual((self.folder.suspect_path / suspect[0]["name"]).read_bytes(), body)
 
+    def resized_copy(self):
+        """Одна копия, её файл стал другого размера. -> (путь, байты)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        target = self.folder.path / "state-2030-03-04.sqlite3"
+        body = target.read_bytes() + b"tail"
+        target.write_bytes(body)
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        return target, body
+
+    def test_changed_copy_is_not_set_aside_into_a_linked_suspect_folder(self):
+        """T294-12: папка suspect — ссылка или junction: изменившаяся копия туда не переносится (могла бы уйти за пределы
+        папки резервов) — неудача set_aside, файл на месте, в описи без незаконченного шага."""
+        target, body = self.resized_copy()
+        self.folder.suspect_path.mkdir()
+        real = autobackup._is_link
+        with mock.patch.object(autobackup, "_is_link", lambda path: Path(path).name == "suspect" or real(path)):
+            result = self.launch(local(date(2030, 3, 5), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "set_aside"))
+        self.assertEqual(target.read_bytes(), body)
+        self.assertEqual(list(self.folder.suspect_path.iterdir()), [])
+        self.assertFalse(any("setting_aside" in entry for entry in self.manifest()["copies"]))
+        self.assertTrue(any("не удалось отложить" in line for line in autobackup.status_view()["lines"]))
+
+    def test_copy_that_changes_right_before_the_move_is_not_set_aside(self):
+        """T294-12: файл копии изменился между решением отложить и переносом — повторная проверка прямо перед os.rename
+        его не переносит: неудача set_aside, файл на месте; следующий запуск решает заново."""
+        target, body = self.resized_copy()
+        real, calls = autobackup._safe_suspect, []
+
+        def swap(folder):
+            calls.append(1)
+            if len(calls) == 2:                   # вторая проверка папки — прямо перед повторной проверкой файла
+                target.write_bytes(body + b"more")
+            return real(folder)
+        with mock.patch.object(autobackup, "_safe_suspect", swap):
+            result = self.launch(local(date(2030, 3, 5), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "set_aside"))
+        self.assertEqual(target.read_bytes(), body + b"more")
+        self.assertEqual(list(self.folder.suspect_path.iterdir()), [])
+        result = self.launch(local(date(2030, 3, 5), 13, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "changed"))
+        self.assertEqual([(self.folder.suspect_path / entry["name"]).read_bytes()
+                          for entry in self.manifest()["suspect"]], [body + b"more"])
+
+    def interrupted_replacement(self, keep):
+        """Обрыв замены после публикации новой копии: в описи запись replacing, новая на месте. -> (запись, байты)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        manifest = self.manifest()
+        entry = manifest["copies"][0]
+        entry["replacing"] = {"aside": entry["name"] + ".replaced-" + "ab" * 16, "new": dict(entry), "keep": keep}
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        return entry, (self.folder.path / entry["name"]).read_bytes()
+
+    def test_lost_previous_copy_after_an_interrupted_replacement_is_not_silently_dropped(self):
+        """T294-13: обрыв замены, новая копия на месте, а прежней .replaced-* (которую надо было сохранить) нет — она не
+        снимается с описи молча: неподтверждённая, строка человеку, удаления остановлены; вернули — снова копия."""
+        entry, body = self.interrupted_replacement(keep=True)
+        aside = self.folder.path / entry["replacing"]["aside"]
+        self.write(local(date(2030, 3, 5), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 5), 12, 0))["state"], "added")
+        manifest = self.manifest()
+        self.assertEqual([item["name"] for item in manifest["unconfirmed_asides"]], [aside.name])
+        self.assertTrue(autobackup.deletions_paused(manifest))
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("после прерванной замены нет на месте" in line for line in lines), lines)
+        aside.write_bytes(body)                                         # вернули на место
+        self.write(local(date(2030, 3, 6), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 6), 12, 0))["state"], "added")
+        manifest = self.manifest()
+        self.assertEqual(manifest.get("unconfirmed_asides"), [])
+        self.assertIn(aside.name, [item["name"] for item in manifest["copies"]])
+        self.assertFalse(any("после прерванной замены" in line for line in autobackup.status_view()["lines"]))
+
+    def test_previous_copy_that_is_a_link_or_changed_is_unconfirmed_not_dropped(self):
+        """T294-13: прежняя .replaced-* — ссылка или изменилась: не принимается, не удаляется, не снимается молча —
+        неподтверждённая. Та, что шла под удаление и пропала, — просто снята: удалять больше нечего."""
+        entry, body = self.interrupted_replacement(keep=False)
+        aside = self.folder.path / entry["replacing"]["aside"]
+        aside.write_bytes(body + b"x")
+        real = autobackup._is_link
+        with mock.patch.object(autobackup, "_is_link", lambda path: ".replaced-" in Path(path).name or real(path)):
+            self.write(local(date(2030, 3, 5), 10, 0))
+            self.launch(local(date(2030, 3, 5), 12, 0))
+        manifest = self.manifest()
+        self.assertEqual([item["name"] for item in manifest["unconfirmed_asides"]], [aside.name])
+        self.assertEqual((aside.read_bytes(), manifest["aside_pending"]), (body + b"x", []))
+        manifest["unconfirmed_asides"] = []
+        aside.unlink()
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        entry, body = self.interrupted_replacement(keep=False)
+        self.launch(local(date(2030, 3, 6), 12, 0))
+        manifest = self.manifest()
+        self.assertEqual((manifest.get("unconfirmed_asides"), manifest["aside_pending"]), ([], []))
+        self.assertFalse(autobackup.deletions_paused(manifest))
+
     def test_link_in_place_of_the_previous_copy_is_not_moved_back(self):
         """T294-9: после обрыва замены на месте .replaced-* ссылка (содержимое как у копии) — она не возвращается под
         имя копии и не признаётся копией: шаг останавливается, ничего не перенесено; свой файл — возвращается."""
@@ -771,6 +870,37 @@ class DailyTests(unittest.TestCase):
         autobackup._prune_suspects(self.folder, manifest)
         self.assertEqual([entry["name"] for entry in manifest["suspect"]], names)
         self.assertTrue(all((self.folder.suspect_path / name).is_file() for name in names))
+
+    def test_pruning_and_second_names_wait_while_a_copy_is_unconfirmed(self):
+        """O294-1 (P5, P1): пока копия прежней базы не подтверждена, прореживание отложенных и уборка вторых имён
+        .incomplete-* ничего не удаляют."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        manifest = self.folder.load_manifest()
+        clean = manifest["copies"][0]
+        manifest["previous"] = [{**clean, "folder": "previous-abababab", "unconfirmed": True}]
+        self.folder.suspect_path.mkdir(exist_ok=True)
+        entries = []
+        for number in range(1, 4):
+            name = f"state-2030-03-0{4 + number}-{number:08x}.sqlite3"
+            target = self.folder.suspect_path / name
+            target.write_bytes(f"копия {number}".encode())
+            entries.append({"name": name, "size": target.stat().st_size, "sha256": autobackup._sha256(target),
+                            "taken_at": (datetime.fromisoformat(clean["taken_at"]) +
+                                         timedelta(hours=number)).isoformat(),
+                            "summary": {"counts": {}, "last_write": None}})
+        manifest["suspect"] = list(entries)
+        autobackup._prune_suspects(self.folder, manifest)
+        self.assertEqual(len(manifest["suspect"]), 3, "прореживание ждёт")
+        self.assertTrue(all((self.folder.suspect_path / entry["name"]).is_file() for entry in entries))
+        twin = self.folder.path / (clean["name"] + ".incomplete-" + "ef" * 16)
+        os.link(self.folder.path / clean["name"], twin)
+        autobackup.finish_deletions(self.folder, manifest, clean["summary"]["store_id"])
+        self.assertTrue(twin.exists(), "второе имя не убрано, пока удаления остановлены")
+        manifest["previous"] = []
+        autobackup.finish_deletions(self.folder, manifest, clean["summary"]["store_id"])
+        self.assertFalse(twin.exists(), "без паузы второе имя убирается")
 
     def test_crash_while_deleting_middle_suspect_is_resolved(self):
         """O-4: сбой между удалением промежуточной отложенной копии и описью — следующий запуск доводит опись;

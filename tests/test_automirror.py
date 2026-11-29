@@ -581,6 +581,67 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual([entry["reason"] for entry in suspect], ["changed"])
         self.assertEqual((self.mirror / "suspect" / suspect[0]["name"]).read_bytes(), body)
 
+    def test_nothing_is_set_aside_on_the_other_disk_without_a_source_copy(self):
+        """T294-11: в папке резервов нет исходной автокопии (сверять базу не с чем), а на другом диске копия другого
+        размера — она не переносится в suspect и ничего не удаляется: неизвестная база, строка человеку."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        copy = self.mirror / self.mirror_manifest()["copies"][0]["name"]
+        body = copy.read_bytes() + b"tail"
+        copy.write_bytes(body)
+        manifest = self.auto_manifest()
+        for entry in manifest["copies"]:
+            (self.folder.path / entry["name"]).unlink()
+        manifest["copies"] = []
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        result = self.launch(local(monday, 13, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "unknown_base"), result)
+        self.assertEqual(copy.read_bytes(), body)
+        self.assertFalse((self.mirror / "suspect").exists() and list((self.mirror / "suspect").iterdir()))
+        self.assertEqual(len(self.mirror_manifest()["copies"]), 1)
+        self.assertTrue(any("нет проверенной копии, с которой сверить" in line for line in self.lines()))
+
+    def mirror_aside(self, store_id):
+        """Прежняя копия .replaced-* на другом диске в ожидании удаления (файл — байты нынешней копии там)."""
+        theirs = self.mirror_manifest()
+        source = self.mirror / theirs["copies"][0]["name"]
+        aside = self.mirror / ("state-2030-03-03.sqlite3.replaced-" + "cd" * 16)
+        aside.write_bytes(source.read_bytes())
+        theirs["aside_pending"] = [{"name": aside.name, "size": aside.stat().st_size,
+                                    "sha256": storage._file_sha256(aside), **({"store_id": store_id} if store_id else {})}]
+        (self.mirror / "manifest.json").write_text(json.dumps(theirs), encoding="utf-8")
+        return aside
+
+    def test_replacement_on_the_other_disk_does_not_open_databases_there(self):
+        """O294-2: замена копии дня на другом диске доудаляет прежние .replaced-* без открытия SQLite там (вопрос 8):
+        запись без store_id сверяется по той же копии в auto, не нашлась — файл остаётся."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        aside = self.mirror_aside(None)
+        self.write(local(monday, 18, 0))
+        with mock.patch.object(storage, "open_snapshot_readonly", wraps=storage.open_snapshot_readonly) as opened:
+            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+        self.assertEqual(result["mirror"], "replaced", result)
+        self.assertFalse([call for call in opened.call_args_list if self.mirror in Path(call.args[0]).parents])
+        self.assertTrue(aside.exists())
+
+    def test_nothing_is_deleted_on_the_other_disk_in_a_pass_that_found_damage(self):
+        """O294-1 (P16): на другом диске нашлась копия другого размера — в этот проход прежние .replaced-* там не
+        доудаляются (как в auto при порче)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        aside = self.mirror_aside(self.auto_manifest()["copies"][0]["summary"]["store_id"])
+        copy = self.mirror / self.mirror_manifest()["copies"][0]["name"]
+        copy.write_bytes(copy.read_bytes() + b"tail")
+        result = self.launch(local(monday, 13, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "changed"), result)
+        self.assertTrue(aside.exists(), "в проходе с порчей не удалена")
+        self.assertEqual(self.launch(local(monday, 14, 0))["mirror"], "current")
+        self.assertFalse(aside.exists(), "следующий проход доудалил")
+
     def test_unconfirmed_move_on_the_other_disk_is_shown_even_if_copying_then_fails(self):
         """T294-10: на другом диске перенос копии прежней базы не подтвердился, а затем не хватило места — человек
         видит и неудачу, и то, что удаления там остановлены."""
