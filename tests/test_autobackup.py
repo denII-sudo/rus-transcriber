@@ -1236,5 +1236,217 @@ class DailyTests(unittest.TestCase):
         self.assertFalse(self.folder.path.exists())
 
 
+class AssemblyFailureTests(unittest.TestCase):
+    """Сборка по опыту выбора моделей: пропавший файл копии (M-a), смена базы (M-1), ротация раньше проверки места (K-1).
+    Сбои посреди операции на настоящей синтетической базе."""
+    setUp = DailyTests.setUp
+    write = DailyTests.write
+    launch = DailyTests.launch
+    manifest = DailyTests.manifest
+    names = DailyTests.names
+    files = DailyTests.files
+
+    START = date(2030, 3, 4)
+
+    def day(self, number, hour=12):
+        return local(self.START + timedelta(days=number), hour, 0)
+
+    def step(self, number, **extra):
+        """Запись в базу и шаг запуска за день number."""
+        self.write(self.day(number, 10))
+        return self.launch(self.day(number, 12), **extra)
+
+    def lines(self):
+        return autobackup.status_view()["lines"]
+
+    # M-a ---------------------------------------------------------------------------------------------------------------
+    def test_missing_copy_file_is_noted_and_backups_go_on(self):
+        for number in range(4):
+            self.step(number)
+        names = self.names()
+        for victim in (names[0], names[2]):                              # самая старая и средняя
+            (self.folder.path / victim).unlink()
+        before = {p.name: p.read_bytes() for p in self.folder.path.glob("state-*.sqlite3")}
+        result = self.step(4)
+        self.assertEqual(result["state"], "added", "пропавшая копия не останавливает резервы навсегда")
+        manifest = self.manifest()
+        self.assertEqual([entry["name"] for entry in manifest["missing"]], [names[0], names[2]])
+        self.assertNotIn(names[0], self.names())
+        self.assertEqual(len(manifest["copies"]), 3, "две оставшиеся и новая")
+        for name, body in before.items():                                 # остальное не тронуто
+            self.assertEqual((self.folder.path / name).read_bytes(), body)
+        text = " ".join(self.lines())
+        self.assertIn("нет на месте", text)
+        self.assertIn(manifest["missing"][0]["workday"], text, "человек видит, какой копии нет")
+        self.assertEqual(self.step(5)["state"], "added", "и дальше шаги идут")
+
+    def test_missing_copy_does_not_break_rotation(self):
+        with mock.patch.object(autobackup, "MAX_COPIES", 4):
+            for number in range(4):
+                self.step(number)
+            (self.folder.path / self.names()[1]).unlink()
+            for number in range(4, 9):
+                self.assertEqual(self.step(number)["state"], "added")
+            copies = self.manifest()["copies"]
+            self.assertLessEqual(len(copies), 4)
+            for entry in copies:
+                self.assertTrue((self.folder.path / entry["name"]).is_file())
+
+    def test_folder_in_place_of_a_copy_still_stops_without_deleting(self):
+        """Неопределённость (не пропажа, а не файл на месте копии) — по-прежнему остановка: ничего не удаляется."""
+        for number in range(3):
+            self.step(number)
+        victim = self.folder.path / self.names()[1]
+        victim.unlink()
+        victim.mkdir()
+        result = self.step(3)
+        self.assertEqual((result["state"], result["kind"]), ("failed", "manifest"))
+        self.assertEqual(len(self.names()), 3)
+        self.assertEqual(len([p for p in self.folder.path.glob("state-*.sqlite3") if p.is_file()]), 2)
+
+    # M-1 ---------------------------------------------------------------------------------------------------------------
+    def recreate_base(self):
+        """Человек потерял базу и создал новую (initialize): другой store_id."""
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self.main) + suffix).unlink(missing_ok=True)
+        dbguard._forget_all()
+        storage.initialize(self.main, initial_display_name="Новая").close()
+
+    def test_recreated_base_does_not_displace_old_copies(self):
+        for number in range(3):
+            self.step(number)
+        old = {p.name: p.read_bytes() for p in self.folder.path.glob("state-*.sqlite3")}
+        self.recreate_base()
+        for number in range(3, 24):                                      # 20 дней с новой базой
+            result = self.step(number)
+            self.assertEqual((result["state"], result["kind"]), ("failed", "other_database"), number)
+        self.assertEqual({p.name: p.read_bytes() for p in self.folder.path.glob("state-*.sqlite3")}, old,
+                         "копии прежней базы на месте и не вытеснены")
+        view = autobackup.status_view()
+        self.assertEqual(view["question"], {"kind": "new_database"})
+        self.assertTrue(any("База записей другая" in line for line in view["lines"]))
+
+    def test_continue_moves_old_copies_aside_and_copies_the_new_base(self):
+        for number in range(3):
+            self.step(number)
+        old = {p.name: p.read_bytes() for p in self.folder.path.glob("state-*.sqlite3")}
+        self.recreate_base()
+        self.assertEqual(self.step(3)["state"], "failed")
+        self.assertEqual(autobackup.answer("new_database", path=self.main), {"answered": "new_database"})
+        self.assertIsNone(autobackup.status_view()["question"])
+        previous = sorted(p.name for p in self.folder.previous_path.iterdir())
+        self.assertEqual(len(previous), 3)
+        self.assertEqual(sorted(p.read_bytes() for p in self.folder.previous_path.iterdir()), sorted(old.values()))
+        self.assertEqual(self.names(), [])
+        with mock.patch.object(autobackup, "MAX_COPIES", 4):
+            for number in range(4, 16):                                  # новая база растёт и ротируется
+                self.assertIn(self.step(number)["state"], ("added", "replaced"), number)
+            self.assertLessEqual(len(self.names()), 4)
+        self.assertEqual(sorted(p.name for p in self.folder.previous_path.iterdir()), previous,
+                         "ротация новой базы не трогает копии прежней")
+        self.assertTrue(any("прежней базы" in line for line in self.lines()))
+        self.assertNotIn("last_failure", self.folder.load_status())
+
+    def test_crash_while_moving_old_copies_is_finished_by_next_launch(self):
+        for number in range(3):
+            self.step(number)
+        self.recreate_base()
+        self.assertEqual(self.step(3)["state"], "failed")
+
+        class Crash(BaseException):
+            pass
+        real, calls = os.rename, []
+
+        def rename(src, dst):
+            calls.append(1)
+            if len(calls) == 2:
+                raise Crash
+            return real(src, dst)
+        with mock.patch.object(autobackup.os, "rename", side_effect=rename), self.assertRaises(Crash):
+            autobackup.answer("new_database", path=self.main)
+        self.assertEqual(len(list(self.folder.previous_path.iterdir())), 1, "перенесена одна, остальные ждут")
+        self.assertEqual(self.step(4)["state"], "added")
+        self.assertEqual(len(list(self.folder.previous_path.iterdir())), 3)
+        self.assertEqual(len(self.names()), 1)
+        self.assertTrue(all("from" not in entry for entry in self.manifest()["previous"]))
+
+    def test_restored_base_keeps_the_same_identity(self):
+        """Восстановление из копии — та же база (store_id копии тот же): вопроса о новой базе нет."""
+        self.step(0)
+        self.step(1)
+        self.assertEqual(self.manifest()["store_id"], autobackup._store_id(self.main))
+        DailyTests.restore(self, self.folder.path / "state-2030-03-04.sqlite3")
+        result = self.launch(self.day(3, 9))
+        self.assertNotEqual(result.get("kind"), "other_database")
+
+    def test_manifest_without_store_id_adopts_the_current_one(self):
+        self.step(0)
+        manifest = self.manifest()
+        manifest.pop("store_id")
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertEqual(self.step(1)["state"], "added")
+        self.assertEqual(self.manifest()["store_id"], autobackup._store_id(self.main))
+
+    # K-1 ---------------------------------------------------------------------------------------------------------------
+    def failing_unlink_once(self):
+        """Path.unlink отказывает один раз для копии в auto (файл держит антивирус)."""
+        real, done = Path.unlink, []
+        auto = self.folder.path
+
+        def unlink(path, *args, **kwargs):
+            if path.name.startswith("state-") and path.name.endswith(".sqlite3") and path.parent == auto and not done:
+                done.append(path.name)
+                raise PermissionError("held by an antivirus")
+            return real(path, *args, **kwargs)
+        return mock.patch.object(Path, "unlink", unlink), done
+
+    def test_failed_deletion_is_repeated_at_next_launch_without_new_data(self):
+        with mock.patch.object(autobackup, "MAX_COPIES", 4):
+            for number in range(4):
+                self.step(number)
+            patch, done = self.failing_unlink_once()
+            with patch:
+                result = self.step(4)
+            self.assertEqual((result["state"], result["kind"]), ("failed", "delete"))
+            self.assertEqual(len(self.names()), 5, "удаление сорвалось: копий больше предела")
+            result = self.launch(self.day(5, 9))                           # новых записей нет
+            self.assertEqual(result["state"], "unchanged")
+            self.assertEqual(len(self.names()), 4, "повтор ротации — при запуске, а не после новой публикации")
+            self.assertEqual(len(list(self.folder.path.glob("state-*.sqlite3"))), 4)
+            self.assertNotIn("last_failure", self.folder.load_status(), "повтор удался — неудача снята")
+
+    def test_changed_copy_found_by_the_early_rotation_is_not_hidden(self):
+        with mock.patch.object(autobackup, "MAX_COPIES", 4):
+            for number in range(4):
+                self.step(number)
+            patch, done = self.failing_unlink_once()
+            with patch:
+                self.step(4)
+            target = self.folder.path / self.names()[2]
+            body = bytearray(target.read_bytes())
+            body[-1] ^= 0xFF
+            target.write_bytes(bytes(body))
+            result = self.launch(self.day(5, 9))
+            self.assertEqual((result["state"], result["kind"]), ("failed", "changed"))
+            self.assertEqual(self.folder.load_status()["last_failure"]["kind"], "changed")
+            self.assertEqual(len(list(self.folder.suspect_path.iterdir())), 1, "изменившаяся копия отложена")
+
+    def test_failed_deletion_is_repeated_before_the_space_check(self):
+        with mock.patch.object(autobackup, "MAX_COPIES", 4):
+            for number in range(4):
+                self.step(number)
+            patch, done = self.failing_unlink_once()
+            with patch:
+                self.step(4)
+            self.write(self.day(5, 10))
+            tight = shutil._ntuple_diskusage(10, 10, 0)
+            with mock.patch.object(shutil, "disk_usage", return_value=tight):
+                result = self.launch(self.day(5, 12))
+            self.assertEqual((result["state"], result["kind"]), ("failed", "space"))
+            self.assertEqual(len(self.names()), 4, "ротация прошла раньше проверки места")
+            self.assertEqual(len(list(self.folder.path.glob("state-*.sqlite3"))), 4)
+            self.assertEqual(self.launch(self.day(5, 13))["state"], "added", "место освободилось — копия снята")
+
+
 if __name__ == "__main__":
     unittest.main()
