@@ -212,16 +212,21 @@ def _read_stable(path, attempts=5):
     raise SandboxError("база записей меняется во время копирования: закройте программу и повторите")
 
 
-def _same_bytes(path, data):
-    """Содержимое файла сейчас совпадает с прочитанным раньше (SHA-256, чтение по частям)."""
+def _sha_file(path):
+    """SHA-256 файла (чтение по частям); None — файла нет."""
     h = hashlib.sha256()
     try:
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h.update(chunk)
     except FileNotFoundError:
-        return False
-    return h.digest() == hashlib.sha256(data).digest()
+        return None
+    return h.digest()
+
+
+def _same_bytes(path, data):
+    """Содержимое файла сейчас совпадает с прочитанным раньше."""
+    return _sha_file(path) == hashlib.sha256(data).digest()
 
 
 def stage_database(src_db, staging, attempts=5):
@@ -418,6 +423,11 @@ def _open_source_immutable(storage, path):
     return storage._readonly_store(storage._connect(path, "ro&immutable=1"))
 
 
+def _source_unchanged(src_db, before):
+    """Рядом с базой нет -wal/-shm, и её размер, время и SHA-256 те же, что до копирования."""
+    return not _side_files(src_db) and _file_state(src_db) == before[0] and _sha_file(src_db) == before[1]
+
+
 def copy_database(src_db, dest, staging):
     """Неактивная резервная копия базы записей в песочницу. -> (отчёт проверки копии, способ).
 
@@ -433,7 +443,10 @@ def copy_database(src_db, dest, staging):
     mode=ro, журнал читается, основной файл и -wal не меняются), без открытия на запись."""
     storage = _import_repo_module("storage")
     if not _side_files(src_db):
-        before = _file_state(src_db)
+        # Снимок принимается, только если база за время копирования не изменилась ни по служебным файлам, ни по
+        # размеру и времени, ни по содержимому: запись, перенос из -wal и закрытие могут оставить прежние размер
+        # и время (T273b-1), поэтому база сверяется ещё и по SHA-256 до и после.
+        before = (_file_state(src_db), _sha_file(src_db))
         report = None
         try:
             store = _open_source_immutable(storage, src_db)
@@ -442,9 +455,9 @@ def copy_database(src_db, dest, staging):
             finally:
                 store.close()
         except sqlite3.DatabaseError:
-            if not _side_files(src_db) and _file_state(src_db) == before:
+            if _source_unchanged(src_db, before):
                 raise                    # база не менялась: ошибка настоящая
-        if report is not None and not _side_files(src_db) and _file_state(src_db) == before:
+        if report is not None and _source_unchanged(src_db, before):
             return report, "readonly"
         dest.unlink(missing_ok=True)     # снимок мог оказаться несогласованным: делаем заново
     staged = stage_database(src_db, staging)

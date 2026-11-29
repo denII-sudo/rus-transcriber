@@ -283,6 +283,30 @@ class CopyRacesTest(unittest.TestCase):
         self.assertEqual(staged.with_name(staged.name + "-wal").read_bytes(), wal.read_bytes())
         self.assertEqual(staged.read_bytes(), self.src.read_bytes())
 
+    def test_c_db_rewritten_same_size_during_immutable_copy_is_redone(self):
+        """T273b-1: во время копии immutable базу переписали с прежними размером и временем (запись, перенос из
+        -wal, закрытие) — снимок не принимается, копия делается заново побайтно и совпадает с текущей базой."""
+        real_open = lab_sandbox._open_source_immutable
+
+        def open_then_rewrite(storage, path):
+            store = real_open(storage, path)
+            st = self.src.stat()
+            with open(self.src, "r+b") as f:       # application_id в заголовке: другие байты, база цела
+                f.seek(68)
+                f.write((0x4C414231).to_bytes(4, "big"))
+            os.utime(self.src, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertEqual((self.src.stat().st_size, self.src.stat().st_mtime_ns), (st.st_size, st.st_mtime_ns))
+            return store
+        with mock.patch.object(lab_sandbox, "_open_source_immutable", open_then_rewrite):
+            _, method = lab_sandbox.copy_database(self.src, self.dest, self.staging)
+        self.assertEqual(method, "bytes", "снимок с изменившимся содержимым не принят")
+        self.assertFalse(self.staging.exists())
+        store = self.storage.open_snapshot_readonly(self.dest)
+        try:
+            self.assertEqual(store.db.execute("PRAGMA application_id").fetchone()[0], 0x4C414231)
+        finally:
+            store.close()
+
     def test_c_db_rewritten_same_size_is_reread(self):
         """Перезапись базы того же размера и времени во время копии — копия перечитана и совпадает с файлом."""
         staged, reads = self.stage_with_rewrite(self.src, 2048)
