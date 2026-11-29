@@ -6,6 +6,8 @@ import math
 import os
 import re
 import sqlite3
+import sys
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -642,7 +644,7 @@ def initialize(path, *, initial_display_name=None):
     return open_store(path)
 
 
-def _release_wal_files(path):
+def _release_wal_files(path, *, allow_removable=False):
     """Убрать служебные -wal/-shm временного имени до публикации файла.
 
     validate_copy обычно не оставляет служебных файлов (см. _connect_readonly), но страхуемся:
@@ -651,7 +653,7 @@ def _release_wal_files(path):
     журнал в файл и удаляет их; журнал SQLite открывает только при первом обращении к базе,
     поэтому нужно одно чтение.
     """
-    db = _connect(path, "rw")
+    db = _connect(path, "rw", allow_removable=allow_removable)
     try:
         db.execute("SELECT count(*) FROM sqlite_master").fetchone()
     finally:
@@ -739,8 +741,41 @@ def _check_schema(db):
         raise UnsupportedSchema("invalid or unsupported database") from exc
 
 
+_checked_main = {}
+_check_lock = threading.Lock()
+
+
+def quick_check(path):
+    """Проверить строение существующей базы без открытия её на запись."""
+    db = _connect(path, "ro")
+    try:
+        rows = [row[0] for row in db.execute("PRAGMA quick_check")]
+        if rows != ["ok"]:
+            raise StorageError("Проверка базы не пройдена: запись запрещена; сохраните базу и обратитесь к резерву")
+    except sqlite3.DatabaseError as exc:
+        raise StorageError("Не удалось проверить базу: запись запрещена; сохраните базу и обратитесь к резерву") from exc
+    finally:
+        db.close()
+
+
+def _check_main_before_write(path):
+    paths = sys.modules.get("paths")
+    if paths is None or not hasattr(paths, "STATE_DB"):
+        return
+    path = Path(path).resolve()
+    if path != Path(paths.STATE_DB).resolve():
+        return
+    with _check_lock:
+        stat = path.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if _checked_main.get(str(path)) != identity:
+            quick_check(path)
+            _checked_main[str(path)] = identity
+
+
 def open_store(path):
     """Открыть существующую совместимую БД, не создавать и не мигрировать."""
+    _check_main_before_write(path)
     db = _connect(path, "rw")
     try:
         _check_schema(db)
@@ -953,7 +988,7 @@ class Store:
             raise StorageError("store must have exactly one active installation")
         return dict(rows[0])
 
-    def backup(self, destination, *, allow_damaged_copies=False):
+    def backup(self, destination, *, allow_damaged_copies=False, progress=None):
         """SQLite backup в новый файл; восстановленная копия неактивна."""
         if self.db.in_transaction:
             raise Conflict("cannot back up an open transaction")
@@ -966,7 +1001,7 @@ class Store:
         try:
             target = _connect(staged, "rw", allow_removable=True)
             try:
-                self.db.backup(target)
+                self.db.backup(target, pages=128, progress=progress)
                 target.execute("BEGIN IMMEDIATE")
                 target.execute("UPDATE restore_guard SET locked=1 WHERE id=1")
                 target.execute("UPDATE allowed_roots SET requires_remap=1")
@@ -983,7 +1018,7 @@ class Store:
             finally:
                 target.close()
             report = validate_copy(staged, allow_damaged_copies=allow_damaged_copies, allow_removable=True)
-            _release_wal_files(staged)
+            _release_wal_files(staged, allow_removable=True)
             if os.name == "nt":
                 os.rename(staged, destination)  # Windows не заменяет существующий файл.
             else:

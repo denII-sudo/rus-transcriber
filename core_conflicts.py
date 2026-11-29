@@ -1040,13 +1040,16 @@ def _not_written_warning(rows):
                else "ждёт предыдущую ревизию этой записи") for row in rows)]
 
 
-def backup_store(destination):
+def backup_store(destination, *, progress=None):
     """Понятная операция резерва состояния: новый неактивный файл БД и отчёт проверки копии."""
     import recordings
     store = recordings.open_store()
     try:
         store.current_identity()
-        report = store.backup(destination, allow_damaged_copies=True)
+        options = {"allow_damaged_copies": True}
+        if progress is not None:
+            options["progress"] = progress
+        report = store.backup(destination, **options)
         warning = _damaged_copies_warning(report.get("damaged_copies"))
         return {"destination": str(destination), "report": report, **({"warning": warning} if warning else {})}
     finally:

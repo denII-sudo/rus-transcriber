@@ -561,6 +561,24 @@ class P5ScreenHTTPTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_background_backup_reports_progress_and_rejects_second_start(self):
+        started, release = threading.Event(), threading.Event()
+        def backup(destination, *, progress):
+            progress(0, 3, 5)
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release backup")
+            return {"destination": destination, "report": {"integrity": "ok"}}
+        with mock.patch.object(core, "backup_store", side_effect=backup):
+            try:
+                status, body = self.post("api/backup/start", {"destination": "copy.sqlite3"})
+                self.assertEqual((status, body["state"]), (200, "running"))
+                self.assertTrue(started.wait(5))
+                self.assertEqual(self.get("api/backup/status")[1]["remaining"], 3)
+                self.assertEqual(self.post("api/backup/start", {"destination": "other"})[0], 409)
+            finally:
+                release.set()
+
     def raw_head(self, path, length, headers=None, target=None):
         # копия помощника tests/test_review_http.py (тот же приём в review_page.py): правя один, смотри и другой
         fields = {"Host": self.host, "Origin": f"http://{self.host}", "Content-Type": "application/json",

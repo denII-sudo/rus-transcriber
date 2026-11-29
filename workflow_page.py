@@ -130,6 +130,21 @@ def make_server(port):
     last = [time.time()]
     token = secrets.token_urlsafe(32)
     prefix = f"/{token}/"
+    backup_lock = threading.Lock()
+    backup_state = {"state": "idle"}
+
+    def run_backup(destination):
+        def progress(status, remaining, total):
+            with backup_lock:
+                backup_state.update(stage="проверка" if remaining == 0 else "копирование",
+                                    remaining=remaining, total=total)
+        try:
+            result = core.backup_store(destination, progress=progress)
+            with backup_lock:
+                backup_state.update(state="done", result=result)
+        except Exception as ex:
+            with backup_lock:
+                backup_state.update(state="failed", error=core.explain_error(ex))
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -212,6 +227,9 @@ def make_server(port):
                                       "text/html; charset=utf-8")
                 if u == "api/pick":
                     return self._send(200, {"path": pick_audio_path()})
+                if u == "api/backup/status":
+                    with backup_lock:
+                        return self._send(200, dict(backup_state))
                 if u == "api/requests":
                     return self._send(200, {"requests": core.workflow_list(30)})
                 if u == "api/status":
@@ -305,6 +323,17 @@ def make_server(port):
                     if not destination or len(destination) > 300:
                         return self._send(400, {"error": "укажите путь к новому файлу резерва"})
                     return self._send(200, core.backup_store(destination))
+                if u == "api/backup/start":
+                    destination = str(body.get("destination", "")).strip()
+                    if not destination or len(destination) > 300:
+                        return self._send(400, {"error": "укажите путь к новому файлу резерва"})
+                    with backup_lock:
+                        if backup_state["state"] == "running":
+                            return self._send(409, {"error": "резерв уже создаётся"})
+                        backup_state.clear()
+                        backup_state.update(state="running", stage="подготовка")
+                    threading.Thread(target=run_backup, args=(destination,), daemon=True).start()
+                    return self._send(200, {"state": "running"})
                 if u == "api/verify/prepare":
                     return self._send(200, core.workflow_verification_snapshot(
                         str(body.get("request_id", ""))))

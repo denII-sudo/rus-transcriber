@@ -1066,6 +1066,14 @@ async def self_check(tests: bool = True) -> str:
     Тесты идут несколько минут, предел — 12 мин. Итог: ok, summary и подробности по каждой части."""
     import selfcheck
     r = await asyncio.to_thread(selfcheck.run, VERSION, bool(tests), True, True)
+    if settings.recording_backend() == "sqlite":
+        try:
+            await asyncio.to_thread(storage.quick_check, paths.STATE_DB)
+            r["database"] = {"ok": True}
+        except (storage.StorageError, OSError) as ex:
+            r["database"] = {"ok": False, "error": core.explain_error(ex)}
+            r["ok"] = False
+            r["summary"] = "не в порядке: база данных"
     # объём гипотез моделей в базе этой установки — только числа, ничего не меняется
     r["hypotheses"] = await asyncio.to_thread(core._hypotheses_summary)
     return json.dumps(r, ensure_ascii=False, indent=1)

@@ -293,7 +293,9 @@ class WarningIsShownTests(BackupCase):
     @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
     def test_page_shows_warning_as_text(self):
         runner = fixtures.PAGE_RUNNER.replace(
-            '"api/history": {revisions: []}};', '"api/history": {revisions: []}, "api/backup": sc.backup};'
+            '"api/history": {revisions: []}};',
+            '"api/history": {revisions: []}, "api/backup/start": {}, '
+            '"api/backup/status": {state: "done", result: sc.backup}};'
         ).replace('  if (sc.compare || sc.confirm) {', '''  if (sc.backup) {
     await ids["backup"].click();
     await settle();
