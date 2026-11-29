@@ -290,6 +290,30 @@ class SourceCheckStates(unittest.TestCase):
         self.assertEqual(review_pack.answer_states_of(coded, self.MAN, outcome_details=False)["r1"]["why"], why)
         self.assertIsNone(review_pack.detail_cause([review_pack.WORDS_CHANGED + self.STEP]))
 
+    def test_texts_before_pr216(self):
+        """O295-1: уточнения, записанные до PR №216 прежними текстами, — первая строка по их причине и на ноутбуке,
+        и в облаке: «недоступна исходная ревизия» — «не сверить»; двусмысленное «изменились или недоступна» —
+        «не сверить», только если карточку и сейчас не сверить (stale), иначе общая; старый текст ответа за словами
+        карточки — «за пределами места»."""
+        rp = review_pack
+        changed = rp.OUTCOME_REASONS["apply_conflict"]
+        cases = ((rp.OLD_SOURCE_DETAIL, None, rp.SOURCE_CONFLICT_WHY),
+                 (rp.OLD_SOURCE_DETAIL, {"r1"}, rp.SOURCE_CONFLICT_WHY),
+                 (rp.OLD_AMBIGUOUS_DETAIL, {"r1"}, rp.SOURCE_CONFLICT_WHY),
+                 (rp.OLD_AMBIGUOUS_DETAIL, None, changed),
+                 (rp.OLD_FREE_OUTSIDE, None, rp.FREE_OUTSIDE_WHY),
+                 (rp.OLD_FREE_OUTSIDE, {"r1"}, rp.FREE_OUTSIDE_WHY))
+        self.assertEqual(rp.OLD_SOURCE_DETAIL, "недоступна исходная ревизия карточки")        # git show 12818dc^:core.py
+        self.assertEqual(rp.OLD_AMBIGUOUS_DETAIL, "слова карточки изменились или недоступна исходная ревизия")
+        self.assertEqual(rp.OLD_FREE_OUTSIDE, "свободный ответ затрагивает слова вне карточки")
+        for old, stale, why in cases:
+            for details in (True, False):
+                with self.subTest(old=old, stale=stale, details=details):
+                    row = rp.answer_states_of(self.store(detail=[old]), self.MAN, outcome_details=details,
+                                              stale=stale)["r1"]
+                    self.assertEqual(row["why"], why)
+                    self.assertEqual("detail" in row, details)
+
     def test_cloud_old_refusal_without_code(self):
         """T295-2: старый отказ (прежний текст, кода нет), версия в базе есть (повреждённый снимок — не в stale):
         и в облаке первая строка новая, уточнения туда не уходят."""

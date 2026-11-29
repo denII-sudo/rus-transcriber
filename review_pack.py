@@ -105,15 +105,19 @@ CAUSE_WHY = {ANCHOR_CAUSE: ANCHOR_CONFLICT_WHY, SOURCE_UNAVAILABLE_CAUSE: SOURCE
              FREE_OUTSIDE_CAUSE: FREE_OUTSIDE_WHY}
 
 
-def detail_cause(details):
+def detail_cause(details, stale=False):
     """Код причины отказа apply_conflict по тексту уточнений (нынешнему или прежнему) — или None: причина
-    «слова изменились» (WORDS_CHANGED) и отказ без уточнения — общая строка OUTCOME_REASONS["apply_conflict"]."""
+    «слова изменились» (WORDS_CHANGED) и отказ без уточнения — общая строка OUTCOME_REASONS["apply_conflict"].
+    O295-1: прежние тексты до PR №216 тоже узнаются; двусмысленный OLD_AMBIGUOUS_DETAIL («изменились или
+    недоступна») — «не сверить», только если карточку и сейчас не сверить (stale), иначе общая строка."""
     texts = [str(x) for x in details or ()]
     if any(x.startswith(ANCHOR_DETAIL_PREFIX) for x in texts):
         return ANCHOR_CAUSE
-    if any(x.startswith((SOURCE_UNAVAILABLE, PREV_SOURCE_UNAVAILABLE)) for x in texts):
+    if any(x.startswith((SOURCE_UNAVAILABLE, PREV_SOURCE_UNAVAILABLE, OLD_SOURCE_DETAIL)) for x in texts):
         return SOURCE_UNAVAILABLE_CAUSE
-    if any(x.startswith(FREE_OUTSIDE) for x in texts):
+    if stale and any(x.startswith(OLD_AMBIGUOUS_DETAIL) for x in texts):
+        return SOURCE_UNAVAILABLE_CAUSE
+    if any(x.startswith((FREE_OUTSIDE, OLD_FREE_OUTSIDE)) for x in texts):
         return FREE_OUTSIDE_CAUSE
     return None
 
@@ -208,8 +212,11 @@ NEXT_STEP_CLOSED = ("Если текст верен — «Оставить ка�
                     "«переоткрой место карточки {n} и дособери карточки»")
 # прежние тексты тех же уточнений: они остаются в уточнениях, записанных до этой версии (К-22). Под «Пропустить»
 # (КН-5) убирается уточнение, которое начинается с любого из них: к сохранённому тексту дописан шаг (with_next_step).
-OLD_SOURCE_TEXTS = ("недоступна исходная ревизия карточки", "слова карточки изменились или недоступна исходная ревизия",
-                    PREV_SOURCE_UNAVAILABLE, SOURCE_UNAVAILABLE)
+# O295-1: тексты тех же причин в уточнениях, записанных до PR №216 (26.11.2026, 12818dc; core.py до него)
+OLD_SOURCE_DETAIL = "недоступна исходная ревизия карточки"
+OLD_AMBIGUOUS_DETAIL = "слова карточки изменились или недоступна исходная ревизия"
+OLD_FREE_OUTSIDE = "свободный ответ затрагивает слова вне карточки"
+OLD_SOURCE_TEXTS = (OLD_SOURCE_DETAIL, OLD_AMBIGUOUS_DETAIL, PREV_SOURCE_UNAVAILABLE, SOURCE_UNAVAILABLE)
 
 
 def shown_detail(text):
@@ -2388,7 +2395,7 @@ def outcome_cause(remembered, stale):
     записанные уточнения — другая причина: stale её не подменяет (T295-1). Уточнений нет — по stale: карточку без версии стенограммы в базе и сейчас не сверить (ответ поверх внесённого так не
     проверяется — его вызывающий в stale не передаёт)."""
     if remembered:
-        return remembered.get("cause") or detail_cause(remembered.get("detail"))
+        return remembered.get("cause") or detail_cause(remembered.get("detail"), stale)
     return SOURCE_UNAVAILABLE_CAUSE if stale else None
 
 
