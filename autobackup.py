@@ -480,6 +480,8 @@ def _move_retired(folder, manifest):
     if not re.fullmatch(r"previous-[0-9a-f]{8}", str(name)):
         raise ManifestError("bad retiring record")
     (folder.path / name).mkdir(exist_ok=True)
+    if _is_link(folder.path / name):
+        raise ManifestError("previous folder is a link")
     for entry in manifest["previous"]:
         source, target = folder.path / entry["name"], folder.path / name / entry["name"]
         if entry.get("folder") == name and source.is_file() and not _is_link(source) and not target.exists():
@@ -857,6 +859,10 @@ def _retry_rotation(folder, manifest, config):
         folder.save_status(status)
 
 
+def _asked_other_base(status):
+    return (status.get("question") or {}).get("kind") == "other_base"
+
+
 def _decide(folder, path, now, tz, config):
     status = folder.load_status()
     manifest = folder.load_manifest()
@@ -865,17 +871,23 @@ def _decide(folder, path, now, tz, config):
     if status.get("checked_workday") == today:
         return {"state": "done_today"}
     _retry_rotation(folder, manifest, config)
+    status = folder.load_status()
     identity = file_identity(path)
     store = storage.open_store_readonly(path)     # живой читатель (T266-14): основной файл и -wal не меняются
     try:
         live = last_write(store.db)
         newest = _newest(manifest)
         known = _store_id(newest)                 # M-1: копии описи — от другой базы; решает человек (answer)
-        if known and known != store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]:
-            status = folder.load_status()
-            status["question"] = {"kind": "other_base", "count": len(manifest["copies"]),
-                                  "newest_workday": newest["workday"]}
+        other = bool(known) and known != store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
+        if other != _asked_other_base(status):    # вопрос появился или отпал (прежнюю базу вернули на место)
+            status.pop("question", None)
+            if other:
+                status["question"] = {"kind": "other_base", "count": len(manifest["copies"]),
+                                      "newest_workday": newest["workday"]}
+            elif (status.get("last_failure") or {}).get("kind") == "other_base":
+                status.pop("last_failure")
             folder.save_status(status)
+        if other:
             raise Failure("other_base")
         future = live is not None and live > _now(now) + FUTURE_MARGIN   # T266-15: «без изменений» не верим
         deep = _days_between(status.get("content_checked_workday"), today) >= STALE_DAYS   # T266c-2
@@ -1153,8 +1165,10 @@ def answer(choice, limit_gb=None, path=None):
         raise storage.Busy("резерв сейчас делается — повторите через минуту")
     try:
         if choice == "new_base":                  # M-1: копии прежней базы — из ротации; резерв новой — сразу
-            retire_copies(folder, folder.load_manifest())
             status = folder.load_status()
+            if not _asked_other_base(status):
+                raise ValueError("вопроса о другой базе сейчас нет")
+            retire_copies(folder, folder.load_manifest())
             status.pop("question", None)
             if (status.get("last_failure") or {}).get("kind") == "other_base":
                 status.pop("last_failure")
