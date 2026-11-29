@@ -681,8 +681,8 @@ def recover(folder, manifest, now=None):
     _move_retired(folder, manifest)               # до всего: под именем прежней копии может появиться новая
     for entry in list(manifest["copies"]):
         target = folder.path / entry["name"]
-        if entry.get("pending"):                  # новая копия: опубликована ли
-            if target.exists() and _sha256(target) == entry["sha256"]:
+        if entry.get("pending"):                  # новая копия: опубликована ли (T294-9: свой файл, не ссылка)
+            if _matches(target, entry):
                 entry.pop("pending")
             else:
                 manifest["copies"].remove(entry)
@@ -693,21 +693,23 @@ def recover(folder, manifest, now=None):
             aside, new = folder.path / replacing["aside"], replacing["new"]
             if not ASIDE_RE.match(replacing["aside"]):
                 raise ManifestError("bad replacement record")
-            if target.exists() and _sha256(target) == new["sha256"]:
+            # T294-9: и новая, и прежняя признаются своими только как обычный файл (не ссылка) с размером и
+            # SHA-256 как в описи; иначе файл не трогается (непонятное — ManifestError, ничего не переносится)
+            if _matches(target, new):
                 manifest["copies"][manifest["copies"].index(entry)] = new
-                if aside.exists() and replacing.get("keep"):     # прежняя остаётся копией под вторым именем
+                if _matches(aside, entry) and replacing.get("keep"):     # прежняя остаётся копией под вторым именем
                     kept = {key: value for key, value in entry.items() if key != "replacing"}
                     manifest["copies"].append({**kept, "name": replacing["aside"]})
-                elif aside.exists():              # удалит finish_deletions после сверки базы; пока — в описи
+                elif _matches(aside, entry):      # удалит finish_deletions после сверки базы; пока — в описи
                     known = _store_id(entry) or _store_id(new)
                     manifest.setdefault("aside_pending", []).append(
                         {"name": replacing["aside"], "size": entry["size"], "sha256": entry["sha256"],
                          **({"store_id": known} if known else {})})
                 folder.save_manifest(manifest)
-            elif aside.exists() and not target.exists() and _sha256(aside) == entry["sha256"]:
+            elif not os.path.lexists(target) and _matches(aside, entry):
                 os.rename(aside, target)          # вернуть прежнюю копию под её имя
                 entry.pop("replacing")
-            elif target.exists() and _sha256(target) == entry["sha256"]:
+            elif _matches(target, entry):
                 entry.pop("replacing")
             elif not os.path.lexists(target) and not os.path.lexists(aside):
                 _note_missing(manifest, entry, now)

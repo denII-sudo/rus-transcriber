@@ -558,6 +558,37 @@ class MirrorTests(unittest.TestCase):
                          "копия другой базы цела, в своей подпапке")
         self.assertEqual([c["sha256"] for c in theirs["copies"]], [self.auto_manifest()["copies"][0]["sha256"]])
 
+    def test_unconfirmed_move_on_the_other_disk_is_shown_even_if_copying_then_fails(self):
+        """T294-10: на другом диске перенос копии прежней базы не подтвердился, а затем не хватило места — человек
+        видит и неудачу, и то, что удаления там остановлены."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        copy = self.mirror / self.mirror_manifest()["copies"][0]["name"]      # изменилась на другом диске (размер
+        data = copy.read_bytes()                                        # тот же — до переноса её не откладывают)
+        copy.write_bytes(data[:-1] + (b"\1" if data[-1:] == b"\0" else b"\0"))
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self.main) + suffix).unlink(missing_ok=True)
+        dbguard._forget_all()
+        storage.initialize(self.main, initial_display_name="Тест").close()
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 12, 0)).get("kind"), "other_base")
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        real = shutil.disk_usage
+
+        def full(path):
+            if self.other in Path(path).parents or Path(path) == self.other:
+                return real(path)._replace(free=0)
+            return real(path)
+        with mock.patch.object(automirror.shutil, "disk_usage", full):
+            result = self.launch(local(monday + timedelta(days=1), 13, 0))
+        self.assertEqual((result["state"], result["mirror"], result.get("kind")), ("added", "failed", "space"), result)
+        moment = local(monday + timedelta(days=1), 14, 0)
+        lines = self.lines(moment)
+        self.assertTrue(any("не хватило места" in line for line in lines), lines)
+        self.assertTrue(any("не удаляет в этой папке и другие резервы" in line for line in lines), lines)
+
     def test_question_of_the_other_disk_and_thin_answer(self):
         self.write(local(date(2030, 3, 4), 10, 0))
         self.launch(local(date(2030, 3, 4), 12, 0))

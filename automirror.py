@@ -183,6 +183,12 @@ def _base_of(folder, manifest, entry):
                  if own.get("sha256") == entry["sha256"]), None)
 
 
+def _unconfirmed(theirs):
+    """Для экрана: копии прежней базы на другом диске, перенос которых не подтвердился (без путей), или None."""
+    return [{"workday": item.get("workday"), "unconfirmed": True}
+            for item in theirs.get("previous") or () if item.get("unconfirmed")] or None
+
+
 def _save(folder, update):
     status = folder.load_status()
     mirror = status.get("mirror") if isinstance(status.get("mirror"), dict) else {}
@@ -245,6 +251,8 @@ def run(folder, config, now=None, tz=None):
         # T294-1: прежние .replaced-* и вторые имена — только после сверки базы; store_id .replaced-* без поля — по той
         # же копии в auto (файлы баз на другом диске не открываются)
         autobackup.finish_deletions(mirror, theirs, bases[1], base_of=lambda entry: _base_of(folder, manifest, entry))
+        # T294-10: неподтверждённый перенос (и остановка удалений) — на экран сразу, не только после удачного шага
+        _save(folder, {"previous": _unconfirmed(theirs)})
         place = hashlib.sha256(_real(root).encode("utf-8")).hexdigest()[:16]     # без пути (T269c-3)
         verified = (folder.load_status().get("mirror") or {}).get("verified")
         if newest is not None and verified != {"workday": today, "place": place}:   # T269b-2: байты, не опись
@@ -290,8 +298,7 @@ def run(folder, config, now=None, tz=None):
                        "unavailable_since": None, "warnings": warnings or None, "verified_workday": None,
                        "verified": {"workday": today, "place": place}, "forget_missing": None,
                        "missing": [{"workday": item.get("workday")} for item in theirs.get("missing") or ()] or None,
-                       "previous": [{"workday": item.get("workday"), "unconfirmed": True}
-                                    for item in theirs.get("previous") or () if item.get("unconfirmed")] or None,
+                       "previous": _unconfirmed(theirs),
                        "question": autobackup._question_view(question, theirs, config)})
         if changed:                               # копия заново на месте, но человеку — что прежняя изменилась
             return {"mirror": "failed", "kind": "changed", "copied": outcome}

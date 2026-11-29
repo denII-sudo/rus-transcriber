@@ -503,6 +503,29 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.names(), ["state-2030-03-04.sqlite3"])
         self.assertNotIn("replacing", self.manifest()["copies"][0])
 
+    def test_link_in_place_of_the_previous_copy_is_not_moved_back(self):
+        """T294-9: после обрыва замены на месте .replaced-* ссылка (содержимое как у копии) — она не возвращается под
+        имя копии и не признаётся копией: шаг останавливается, ничего не перенесено; свой файл — возвращается."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        self.write(local(monday, 18, 0))
+
+        class Crash(BaseException):
+            pass
+        with mock.patch.object(storage, "_publish_new", side_effect=Crash), self.assertRaises(Crash):
+            self.launch(local(monday + timedelta(days=1), 9, 0))
+        aside = next(p for p in self.folder.path.iterdir() if ".replaced-" in p.name)
+        real = autobackup._is_link
+        with mock.patch.object(autobackup, "_is_link", lambda path: ".replaced-" in Path(path).name or real(path)):
+            result = self.launch(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "manifest"))
+        self.assertTrue(aside.is_file(), "ссылка (подмена) не перенесена")
+        self.assertFalse((self.folder.path / "state-2030-03-04.sqlite3").exists(), "под именем копии ничего нет")
+        self.assertIn("replacing", self.manifest()["copies"][0])
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 11, 0))["state"], "replaced")
+        self.assertFalse([p for p in self.folder.path.iterdir() if ".replaced-" in p.name])
+
     def test_crash_after_publish_is_completed_by_next_launch(self):
         monday = date(2030, 3, 4)
         self.write(local(monday, 10, 0))
