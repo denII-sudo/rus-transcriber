@@ -510,8 +510,10 @@ class T257bPageTests(unittest.TestCase):
         карточки."""
         apply_at = CARDS.index('$("apply").onclick')
         confirm = CARDS[CARDS.index("if (!confirm((planned ?", apply_at):CARDS.index(")) return;", apply_at)]
-        self.assertIn("если слова места изменились, карточка обновится, ответ перейдёт в её историю — ответьте на неё "
-                      "заново", confirm)
+        # T257d-1: обновление не обещается — в файловом режиме его нет, в базе его может не быть
+        self.assertIn("если слова места изменились, карточка может обновиться — тогда ответ останется в её истории, "
+                      "ответьте на неё заново.", confirm)
+        self.assertNotIn("карточка обновится", CARDS)
 
 
 class T257cPlanTests(six.Case):
