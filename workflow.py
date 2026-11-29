@@ -1,6 +1,7 @@
 """Сохранённые запросы П3. Исполнение вызывается сервисом, не при импорте."""
 
 import copy
+import datetime
 import itertools
 import json
 import math
@@ -14,6 +15,12 @@ import product_policy
 import recordings
 import storage
 import transcript
+
+# БД-10: запрос в «starting» без файла статуса задачи дольше этого срока считается прерванным. Решение сессии
+# линии БД 28.11.2026: срок 15 минут из плана (владелец ответил «решай сам»). Повторного запуска нет.
+LAUNCH_CONFIRM_SEC = 15 * 60
+LAUNCH_UNCONFIRMED_NOTE = ("Запуск не подтвердился или был прерван: можно запустить обработку снова "
+                           "(новым запросом) или отменить; автоматического повтора нет.")
 
 
 def create(store, source, policy=None):
@@ -42,9 +49,14 @@ def create(store, source, policy=None):
 def list_recent(store, limit=20):
     """Короткий список последних запросов для локального экрана."""
     limit = max(0, min(int(limit), 100))
-    return [dict(row) for row in store.db.execute(
-        "SELECT request_id, state, source, recording_id, policy_revision, created_at, updated_at "
+    rows = [dict(row) for row in store.db.execute(
+        "SELECT request_id, state, source, recording_id, policy_revision, created_at, updated_at, "
+        "EXISTS(SELECT 1 FROM workflow_runs r WHERE r.request_id=workflow_requests.request_id "
+        "AND r.kind='asr' AND r.state='abandoned') AS abandoned "
         "FROM workflow_requests ORDER BY updated_at DESC LIMIT ?", (limit,))]
+    for row in rows:
+        row["abandoned"] = bool(row["abandoned"])     # человек отказался от запуска: экран пишет «запуск отменён»
+    return rows
 
 
 def policy_head(store, request_id):
@@ -63,6 +75,8 @@ def get(store, request_id):
     for name in ("policy", "context", "model_task", "model_result"):
         value = result.pop(name + "_json")
         result[name] = storage._loads(value) if value is not None else None
+    result["launch_note"] = (LAUNCH_UNCONFIRMED_NOTE
+                             if result["state"] == "interrupted" and not result["recording_id"] else None)
     result["runs"] = [dict(item) for item in store.db.execute(
         "SELECT * FROM workflow_runs WHERE request_id=? ORDER BY created_at", (request_id,))]
     result["steps"] = [dict(item) for item in store.db.execute(
@@ -259,6 +273,30 @@ def link_worker_result(store, request_id, recording_id):
                      (storage._json({"recording_id": recording_id}), now, request_id))
 
 
+def _launch_overdue(request):
+    """Запрос в «starting» старше срока подтверждения запуска (по `updated_at`, его ставит claim_start)."""
+    try:
+        started = datetime.datetime.fromisoformat(request["updated_at"])
+    except (TypeError, ValueError):
+        return False
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=datetime.timezone.utc)
+    age = datetime.datetime.now(datetime.timezone.utc) - started
+    return age >= datetime.timedelta(seconds=LAUNCH_CONFIRM_SEC)
+
+
+def _interrupt_unconfirmed_launch(store, request):
+    """Прервать неподтверждённый запуск, только если запрос всё ещё тот же «starting»; повтора запуска нет."""
+    with store._transaction():
+        store.current_identity()
+        row = store.db.execute("SELECT state, job_id, updated_at, recording_id FROM workflow_requests "
+                               "WHERE request_id=?", (request["request_id"],)).fetchone()
+        if (row is not None and row["state"] == "starting" and row["job_id"] == request["job_id"]
+                and row["updated_at"] == request["updated_at"] and row["recording_id"] is None):
+            mark_launch_interrupted(store, request["request_id"])
+    return get(store, request["request_id"])
+
+
 def observe(store, request_id, job):
     """Зафиксировать наблюдаемый результат, не повторяя завершённое распознавание."""
     request = get(store, request_id)
@@ -279,7 +317,10 @@ def observe(store, request_id, job):
             pass
         job = {"state": "done", "recording_id": request["recording_id"]}
     if not job:
-        # Другой процесс ещё может запускать worker; неизвестный исход не повторяем.
+        # Другой процесс ещё может запускать worker; неизвестный исход не повторяем. Но запуск без файла статуса
+        # дольше срока (БД-10) не должен висеть в «starting» вечно: он прерван, решает человек.
+        if request["state"] == "starting" and _launch_overdue(request):
+            return _interrupt_unconfirmed_launch(store, request)
         return request
     elif job.get("state") in ("queued", "running"):
         state, step = "running", "running"
@@ -376,16 +417,24 @@ def place_holds_quote(item):
     return not _place_unresolved(item) and not _closed_unheard(item)
 
 
-def quote_blockers(data, word_ids):
+def quote_blockers(data, word_ids, overlap_ids=None):
     """Места разбора, из-за которых цитата из слов word_ids не держится в кавычках.
 
     data — стенограмма с ключом review (как у transcript.load): список мест. -> [{"id", "reason"}], reason:
     open — место не решено; unheard — закрыто без прослушивания; unlocated — место или слова цитаты
-    привязать к словам нельзя, и оно задевает все цитаты. Пусто — цитата чистая.
+    привязать к словам нельзя, и оно задевает все цитаты; overlap_skipped — слово цитаты лежит в отрезке
+    наложения, где место overlap не поставлено, потому что наложений в записи больше
+    words.OVERLAP_UNMEASURED_MAX_SHARE (quality.overlap_unmeasured_skipped.spans, Н28-1; id — «overlap_skipped:N»,
+    N — номер отрезка). Слово, которое тронул человек (transcript.human_touched), отрезок не задевает. Пусто —
+    цитата чистая.
 
     Место со ссылками на слова (и не пропуск) — эти слова. Остальные места — слова по transcript.place_words
     (PR 6а) с pause_neighbors=True: у места-паузы (слов внутри нет) это последнее слово до неё и первое после,
     так что пауза между словами цитаты или вплотную к её краю цитату задевает, а пауза в стороне — нет.
+
+    overlap_ids — слова, по которым проверяются отрезки наложений; по умолчанию word_ids. Сборка конспекта передаёт
+    в word_ids объединение сохранённых и напечатанных ID (место могло сослаться на корневой ID, которого в
+    стенограмме уже нет, С255-2), а в overlap_ids — только напечатанные слова (О255-2).
     """
     wanted = set(word_ids)
     quote_untimed = any(
@@ -408,7 +457,23 @@ def quote_blockers(data, word_ids):
                 hit = bool(wanted & set(found[0]))
         if hit:
             blockers.append({"id": item.get("id"), "reason": reason})
-    return blockers
+    return blockers + overlap_blockers(data, word_ids if overlap_ids is None else overlap_ids)
+
+
+def overlap_blockers(data, word_ids):
+    """Часть quote_blockers по отрезкам пропущенных наложений (Н28-1): [{"id", "reason"}], reason —
+    overlap_skipped (id «overlap_skipped:N») или unlocated (у слова цитаты нет времени, id «overlap_skipped»).
+    Её же читает сборка конспекта агента (conspect.render без quote_policy, Р255-1)."""
+    spans = transcript.overlap_skipped_spans(data)
+    if not spans:
+        return []
+    wanted = set(word_ids)
+    hits = {transcript.overlap_skipped_word(data, word, spans)
+            for segment in data.get("segments") or [] for word in segment.get("words") or []
+            if word.get("word_id") in wanted} - {None}
+    out = [{"id": "overlap_skipped", "reason": "unlocated"}] if "overlap_skipped" in hits else []
+    return out + [{"id": h, "reason": "overlap_skipped"}
+                  for h in sorted(hits - {"overlap_skipped"}, key=lambda h: int(h.rsplit(":", 1)[1]))]
 
 
 def _precise_doubts(transcript, review):
@@ -1494,10 +1559,8 @@ def _accept_model_result_once(store, request_id, result):
         obj["speaker_labels"] = _speaker_anchors(current["payload"])
     md, _ = conspect.render(obj, data)
     payload = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
-    # С метками говорящих шапку (заголовок, строку об авторстве, расшифровку меток) собирает
-    # conspect.render — она же восстановит её при пересборке. Без меток (задание версии 1) — как раньше.
-    if not labelled:
-        md = "# Конспект\n\nСоздан моделью; проверка человеком не подтверждена.\n\n" + md
+    # Шапку (заголовок, оговорку о проверке, строку об авторстве, у заданий с метками — расшифровку меток) собирает
+    # conspect.render — она же восстановит её при пересборке, в том числе у свёртки версии 1 (без меток, О260-1).
     md_bytes = (md + "\n").encode("utf-8")
     conspect_id = str(uuid.uuid5(uuid.UUID(request["recording_id"]), "conspect:" + name))
     previous = store.db.execute("SELECT current_revision FROM conspects WHERE conspect_id=?",

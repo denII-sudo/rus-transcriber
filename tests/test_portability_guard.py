@@ -13,6 +13,7 @@ taskkill, powershell, путь с папкой Scripts), и сверяет фа�
 не считаются; считаются имена, атрибуты, импорты, аргументы вызовов и обычные строки.
 """
 import ast
+import json
 import os
 import re
 import unittest
@@ -30,6 +31,8 @@ WORDS = re.compile(r"windll|msvcrt|winreg|creationflags|taskkill|powershell|Scri
 ALLOWED = {
     # рабочий код: окно без консоли, процессы, блокировки — кандидаты на osdeps.py
     "buildinfo.py": "CREATE_NO_WINDOW у запуска git",
+    "cloudpaths.py": "БД-8а: признаки облака и сети (FindFirstFileW, GetDriveTypeW, cldapi, winreg); вне Windows — "
+                     "unknown, ветка Linux — к пилоту",
     "confirm.py": "окно подтверждения MessageBoxW, creationflags",
     "core.py": "kernel32, taskkill, creationflags при запуске задач",
     "documents.py": "msvcrt.locking",
@@ -38,7 +41,7 @@ ALLOWED = {
     "review_pack.py": "creationflags (с условием os.name)",
     "runinfo.py": "winreg, kernel32, PowerShell для сведений о железе",
     "selfcheck.py": "taskkill, creationflags (с условием os.name)",
-    "storage.py": "GetDriveTypeW: проверка локального диска",
+    "storage.py": "GetDriveTypeW: проверка локального диска; CreateFileW: удержание FileHold при восстановлении",
     "voice_io.py": "winmm, creationflags (только Windows)",
     "workflow_page.py": "creationflags без условия (на POSIX ошибка)",
     # тексты с путём .venv\Scripts
@@ -50,9 +53,12 @@ ALLOWED = {
     # тесты Windows-части
     "tests/run_parallel.py": "taskkill, creationflags (с условием os.name)",
     "tests/test_conflict_replace.py": "msvcrt.locking в проверке блокировки",
+    "tests/test_cloudpaths.py": "подмена winreg в проверке ответов реестра (T272-1), только Windows",
     "tests/test_download_hint.py": "путь .venv\\Scripts в ожидаемом тексте",
+    "tests/test_move_data_guard.py": "поиск PowerShell для проверки tools/move_data.ps1 (пропускается без него)",
     "tests/test_install_uninstall.py": "поиск PowerShell для install.ps1",
     "tests/test_install_update.py": "поиск PowerShell для install.ps1",
+    "tests/test_install_stale.py": "поиск PowerShell для install.ps1",
     "tests/test_text_hygiene.py": "сообщение о файлах PowerShell без BOM",
     "tests/test_p6_acceptance.py": "поиск powershell.exe",
 }
@@ -98,13 +104,33 @@ def hits(source):
     return found
 
 
+def shipped_files():
+    """Поставляемые файлы по build-info.json установленной копии (ключ files); None — это репозиторий.
+
+    Установщик заменяет целиком только tools и tests и не убирает корневые файлы, удалённые из репозитория,
+    поэтому в установке бывают остатки прежних версий: их нет в поставке, и «новым кодом» они не считаются.
+    """
+    info = ROOT / "build-info.json"
+    if not info.is_file():
+        return None
+    try:
+        files = json.loads(info.read_text(encoding="utf-8")).get("files")
+    except (OSError, ValueError):
+        return None
+    return set(files) if isinstance(files, dict) and files else None
+
+
 def python_files():
+    shipped = shipped_files()
     for base, dirs, files in os.walk(ROOT):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS and not d.startswith("backup-")]
         for name in files:
             path = Path(base) / name
-            if name.endswith(".py") and path.resolve() != SELF:
-                yield path
+            if not name.endswith(".py") or path.resolve() == SELF:
+                continue
+            if shipped is not None and path.relative_to(ROOT).as_posix() not in shipped:
+                continue
+            yield path
 
 
 class PortabilityGuard(unittest.TestCase):
