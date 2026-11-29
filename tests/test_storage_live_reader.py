@@ -531,11 +531,23 @@ class LiveReaderUpperLevel(unittest.TestCase):
         finally:
             store.close()
         import core_conflicts
-        with mock.patch.object(core_conflicts.os.path, "samefile", side_effect=PermissionError("synthetic")), \
-                mock.patch.object(storage, "_connect", side_effect=AssertionError("файл открыт SQLite")):
+        backup = self.base / "backup.sqlite3"
+        # T275b-1: «нет файла» при сравнении (компонент пути временно недоступен) — тоже отказ, а не «другой файл»
+        for error in (PermissionError("synthetic"), FileNotFoundError("synthetic")):
+            with mock.patch.object(core_conflicts.os.path, "samefile", side_effect=error), \
+                    mock.patch.object(storage, "_connect", side_effect=AssertionError("файл открыт SQLite")):
+                with self.assertRaisesRegex(core.CoreError, "Не удалось проверить, не второе ли"):
+                    core.inspect_backup(backup)
+                with self.assertRaisesRegex(core.CoreError, "Не удалось проверить, не второе ли"):
+                    core_conflicts.restore_from_backup(backup, self.base / "куда.sqlite3", {"x": str(self.base)}, "u")
+        with mock.patch.object(storage, "_connect", side_effect=AssertionError("файл открыт SQLite")):
             with self.assertRaisesRegex(core.CoreError, "Не удалось проверить, не второе ли"):
-                core.inspect_backup(self.base / "backup.sqlite3")
-        self.assertEqual(core.inspect_backup(self.base / "backup.sqlite3")["recordings"], 1)
+                core.inspect_backup(self.base / "нет такого.sqlite3")
+        self.assertEqual(core.inspect_backup(backup)["recordings"], 1)
+        # рабочей базы нет — второго имени у неё нет: резерв читается
+        with mock.patch.object(paths, "STATE_DB", self.base / "нет базы.sqlite3"):
+            self.assertEqual(core.inspect_backup(backup)["recordings"], 1)
+        self.assertFalse((self.base / "куда.sqlite3").exists())
 
 
 @unittest.skipUnless(os.name == "nt", "замена существующей базы при восстановлении пока только в Windows")

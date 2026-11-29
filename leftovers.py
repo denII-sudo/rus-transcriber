@@ -157,11 +157,14 @@ def find(database, roots=(), *, backups=None, now=None, min_age=MIN_AGE_SECONDS)
     scan = _Scan(now, min_age, database)
     checked = []
     if database is not None:
+        nested = backups is None
         backups = Path(backups) if backups is not None else database.parent / "db-backups"
         checked.append(str(database.parent))
-        scan.flat(database.parent, INCOMPLETE_RE, "database_copy")
-        # вложенная папка — только если родитель обычная папка: через ссылку в родителе обход не идёт (T275-4)
-        for folder in (backups, backups / "auto", backups / "auto" / "suspect"):
+        parent_plain = scan.flat(database.parent, INCOMPLETE_RE, "database_copy")
+        # вложенная папка — только если родитель обычная папка: через ссылку в родителе обход не идёт (T275-4);
+        # папка резервов по умолчанию лежит в папке базы — если та ссылка, резервы через неё не смотрятся (T275b-2)
+        folders = (backups, backups / "auto", backups / "auto" / "suspect")
+        for folder in folders if parent_plain or not nested else ():
             checked.append(str(folder))
             if not scan.flat(folder, INCOMPLETE_RE, "database_copy"):
                 break

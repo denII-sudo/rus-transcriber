@@ -183,6 +183,27 @@ class FindLeftovers(unittest.TestCase):
         self.assertEqual(report["skipped"], [{"path": str(backups / "auto"), "reason": "not a plain folder"}])
         self.assertTrue((outside / "auto" / f"state.sqlite3.incomplete-{self.hex}").exists())
 
+    def test_link_as_database_folder_is_not_followed_into_backups(self):
+        """T275b-2: папка базы — ссылка (junction): ни она, ни `db-backups` через неё не обходятся, пропуск назван."""
+        outside = self.base / "снаружи"
+        target = touch(outside / "db-backups" / f"state.sqlite3.incomplete-{self.hex}")
+        touch(outside / f"state.sqlite3.incomplete-{uuid.uuid4().hex}")
+        link = self.base / "data-link"
+        try:
+            make_link_to_folder(outside, link)
+        except OSError as ex:
+            self.skipTest(f"ссылку на папку здесь не создать: {ex}")
+        self.addCleanup(lambda: (os.rmdir(link) if os.name == "nt" else os.unlink(link)) if os.path.lexists(link)
+                        else None)
+        report = leftovers.find(link / "state.sqlite3")
+        self.assertEqual(report["count"], 0)
+        self.assertEqual(report["skipped"], [{"path": str(link), "reason": "not a plain folder"}])
+        self.assertEqual(report["checked"], [str(link)])
+        # явно указанная папка резервов смотрится сама по себе
+        report = leftovers.find(link / "state.sqlite3", backups=outside / "db-backups")
+        self.assertEqual([item["path"] for item in report["items"]], [str(target)])
+        self.assertTrue(target.exists())
+
     def test_missing_folders_and_entry_limit(self):
         report = leftovers.find(self.db, [self.base / "нет такой"])          # db-backups тоже нет: это не пропуск
         self.assertEqual(report["count"], 0)

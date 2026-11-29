@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -1153,17 +1154,24 @@ _UNKNOWN_NAME_REFUSAL = (
 def _working_database_name(path):
     """Тот ли это файл, что рабочая база paths.STATE_DB: "same" — то же имя (та же папка и то же имя без учёта
     регистра в Windows: SQLite найдёт тот же -wal), "second" — тот же файл под другим именем, None — другой файл
-    (или рабочей базы либо самого файла нет). Сравнить не удалось (ошибка доступа) — отказ core.CoreError: файл
-    не открывать, как второе имя (T275-8)."""
+    или рабочей базы нет (её имя не найдено — второго имени у неё нет). Любая другая ошибка сравнения, в том числе
+    «нет файла» у указанного пути или папки (компонент пути мог быть временно недоступен), — отказ core.CoreError:
+    файл не открывать, как второе имя (T275-8, T275b-1)."""
     import paths
     database = Path(paths.STATE_DB)
     try:
-        if not database.is_file() or not os.path.samefile(path, database):
+        info = os.stat(database)
+    except FileNotFoundError:
+        return None
+    except OSError as ex:
+        raise core.CoreError(_UNKNOWN_NAME_REFUSAL.format(path=path, error=type(ex).__name__)) from ex
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        if not os.path.samefile(path, database):
             return None
         given = Path(path)
         same_folder = os.path.samefile(given.parent if str(given.parent) else ".", database.parent)
-    except FileNotFoundError:
-        return None
     except OSError as ex:
         raise core.CoreError(_UNKNOWN_NAME_REFUSAL.format(path=path, error=type(ex).__name__)) from ex
     return "same" if same_folder and os.path.normcase(given.name) == os.path.normcase(database.name) else "second"
