@@ -427,57 +427,6 @@ class LocalSave(unittest.TestCase):
           if (live.c1.option !== 2) throw Error("старое чтение перезаписало live: " + JSON.stringify(live));
         ''')
 
-    def test_rebuilt_card_keeps_what_human_typed_over_prefilled_text(self):
-        """T277c-3: в режиме «Изменить ответ» поле заполнено прежним текстом страницы. Человек его изменил (или стёр), а карточка
-        пересобралась из-за чужого ответа: набранное остаётся (раньше новый подставленный текст его затирал). Подставленное
-        страницей и не тронутое человеком не переносится; примечание переносится, как и раньше. Настоящий cardFor."""
-        html = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
-        self.assertIn("inp.dataset.prefill = inp.value", html)           # поле помнит, что подставила сама страница
-        self.run_page(r'''
-          man = {version: "v1", items: [{id: "c1", options: [{label: "да"}]}], answer_states: {}, conflicts: []};
-          live = {}; answers = {};
-          globalThis.card = (it) => {          // как card(): в режиме «Изменить ответ» поле подставляет прежний текст страницы
-            const a = answers[it.id];
-            const free = {value: "", dataset: {}}, note = {value: "", dataset: {}};
-            if (a && a.kind === "free" && editing.has(it.id)) free.value = a.text || "";
-            free.dataset.prefill = free.value;
-            return {free, note, querySelector: (sel) => sel === ".free input" ? free : sel === ".human-note" ? note : null};
-          };
-          const it = man.items[0];
-          const put = (text, ts) => { answers = {c1: {id: "c1", version: "v1", kind: "free", text, ts, source: "local"}}; };
-          const edit = (text, typed, change) => {
-            cardCache.clear(); editing.add("c1"); put(text, "t1");
-            const first = cardFor(it);
-            if (first.free.value !== text) throw Error("поле «Изменить ответ» не заполнено: " + first.free.value);
-            if (typed !== undefined) first.free.value = typed;
-            first.note.value = "заметка";
-            change();                                                 // чужой ответ: ключ карточки меняется, она пересобирается
-            const second = cardFor(it);
-            if (second === first) throw Error("карточка не пересобрана");
-            return second;
-          };
-          // 1. человек исправил текст, а другая вкладка записала свой — остаётся набранное человеком
-          let c = edit("старый", "набрал сам", () => put("с другой вкладки", "t2"));
-          if (c.free.value !== "набрал сам") throw Error("набранное затёрто: " + JSON.stringify(c.free.value));
-          if (c.note.value !== "заметка") throw Error("примечание не перенесено: " + c.note.value);
-          // 2. человек стёр поле целиком — оно остаётся пустым, прежний текст обратно не подставляется
-          c = edit("старый", "", () => put("с другой вкладки", "t2"));
-          if (c.free.value !== "") throw Error("стёртое поле заполнено: " + JSON.stringify(c.free.value));
-          // 3. человек поле не трогал — подставляется новый текст страницы
-          c = edit("старый", undefined, () => put("с другой вкладки", "t2"));
-          if (c.free.value !== "с другой вкладки") throw Error("не тронутое поле: " + JSON.stringify(c.free.value));
-          // 4. вышли из режима «Изменить ответ», поле не трогали — подставленный страницей текст в новую карточку не переезжает
-          c = edit("старый", undefined, () => editing.delete("c1"));
-          if (c.free.value !== "") throw Error("подставленное страницей перенесено: " + JSON.stringify(c.free.value));
-          // 5. вышли из режима, а человек успел набрать своё — набранное остаётся (К-17)
-          c = edit("старый", "своё", () => editing.delete("c1"));
-          if (c.free.value !== "своё") throw Error("набранное потеряно: " + JSON.stringify(c.free.value));
-          // 6. перенесённый текст помнится и при следующей пересборке
-          put("ещё чужой", "t3");
-          const third = cardFor(it);
-          if (third.free.value !== "своё") throw Error("после второй пересборки: " + JSON.stringify(third.free.value));
-        ''')
-
 
 @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
 class CloudSave(unittest.TestCase):

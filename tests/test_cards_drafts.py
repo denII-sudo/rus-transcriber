@@ -1,0 +1,212 @@
+"""Черновик на странице карточек (№280): набранное в поле ответа и в примечании не теряется (T277c-3, T280-1…5).
+
+Настоящие `card()`, `cardFor()`, `send()`, `persistState()` и `confirms()` на небольшой заглушке DOM (без подмены создания
+карточки): элементы с классами, потомками, `querySelector`, событиями `input` и отправкой формы. Node.js, данные синтетические.
+"""
+import json
+import pathlib
+import shutil
+import unittest
+
+from test_cards_ui_buttons import page
+
+HTML = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
+CARD_SRC = "function card(it) {" + HTML.split("  function card(it) {", 1)[1].split("\n  function render() {", 1)[0].rstrip() + "\n"
+
+DOM = r'''
+  const matches = (n, part) => part.startsWith(".") ? (" " + (n.className || "") + " ").includes(" " + part.slice(1) + " ") : n.tag === part;
+  const walk = (n, f) => { for (const c of n.children) { if (f(c)) return c; const r = walk(c, f); if (r) return r; } return null; };
+  const mk = (tag) => {
+    const n = {tag, className: "", children: [], dataset: {}, style: {}, attrs: {}, listeners: {}, parentElement: null, textContent: "", value: ""};
+    n.append = (...xs) => { for (const x of xs) { if (typeof x === "string") continue; x.parentElement = n; n.children.push(x); } };
+    n.replaceChildren = (...xs) => { n.children = []; n.append(...xs); };
+    n.setAttribute = (k, v) => { n.attrs[k] = v; };
+    n.addEventListener = (type, f) => { (n.listeners[type] = n.listeners[type] || []).push(f); };
+    n.classList = {add: (c) => { n.className = (n.className + " " + c).trim(); }, remove() {}, toggle() {}};
+    n.querySelector = (sel) => {            // «.a b», «.a», «tag»
+      const parts = sel.split(" ");
+      const first = (root, i) => {
+        let found = null;
+        walk(root, (c) => { if (matches(c, parts[i])) { const r = i === parts.length - 1 ? c : first(c, i + 1); if (r) { found = r; return true; } } return false; });
+        return found;
+      };
+      return first(n, 0);
+    };
+    n.querySelectorAll = () => [];
+    n.contains = (x) => x === n || n.children.some((c) => c.contains(x));
+    n.replaceWith = () => {};
+    Object.defineProperty(n, "innerHTML", {set(html) {
+      n.children = []; for (const m of html.matchAll(/<span class="([^"]+)"><\/span>/g)) { const c = mk("span"); c.className = m[1]; n.append(c); }
+    }});
+    return n;
+  };
+  document.createElement = mk; document.createDocumentFragment = () => mk("fragment"); document.createTextNode = (t) => t;
+  document.querySelector = () => null;
+  document.getElementById = () => null;
+  globalThis.window = {};
+  globalThis.render = () => {}; globalThis.goToCard = () => {};
+  const type = (field, text) => { field.value = text; for (const f of field.listeners.input || []) f({}); };     // человек печатает
+  const submit = (form) => { form.onsubmit({preventDefault() {}}); };
+  const freeOf = (el) => el.querySelector(".free input"), noteOf = (el) => el.querySelector(".human-note");
+  const formOf = (el) => el.querySelector(".free");
+  globalThis.card = eval("(" + ''' + json.dumps(CARD_SRC) + r''' + ")");
+  api = {voiceMode: null};
+  man = {version: "v1", items: [], answer_states: {}, conflicts: [], card_conditions: {}};
+  const item = (extra) => ({id: "c1", t: "0:01", speaker: "А", reply: "А: слово", text: "слово", question: "Как?", options: [{label: "да"}, {label: "нет"}],
+                            seen_fp: "fp", ...extra});
+  const free = (text, ts) => ({id: "c1", version: man.version, kind: "free", text, ts, source: "local"});
+  const reset = () => { cardCache.clear(); drafts.clear(); editing.clear(); lostRecords.clear(); answers = {}; live = {}; };
+'''
+
+
+@unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+class Drafts(unittest.TestCase):
+    def run_page(self, body):
+        result = page(DOM + body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_human_edit_survives_rebuild_over_prefilled_text(self):
+        """T277c-3: в «Изменить ответ» поле заполнено прежним текстом страницы; человек его изменил или стёр, карточка пересобралась
+        из-за чужого ответа — набранное остаётся; не тронутое человеком заменяется новым подставленным; примечание переносится."""
+        self.run_page(r'''
+          const it = item(); man.items = [it];
+          const edit = (typed, change) => {
+            reset(); editing.add("c1"); answers = {c1: free("старый", "t1")};
+            const first = cardFor(it);
+            if (freeOf(first).value !== "старый") throw Error("поле «Изменить ответ» не заполнено: " + freeOf(first).value);
+            if (typed !== undefined) type(freeOf(first), typed);
+            type(noteOf(first), "заметка");
+            change();
+            const second = cardFor(it);
+            if (second === first) throw Error("карточка не пересобрана");
+            if (noteOf(second).value !== "заметка") throw Error("примечание не перенесено: " + noteOf(second).value);
+            return freeOf(second).value;
+          };
+          let v = edit("набрал сам", () => { answers = {c1: free("с другой вкладки", "t2")}; });
+          if (v !== "набрал сам") throw Error("набранное затёрто: " + JSON.stringify(v));
+          v = edit("", () => { answers = {c1: free("с другой вкладки", "t2")}; });
+          if (v !== "") throw Error("стёртое поле заполнено: " + JSON.stringify(v));
+          v = edit(undefined, () => { answers = {c1: free("с другой вкладки", "t2")}; });
+          if (v !== "с другой вкладки") throw Error("не тронутое поле: " + JSON.stringify(v));
+          v = edit(undefined, () => editing.delete("c1"));
+          if (v !== "") throw Error("подставленное страницей перенесено: " + JSON.stringify(v));
+          v = edit("своё", () => editing.delete("c1"));
+          if (v !== "своё") throw Error("набранное потеряно: " + JSON.stringify(v));
+        ''')
+
+    def test_draft_does_not_move_to_another_place_after_pack_rebuild(self):
+        """T280-1: пакет пересобран (другая версия), у карточки тот же id, но это другое место: набранное для прежнего не попадает
+        в поле нового. Новая редакция того же места в той же версии текст получает (К-17: «ваш текст остался в поле»)."""
+        self.run_page(r'''
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it);
+          type(freeOf(first), "для прежнего места"); type(noteOf(first), "заметка прежнего");
+          // та же версия, редакция выросла — текст остаётся
+          const revised = {...it, rev: 2, question: "Как теперь?"};
+          man.items = [revised];
+          let c = cardFor(revised);
+          if (c === first || freeOf(c).value !== "для прежнего места" || noteOf(c).value !== "заметка прежнего") throw Error("новая редакция: " + freeOf(c).value);
+          // пакет пересобран: версия другая — другое место с тем же id
+          man.version = "v2";
+          const other = {...it, text: "другое", question: "Что здесь?"}; man.items = [other];
+          c = cardFor(other);
+          if (freeOf(c).value !== "" || noteOf(c).value !== "") throw Error("черновик ушёл в другое место: " + freeOf(c).value + "/" + noteOf(c).value);
+          // и не возвращается позже в той же версии
+          type(freeOf(c), "новое"); const again = cardFor({...other, rev: 2});
+          if (freeOf(again).value !== "новое") throw Error("свой черновик новой версии: " + freeOf(again).value);
+        ''')
+
+    def test_draft_survives_card_without_fields(self):
+        """T280-2: карточка стала неприменимой (поля ответа и примечания нет), потом снова применима: черновик на месте."""
+        self.run_page(r'''
+          const it = item(); man.items = [it]; reset();
+          answers = {c1: {id: "c1", version: "v1", option: 0, ts: "t1", source: "local"}};
+          const first = cardFor(it);
+          type(freeOf(first), "набираю ответ"); type(noteOf(first), "заметка");
+          man.card_conditions = {c1: {cannot_apply: true}};              // место изменилось: ответ не внесётся
+          const stale = cardFor(it);
+          if (freeOf(stale)) throw Error("у неприменимой карточки есть поле ответа");
+          man.card_conditions = {};
+          const back = cardFor(it);
+          if (back === stale || freeOf(back).value !== "набираю ответ") throw Error("черновик потерян: " + (freeOf(back) && freeOf(back).value));
+          if (noteOf(back).value !== "заметка") throw Error("примечание потеряно: " + (noteOf(back) && noteOf(back).value));
+        ''')
+
+    def test_unchanged_prefill_sent_again_stays_in_field(self):
+        """T280-4: «Изменить ответ», «Записать» без правки, связь оборвалась, режим изменения снят, карточка пересобралась:
+        текст остаётся в поле, повторить можно сразу."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const it = item(); man.items = [it]; reset(); editing.add("c1"); answers = {c1: free("прежний текст", "t1")};
+          global.fetch = async (url) => { if (url === "api/answer") throw new TypeError("Failed to fetch"); return {ok: true, status: 200, json: async () => ({answers: {c1: free("прежний текст", "t1")}})}; };
+          api = localApi();
+          const first = cardFor(it);
+          submit(formOf(first));                                          // «Записать» с тем же текстом
+          await new Promise((done) => setTimeout(done, 20));
+          if (editing.has("c1")) throw Error("режим изменения не снят");
+          const second = cardFor(it);
+          if (second === first) throw Error("карточка не пересобрана");
+          if (freeOf(second).value !== "прежний текст") throw Error("текст не остался в поле: " + JSON.stringify(freeOf(second).value));
+        ''')
+
+    def test_unknown_outcome_is_not_confirmed_by_another_revision(self):
+        """T280-5: ответ, отправленный на редакцию 1, потерян; перечитанный ответ на редакцию 2 с тем же вариантом и примечанием
+        его не подтверждает; ответ на ту же редакцию — подтверждает."""
+        self.run_page(r'''
+          global.setTimeout = () => 0;
+          const mode = {textContent: "", style: {}};
+          document.getElementById = (id) => id === "mode-note" ? mode : null;
+          note = (text) => { mode.textContent = text; };
+          flash = () => {};
+          const it = item(); man.items = [it]; reset();
+          global.fetch = async (url) => { if (url === "api/answer") throw new TypeError("Failed to fetch"); return {ok: true, status: 200, json: async () => ({answers: {}})}; };
+          api = localApi();
+          const card1 = cardFor(it); type(noteOf(card1), "сверил");
+          await send(it, {option: 1}, card1.querySelector(".state"));
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения: " + mode.textContent);
+          const got = (rev) => ({id: "c1", version: "v1", kind: "option", option: 1, human_note: "сверил", ts: "t2", source: "local", ...(rev > 1 ? {rev} : {})});
+          resolveLost({c1: got(2)});
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("другая редакция подтвердила: " + mode.textContent);
+          resolveLost({c1: {...got(1), version: "v2"}});
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("другая версия пакета подтвердила: " + mode.textContent);
+          resolveLost({c1: got(1)});
+          if (mode.textContent !== "") throw Error("та же редакция не подтвердила: " + mode.textContent);
+        ''')
+
+    def test_draft_and_unknown_outcome_survive_page_reload(self):
+        """T280-3: черновик и невыясненный исход переживают перезагрузку страницы (sessionStorage вкладки); в другой версии
+        пакета — нет."""
+        self.run_page(r'''
+          global.setTimeout = () => 0;
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const mode = {textContent: "", style: {}};
+          document.getElementById = (id) => id === "mode-note" ? mode : null;
+          note = (text) => { mode.textContent = text; };
+          flash = () => {};
+          const it = item(); man.items = [it]; reset(); lostBanner = "";
+          global.fetch = async (url) => { if (url === "api/answer") throw new TypeError("Failed to fetch"); return {ok: true, status: 200, json: async () => ({answers: {}})}; };
+          api = localApi();
+          const first = cardFor(it); type(freeOf(first), "набрано до перезагрузки"); type(noteOf(first), "заметка");
+          await send(it, {option: 1}, first.querySelector(".state"));      // исход неизвестен: запись попадает в хранилище
+          persistState();                                                  // и страница уходит (pagehide)
+          // «перезагрузка»: память страницы пуста, хранилище вкладки осталось
+          cardCache.clear(); drafts.clear(); lostRecords.clear(); lostBanner = ""; mode.textContent = "";
+          if (!restoreState()) throw Error("невыясненный исход не восстановлен");
+          if (!mode.textContent.startsWith("Карточка c1: Связь с программой оборвалась")) throw Error("нет предупреждения: " + mode.textContent);
+          const reloaded = cardFor(it);
+          if (freeOf(reloaded).value !== "набрано до перезагрузки" || noteOf(reloaded).value !== "заметка") throw Error("черновик не вернулся: " + freeOf(reloaded).value);
+          // другая версия пакета — чужие черновики и предупреждения не нужны
+          cardCache.clear(); drafts.clear(); lostRecords.clear(); man.version = "v2";
+          if (restoreState() || drafts.size || lostRecords.size) throw Error("восстановлено для другой версии пакета");
+        ''')
+
+    def test_page_wiring(self):
+        """Запуск страницы: состояние восстанавливается до первого чтения списка, сохраняется при вводе и уходе со страницы."""
+        start = HTML.split("async function start()", 1)[1]
+        self.assertLess(start.index("restoreState();"), start.index("answers = await api.load();"))
+        self.assertIn('$("list").addEventListener("input", persistState)', HTML)
+        self.assertIn('window.addEventListener("pagehide", persistState)', HTML)
+
+
+if __name__ == "__main__":
+    unittest.main()
