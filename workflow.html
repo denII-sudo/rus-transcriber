@@ -244,23 +244,27 @@ async function startAgain(rid, cloud, gen) {
   if (gen !== detailGen) return;
   const d = await post("api/launch/again", {request_id: rid, allow_cloud_model: cloud});
   loadRequests();
+  const o = launchOutcome(d);
   if (gen !== detailGen) {                  // T274b-3: пока ждали ответ, человек открыл другую запись — не уводим его
-    const what = d.state === "interrupted" ? "сохранён, но запуск не подтвердился"
-      : d.state ? `не запущен (${d.note || d.state})` : "запущен";
-    say(`Новый запрос ${d.request_id} ${what}; прежний ${rid} отменён. Он есть в списке запросов, открытая запись не переключена.`,
-        !!d.state);
+    say(`${o.text} Прежний запрос ${rid} отменён. Новый запрос есть в списке запросов, открытая запись не переключена.`, o.bad);
     return;
   }
   openRequest(d.request_id);
-  if (d.state === "interrupted") {
-    say(`Новый запрос ${d.request_id} сохранён, но запуск не подтвердился: ${d.note || ""} Можно запустить снова или отменить. Прежний запрос отменён.`, true);
-  } else if (d.state) {                       // T274e-1: запуск не подтвердился, а запрос уже отменён или сдвинулся
-    say(`Новый запрос ${d.request_id} не запущен: ${d.note || d.state} Прежний запрос отменён.`, true);
-  } else {
-    say(`Запрос запущен заново: ${d.request_id}. Прежний запрос отменён.`);
-  }
+  say(`${o.text} Прежний запрос ${rid} отменён.`, o.bad);
 }
 
+// T274f: текст об исходе запуска — только по состоянию, которое вернул сервер (d.state), а не по тому, какой
+// веткой шёл код: обычный запуск, «Запустить снова», сбой запуска, отмена человеком в это время.
+function launchOutcome(d) {
+  const id = d.request_id, note = d.note ? " " + d.note : "";
+  if (d.state === "starting" || d.state === "running")
+    return {text: `Запрос ${id} запущен: обработка идёт в фоне; обновляйте состояние.${note}`, bad: !!d.note};
+  if (d.state === "interrupted")
+    return {text: `Запрос ${id} сохранён, но запуск не подтвердился.${note} Можно запустить снова или отменить.`, bad: true};
+  if (d.state === "failed")
+    return {text: `Запрос ${id} отменён, обработка по нему не идёт.${note}`, bad: true};
+  return {text: `Запрос ${id}: состояние «${d.state || "неизвестно"}».${note} Обновите экран.`, bad: true};
+}
 async function launchAgain() {
   const rid = requestId, gen = detailGen;
   const fresh = await call(`api/status?request_id=${encodeURIComponent(rid)}`);
@@ -1071,21 +1075,30 @@ async function startRequest(audio, cloudAnswer, ticket, gen) {
   try { d = await post("api/start", body); } catch (ex) {
     if (ex.data && ex.data.cloud_question) {
       if (stale(gen)) { say(STALE_NOTE, true); return; }
-      showCloudQuestion(ex.data.cloud_question, audio, gen); say(ex.message, true); return;
+      const q = ex.data.cloud_question;
+      showCloudQuestion(q, audio, gen);
+      say(ex.message + (q.closed_request_id ? " " + closedNote(q) : ""), true);
+      if (q.closed_request_id) loadRequests();
+      return;
     }
     throw ex;
   }
   $("cloud-question").innerHTML = "";
-  say(`Запрос сохранён: ${d.request_id}. Обработка идёт в фоне; обновляйте состояние.` +
-    (d.warnings && d.warnings.length ? " Внимание: " + d.warnings.join(" ") : ""));
+  const o = launchOutcome(d);
+  say(o.text + (d.warnings && d.warnings.length ? " Внимание: " + d.warnings.join(" ") : ""), o.bad);
   openRequest(d.request_id); loadRequests();
 }
 // БД-8б (а): запись в облачной папке — вопрос своими кнопками страницы (окна браузера не используются); ответ
 // проверяет и записывает сервер, без него запуска нет
+// T274f-3: папка изменилась уже после создания запроса — тот запрос закрыт до запуска; человек видит его номер
+// и состояние рядом с новым вопросом, повторять его не предлагается (ответ на вопрос создаст новый запрос)
+const closedNote = q => `Прежний запрос ${q.closed_request_id} закрыт до запуска (состояние «${q.closed_state || "неизвестно"}»): ` +
+  "обработка по нему не идёт, повторять его не нужно.";
 function showCloudQuestion(q, audio, gen) {
   const box = $("cloud-question");
   box.innerHTML = "";
   box.append(node("p", "Обработка ещё не запущена. " + q.text, "warn"));
+  if (q.closed_request_id) box.append(node("p", closedNote(q), "warn"));
   box.append(node("p", "Запись: " + audio + ". Папка с аудио: " + (q.folder_path || q.folder), "muted"));
   const bar = node("div", "", "bar");
   const choice = (label, answer) => {

@@ -267,6 +267,25 @@ def mark_launch_interrupted(store, request_id):
     return True
 
 
+def close_unstarted(store, request_id, reason):
+    """Запрос создан, но worker точно не запускался (например, вопрос об облачной папке): закрыть — `failed`,
+    ASR `abandoned` с объяснением; «Запустить снова» у него нет (T274f-3). Только из `queued`/`starting` без записи.
+    -> True, если закрыт."""
+    with store._transaction():
+        now = storage._now()
+        changed = store.db.execute(
+            "UPDATE workflow_requests SET state='failed', updated_at=? WHERE request_id=? "
+            "AND state IN ('queued', 'starting') AND recording_id IS NULL", (now, request_id)).rowcount
+        if not changed:
+            return False
+        store.db.execute("UPDATE workflow_runs SET state='abandoned', updated_at=? WHERE request_id=? AND kind='asr'",
+                         (now, request_id))
+        store.db.execute("UPDATE workflow_steps SET state='abandoned', result_json=?, updated_at=? WHERE run_id IN "
+                         "(SELECT run_id FROM workflow_runs WHERE request_id=? AND kind='asr')",
+                         (storage._json({"reason": reason}), now, request_id))
+    return True
+
+
 def check_worker_result_allowed(store, request_id, context, source):
     """Внутри транзакции сохранения результата worker: запрос всё ещё ждёт результат этого запуска.
 

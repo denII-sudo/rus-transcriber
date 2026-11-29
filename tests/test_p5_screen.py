@@ -738,7 +738,7 @@ class P5ScreenHTTPTests(unittest.TestCase):
           log.push({path, body, again_disabled: $("launch-again").disabled});
           if (onPost) onPost();
           await new Promise(resolve => setTimeout(resolve, 5));
-          return nextReply || {request_id: "new"};
+          return nextReply || {request_id: "new", state: "starting"};
         };
         const say = (text, bad) => { messages.push({text, bad: !!bad}); };
         const openRequest = id => { opened.push(id); }; const loadRequests = () => {}; const loadStatus = () => { reloaded++; };
@@ -779,6 +779,10 @@ class P5ScreenHTTPTests(unittest.TestCase):
           out.unknown = await scenario(status(policy(false)), open, () => {
             nextReply = {request_id: "new", state: "interrupted", note: "Исход запуска неизвестен."}; });
           out.started = await scenario(status(policy(false)), open);
+          // T274f-2: исход запуска неизвестен, а запрос уже running — экран говорит «обработка идёт», не «не запущен»
+          out.running = await scenario(status(policy(false)), open, () => {
+            nextReply = {request_id: "new", state: "running",
+                         note: "Исход запуска неизвестен; состояние запроса сейчас — «running». Обновите экран."}; });
           // T274e-1: новый запуск не подтвердился, а запрос уже отменён — предупреждение без «запустить снова»
           out.cancelled = await scenario(status(policy(false)), open, () => {
             nextReply = {request_id: "new", state: "failed", note: "Исход запуска неизвестен; состояние «failed»."}; });
@@ -814,6 +818,9 @@ class P5ScreenHTTPTests(unittest.TestCase):
         self.assertTrue(shown and shown[0]["bad"] and "Исход запуска неизвестен" in shown[0]["text"])
         self.assertTrue(all(not m["bad"] for m in out["started"]["messages"]))
         self.assertEqual(out["started"]["opened"], ["new"])
+        running = out["running"]["messages"]
+        self.assertTrue(running and all("обработка идёт" in m["text"] and "не запущен" not in m["text"]
+                                        for m in running), running)
         cancelled = out["cancelled"]["messages"]
         self.assertTrue(cancelled and all(m["bad"] for m in cancelled), cancelled)
         self.assertTrue(any("«failed»" in m["text"] for m in cancelled), cancelled)
@@ -824,6 +831,72 @@ class P5ScreenHTTPTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in out["during"]["posts"]], ["api/launch/again"])
         self.assertEqual(out["during"]["opened"], [])
         self.assertTrue(any("new" in m["text"] and "не переключена" in m["text"] for m in out["during"]["messages"]))
+
+    @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+    def test_start_button_text_follows_server_state(self):
+        """T274f-1, T274f-3: обычный запуск — текст по состоянию из ответа сервера; закрытый до запуска запрос
+        виден рядом с новым вопросом об облачной папке (JavaScript в Node с подставным DOM)."""
+        html = (Path(workflow_page.__file__).parent / "workflow.html").read_text(encoding="utf-8")
+        esc = [line for line in html.splitlines() if line.startswith("const esc = ")][0]
+        outcome = html[html.index("function launchOutcome(d)"):html.index("async function showVerify()")]
+        start = html[html.index("let audioGen = 0;"):html.index('$("start").onclick')]
+        program = esc + chr(10) + """
+        let messages = [], reply = null, failure = null, opened = [], listed = 0;
+        const els = {};
+        const mk = () => ({innerHTML: "", checked: false, value: "", children: [], append(x) { this.children.push(x); }});
+        const $ = id => els[id] || (els[id] = mk());
+        const node = (tag, text, cls) => ({tag, text, cls, onclick: null, children: [], append(x) { this.children.push(x); }});
+        const speakerHints = () => ({});
+        const post = async () => { if (failure) throw failure; return reply; };
+        const say = (text, bad) => { messages.push({text, bad: !!bad}); };
+        const openRequest = id => { opened.push(id); }; const loadRequests = () => { listed++; };
+        """ + outcome + start + """
+        async function run(r, f) {
+          messages = []; opened = []; listed = 0; reply = r; failure = f || null;
+          Object.keys(els).forEach(key => delete els[key]);
+          await startRequest("C:/a.wav", null, null, audioGen);
+          return {messages, opened, listed, box: $("cloud-question").children.map(c => c.text)};
+        }
+        (async () => {
+          const out = {};
+          out.starting = await run({request_id: "n1", state: "starting"});
+          out.interrupted = await run({request_id: "n2", state: "interrupted", note: "Исход запуска неизвестен."});
+          out.failed = await run({request_id: "n3", state: "failed", note: "состояние «failed»"});
+          const question = {text: "Запись в облачной папке.", scopes: ["folder"], folder: "f", folder_path: "C:/x",
+                            ticket: "t", closed_request_id: "old-1", closed_state: "failed"};
+          out.cloud = await run(null, Object.assign(new Error("Нужен ответ о документах."),
+                                                    {data: {cloud_question: question}}));
+          console.log(JSON.stringify(out));
+        })();
+        """
+        result = subprocess.run([shutil.which("node")], input=program, capture_output=True, text=True,
+                                encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual([(m["bad"], "обработка идёт" in m["text"]) for m in out["starting"]["messages"]],
+                         [(False, True)])
+        for key in ("interrupted", "failed"):              # T274f-1: не «обработка идёт в фоне»
+            with self.subTest(key=key):
+                self.assertTrue(out[key]["messages"] and all(m["bad"] and "обработка идёт" not in m["text"]
+                                                             for m in out[key]["messages"]), out[key])
+        self.assertIn("запуск не подтвердился", out["interrupted"]["messages"][0]["text"])
+        # T274f-3: и вопрос, и закрытый запрос с номером и состоянием; повтор его не предлагается
+        self.assertTrue(any("old-1" in text and "«failed»" in text for text in out["cloud"]["box"]), out["cloud"])
+        self.assertTrue(any("old-1" in m["text"] for m in out["cloud"]["messages"]), out["cloud"])
+        self.assertFalse(any("запустить снова" in m["text"].lower() for m in out["cloud"]["messages"]))
+        self.assertEqual(out["cloud"]["listed"], 1)
+
+    def test_closed_request_reaches_the_page_with_the_cloud_question(self):
+        """T274f-3: ответ 409 страницы передаёт номер и состояние закрытого запроса вместе с вопросом."""
+        question = {"text": "Запись в облачной папке.", "client": "Synthetic", "scopes": ["folder"], "folder": "f",
+                    "folder_path": "C:/synthetic", "closed_request_id": "old-1", "closed_state": "failed"}
+        audio = str(self.base / "a.wav")
+        with mock.patch.object(core, "start_workflow", side_effect=core.CloudQuestion(question)):
+            status, body = self.post("api/start", {"audio": audio, "require_conspect": False,
+                                                   "allow_cloud_model": False})
+        self.assertEqual(status, 409)
+        self.assertEqual((body["cloud_question"]["closed_request_id"], body["cloud_question"]["closed_state"]),
+                         ("old-1", "failed"))
 
     def interrupted_request_with(self, policy):
         source = self.base / "synthetic.wav"

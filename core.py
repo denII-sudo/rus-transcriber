@@ -512,27 +512,39 @@ def start_workflow(audio_path, policy=None, cloud_answer=None):
                                 workflow_context=request["context"], workflow_request_id=request_id,
                                 cloud_answer=cloud_answer, **extra)
         except CloudQuestion as ex:
-            # папка документов сменилась между проверкой выше и запуском (ссылка перенаправлена): не запущено точно;
-            # запрос закрыт, вопрос — человеку, а не молчаливый «interrupted» (T276b-2)
-            workflow.mark_launch_interrupted(store, request_id)
-            raise CloudQuestion({**ex.question, "closed_request_id": request_id}) from None
-        except Exception:
-            if workflow.mark_launch_interrupted(store, request_id):
-                return {"request_id": request_id, "job_id": job_id, "state": "interrupted",
-                        "note": "Исход запуска неизвестен; автоматический повтор отключён."}
-            # T274e-1: пометки нет (запрос уже отменён или сдвинулся) — отвечаем его настоящим состоянием
+            # папка документов сменилась между проверкой выше и запуском (ссылка перенаправлена): не запущено точно.
+            # Запрос закрывается (failed), а не «interrupted»: иначе у него была бы кнопка «Запустить снова», и ответ
+            # на новый вопрос дал бы второй запрос (T274f-3). Человек видит и вопрос, и номер с состоянием закрытого.
             try:
-                state = workflow.get(store, request_id)["state"]
+                workflow.close_unstarted(store, request_id, (
+                    "Папка документов записи изменилась между проверками: человеку задан новый вопрос о документах. "
+                    "Этот запрос закрыт, обработка по нему не запускалась."))
             except Exception:
-                state = "unknown"
+                pass                                    # не закрыт — ниже честно сказано его состояние
+            raise CloudQuestion({**ex.question, "closed_request_id": request_id,
+                                 "closed_state": _workflow_state(store, request_id)}) from None
+        except Exception:
+            marked = workflow.mark_launch_interrupted(store, request_id)
+            state = "interrupted" if marked else _workflow_state(store, request_id)
+            # T274e-1, T274f-1/2: ответ несёт состояние из базы; экран пишет текст по нему, а не по этой ветке
             return {"request_id": request_id, "job_id": job_id, "state": state,
-                    "note": f"Исход запуска неизвестен; состояние запроса сейчас — «{state}». Обновите экран."}
-        out = {"request_id": request_id, "job_id": job_id}
+                    "note": ("Исход запуска неизвестен; автоматический повтор отключён." if marked else
+                             f"Исход запуска неизвестен; состояние запроса сейчас — «{state}». Обновите экран.")}
+        out = {"request_id": request_id, "job_id": job_id, "state": _workflow_state(store, request_id, "starting")}
         if warnings:
             out["warnings"] = warnings
         return out
     finally:
         store.close()
+
+
+def _workflow_state(store, request_id, fallback="unknown"):
+    """Состояние запроса из базы для ответа экрану; прочитать не удалось — `fallback`."""
+    import workflow
+    try:
+        return workflow.get(store, request_id)["state"]
+    except Exception:
+        return fallback
 
 
 def workflow_status(request_id):
@@ -910,7 +922,14 @@ def workflow_launch_again(request_id, allow_cloud_model):
         # новый запрос либо не создан, либо создан, но не запущен (его номер — в ошибке).
         created = getattr(ex, "request_id", None)
         detail = f"{type(ex).__name__}: {str(ex)[:200]}"
-        if created:
+        closed = ex.question.get("closed_request_id") if isinstance(ex, CloudQuestion) else None
+        if closed:                                     # T274f-3: новый создан и закрыт до запуска вопросом о папке
+            state = ex.question.get("closed_state") or "unknown"
+            note = (f"этот запрос отменён; новый запрос {closed} закрыт до запуска (состояние «{state}»): "
+                    f"папка документов изменилась, нужен ответ человека о документах")
+            message = (f"Прежний запрос отменён. Новый запрос {closed} закрыт до запуска (состояние «{state}»): "
+                       f"{ex} Запустите обработку обычной формой запуска — она задаст этот вопрос.")
+        elif created:
             note = (f"этот запрос отменён; новый запрос {created} сохранён, но обработка не запускалась ({detail})")
             message = f"Прежний запрос отменён. {ex}"
         else:

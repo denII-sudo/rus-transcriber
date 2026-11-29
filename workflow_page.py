@@ -464,6 +464,9 @@ def make_server(port):
                     except core.CloudQuestion as ex:
                         question = {key: ex.question.get(key) for key in (
                             "text", "client", "scopes", "folder", "folder_path")}
+                        if ex.question.get("closed_request_id"):     # T274f-3: закрытый до запуска запрос — видно
+                            question.update(closed_request_id=ex.question["closed_request_id"],
+                                            closed_state=ex.question.get("closed_state") or "unknown")
                         return self._send(409, {"error": str(ex), "cloud_question": _ticketed(audio, question)})
                 if u in ("api/backup", "api/backup/check"):
                     destination = str(body.get("destination", "")).strip()

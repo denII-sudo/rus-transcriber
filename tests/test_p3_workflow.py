@@ -690,6 +690,47 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(request["state"], "failed")
         self.assertIsNone(request["launch_note"])
 
+    def start_with_launch(self, launch):
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
+                mock.patch("settings.recording_backend", return_value="sqlite"), \
+                mock.patch.object(core, "_cloud_require", return_value=([], False)), \
+                mock.patch.object(core, "start_transcription", side_effect=launch):
+            return core.start_workflow(self.source, {})
+
+    def test_start_answers_with_state_from_the_database(self):
+        """T274f-1: каждый ответ запуска несёт состояние запроса из базы — по нему экран пишет текст."""
+        self.assertEqual(self.start_with_launch(lambda *a, **k: None)["state"], "starting")
+        failed = self.start_with_launch(mock.Mock(side_effect=OSError("synthetic launch failure")))
+        self.assertEqual(failed["state"], "interrupted")
+
+    def test_failed_launch_of_already_running_request_reports_running(self):
+        """T274f-2: запуск «упал», а worker уже успел перевести запрос в running — ответ running, не «не запущен»."""
+        def running_then_fail(*args, **kwargs):
+            with self.store._transaction():
+                self.store.db.execute("UPDATE workflow_requests SET state='running' WHERE request_id=?",
+                                      (kwargs["workflow_request_id"],))
+            raise OSError("synthetic launch failure")
+
+        result = self.start_with_launch(running_then_fail)
+        self.assertEqual(result["state"], "running")
+        self.assertEqual(workflow.get(self.store, result["request_id"])["state"], "running")
+
+    def test_cloud_folder_change_after_create_closes_request_without_relaunch(self):
+        """T274f-3: папка документов сменилась после создания запроса — вопрос человеку несёт номер и состояние
+        закрытого запроса, а сам запрос отменён (без «Запустить снова»): ответ на вопрос не даст второго запроса."""
+        def folder_changed(*args, **kwargs):
+            raise core.CloudQuestion({"text": "Запись в облачной папке.", "client": "Synthetic", "scopes": ["folder"],
+                                      "folder": "f", "folder_path": "C:/synthetic"})
+
+        with self.assertRaises(core.CloudQuestion) as caught:
+            self.start_with_launch(folder_changed)
+        question = caught.exception.question
+        self.assertEqual(question["closed_state"], "failed")
+        request = workflow.get(self.store, question["closed_request_id"])
+        self.assertEqual(request["state"], "failed")
+        self.assertIsNone(request["launch_note"])
+
     def test_launch_again_failed_history_fix_does_not_hide_the_message(self):
         """T274c-2: и запись исправленной причины не удалась — человек всё равно видит понятный отказ."""
         request_id, _status, _target = self.interrupted_request_for_worker()
