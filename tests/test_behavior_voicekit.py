@@ -8,6 +8,7 @@
 T296-5…7). Песочница удаляется после процесса."""
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -148,16 +149,51 @@ class VoiceKitTests(unittest.TestCase):
         self.assertEqual(status, 0, output[-3000:])
         self.assertEqual(json.loads(output.strip().splitlines()[-1]), {"program": [], "environment": True})
 
+    def test_sandbox_is_removed_after_success_and_kept_after_failure(self):
+        """T296-8: после успешного процесса песочницы нет; после сбоя и таймаута она остаётся, путь — в сообщении."""
+        status, output, _ = sandboxed.spawn("import sandboxed\nprint('песочница:', sandboxed.root())\n")
+        self.assertEqual(status, 0, output)
+        self.assertFalse(Path(output.split("песочница:", 1)[1].strip()).exists())
+        status, output, _ = sandboxed.spawn("import sandboxed\nraise SystemExit(3)\n")
+        self.assertEqual(status, 3, output)
+        kept = Path(output.split(sandboxed.KEPT, 1)[1].strip())
+        self.assertTrue((kept / "data").is_dir(), output)
+        shutil.rmtree(kept)                                  # оставленную нарочным сбоем — убрать
+        with self.assertRaisesRegex(AssertionError, "не закончился за 1 с") as caught:
+            sandboxed.spawn("import time\ntime.sleep(30)\n", timeout=1)
+        kept = Path(str(caught.exception).split(sandboxed.KEPT, 1)[1].strip())
+        self.assertTrue(kept.is_dir(), caught.exception)
+        shutil.rmtree(kept)
+
+    def test_skip_in_sandbox_process_fails_the_test(self):
+        """T296-9: пропуск в процессе песочницы снаружи — падение с причиной, а не зелёный тест."""
+        with self.assertRaises(AssertionError) as caught:
+            sandboxed.run_test(self, "_skips_inside")
+        self.assertIn("пропуск в процессе песочницы", str(caught.exception))
+        self.assertIn("нарочный пропуск", str(caught.exception))
+        kept = Path(str(caught.exception).split(sandboxed.KEPT, 1)[1].strip())
+        shutil.rmtree(kept)                                  # оставленную нарочным сбоем — убрать
+
+    def _skips_inside(self):
+        self.skipTest("нарочный пропуск")
+
     def test_nothing_is_written_outside_sandbox(self):
-        """T296-1, T296-6, T296-7: два прогона worker с автопополнением в процессе песочницы. Временная папка
-        процесса тестов и его папка данных (`RUS_TRANSCRIBER_DATA`, если задана) до и после совпадают; снимок —
-        до первого импорта программы в процессе сценария (в процессе тестов программа не загружается)."""
-        outer = [Path(tempfile.gettempdir())]
-        if os.environ.get("RUS_TRANSCRIBER_DATA", "").strip():
-            outer.append(Path(os.environ["RUS_TRANSCRIBER_DATA"]))
-        before = {str(folder): tree(folder) for folder in outer}
-        sandboxed.run_test(self, "_two_runs_with_learning")
-        self.assertEqual({str(folder): tree(folder) for folder in outer}, before)
+        """T296-1, T296-6, T296-7, T296-10: два прогона worker с автопополнением в процессе песочницы.
+        Процесс тестов получает на время прогона свои пустые папку данных и TEMP (`outer`): всё, что процесс
+        сценария мог бы записать мимо песочницы (унаследованные `RUS_TRANSCRIBER_DATA`, TEMP/TMP), попало бы туда.
+        После успешного процесса там пусто: песочница, созданная в этом TEMP, удалена. Чужие процессы и другие
+        группы в эти папки не пишут — сравнение не зависит от параллельных прогонов. Снимок — до первого импорта
+        программы в процессе сценария (в процессе тестов программа не загружается)."""
+        from unittest import mock
+        outer = Path(tempfile.mkdtemp(prefix="rt-voicekit-outer-"))
+        data, temp = outer / "data", outer / "temp"
+        data.mkdir()
+        temp.mkdir()
+        env = {"RUS_TRANSCRIBER_DATA": str(data), "TEMP": str(temp), "TMP": str(temp), "TMPDIR": str(temp)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(tempfile, "tempdir", str(temp)):
+            sandboxed.run_test(self, "_two_runs_with_learning")
+        self.assertEqual((tree(data), tree(temp)), ({}, {}), f"запись мимо песочницы; папка оставлена: {outer}")
+        shutil.rmtree(outer)                                # только после успеха (T296-8)
 
     def _two_runs_with_learning(self):
         import confirm
