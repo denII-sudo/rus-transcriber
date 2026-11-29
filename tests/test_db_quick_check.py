@@ -77,10 +77,60 @@ class QuickCheckTests(unittest.TestCase):
         make_store(self.main)
         self.assertIs(dbguard.quick_check(self.main)["ok"], True)
         damage_page(self.main)
+        before = self.main.read_bytes()
         result = dbguard.quick_check(self.main)
         self.assertIs(result["ok"], False)
         self.assertTrue(result["messages"])
-        self.assertFalse(any(Path(str(self.main) + s).exists() for s in ("-wal", "-shm")), "проверка без следов")
+        self.assertEqual(self.main.read_bytes(), before, "живой читатель основной файл не меняет")
+
+    def test_read_error_is_not_damage(self):
+        """S264-2: «disk I/O error» и подобное — проверить не удалось, а не повреждение; не запоминается."""
+        make_store(self.main)
+
+        class Unreadable:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("disk I/O error")
+
+            def close(self):
+                pass
+
+        with mock.patch.object(storage, "_connect_live_readonly", return_value=Unreadable()):
+            self.assertIsNone(dbguard.quick_check(self.main)["ok"])
+            recordings.open_store().close()                      # запись не остановлена
+        self.assertIsNone(dbguard.state())
+        recordings.open_store().close()
+        self.assertIs(dbguard.state()["ok"], True, "следующее открытие проверило заново")
+
+    def test_open_error_without_damage_code_is_not_damage(self):
+        cause = sqlite3.OperationalError("unable to open database file")
+        error = storage.UnsupportedSchema("invalid or unsupported database")
+        error.__cause__ = cause
+        make_store(self.main)
+        with mock.patch.object(storage, "_connect_live_readonly", side_effect=error):
+            self.assertIsNone(dbguard.quick_check(self.main)["ok"])
+
+    def test_self_check_failure_stops_writes(self):
+        """T264-3: самопроверка нашла порчу после удачной проверки при открытии — запись тоже останавливается."""
+        make_store(self.main)
+        recordings.open_store().close()                          # успех запомнен
+        damage_page(self.main)
+        self.assertEqual(selfcheck.run_database()["state"], "damaged")
+        with self.assertRaises(dbguard.Damaged):
+            recordings.open_store()
+        self.assertIs(dbguard.view()["ok"], False)
+
+    def test_failure_is_checked_again_before_it_is_remembered(self):
+        make_store(self.main)
+        bad = {"ok": False, "messages": ["database disk image is malformed"], "seconds": 0}
+        good = {"ok": True, "messages": [], "seconds": 0}
+        with mock.patch.object(dbguard, "quick_check", side_effect=[bad, good]) as checked:
+            recordings.open_store().close()
+        self.assertEqual(checked.call_count, 2)
+        self.assertIs(dbguard.state()["ok"], True)
+        dbguard._forget_all()
+        with mock.patch.object(dbguard, "quick_check", side_effect=[bad, dict(bad)]):
+            with self.assertRaises(dbguard.Damaged):
+                recordings.open_store()
 
     def test_not_a_database(self):
         self.main.write_bytes(b"not a database at all" * 200)
@@ -152,6 +202,21 @@ class QuickCheckTests(unittest.TestCase):
         self.assertIn("database", report["summary"])
         self.assertNotIn(str(self.base), str(report["database"]), "без путей")
         self.assertNotIn("database", selfcheck.run(tests=False, repo=False, morph=False, database=False))
+
+    def test_self_check_outside_program_does_not_import_paths(self):
+        """K: установщик запускает selfcheck.py без RUS_TRANSCRIBER_DATA — paths не импортируется, база не та."""
+        make_store(self.main)
+        with mock.patch.dict(sys.modules):
+            del sys.modules["paths"]
+            part = selfcheck.run_database()
+            self.assertNotIn("paths", sys.modules)
+        self.assertEqual(part["state"], "not_checked")
+        self.assertTrue(part["ok"])
+
+    def test_damaged_text_names_the_restore_command(self):
+        """J: на экране только создание резерва — текст ведёт к команде восстановления."""
+        self.assertIn("rt.py db-restore", dbguard.DAMAGED_TEXT)
+        self.assertNotIn("экран «Резерв состояния»", dbguard.DAMAGED_TEXT)
 
 
 if __name__ == "__main__":
