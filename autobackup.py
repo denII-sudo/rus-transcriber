@@ -32,7 +32,8 @@
 
 Защита от вытеснения испорченными (3.4). Сводка копии: число строк основных таблиц и время последней записи. Если
 по сравнению с прежней копией что-то уменьшилось или время откатилось, копия подозрительная: она кладётся в
-auto/suspect, ничего не удаляется, человек предупреждён. Уменьшение законно только после восстановления: база —
+auto/suspect, обычные копии не удаляются (из отложенных — см. O-4 ниже), человек предупреждён. Уменьшение
+законно только после восстановления: база —
 другой файл, другой набор установок и содержимое строк всех таблиц, кроме тех, что восстановление обязано менять
 (RESTORE_TABLES: установки, корни, привязки файлов, очереди записи документов), совпадает с одной из копий описи по
 отпечатку (T266-9, T266b-3, T266c-1). Отпечаток считается по снимку после пометки неактивным, поэтому прерванные
@@ -46,8 +47,9 @@ auto/suspect, ничего не удаляется, человек предуп�
 
 Подозрительная копия с тем же отпечатком и файлом базы, что у последней отложенной, второй раз не сохраняется
 (O-4): та же база день за днём не копится в suspect. Из подозрительных, снятых после самой свежей чистой копии,
-остаются первая и последняя, промежуточные удаляются (решение владельца 29.11.2026); отложенные изменившиеся копии
-описи не удаляются. В предел отложенные не входят.
+остаются первая и последняя, промежуточные удаляются (решение владельца 29.11.2026); копия до повторной потери и
+после неё остаётся, человек предупреждён (О-db4-1). Отложенные изменившиеся копии описи не удаляются. В предел
+отложенные не входят.
 
 Чтение базы для решения и снимка — живым читателем (mode=ro, БД-2): основной файл и -wal не меняются (T266-14).
 
@@ -102,8 +104,9 @@ FAILURES = {
     "publish": "не удалось сохранить новую копию",
     "delete": "не удалось удалить вытесняемую копию (файл занят или защищён) — она осталась",
     "suspect": "новая копия подозрительная: в ней меньше данных или более раннее время, чем в прежней. Она отложена "
-               "отдельно, старые копии не удалялись. Если вы ничего не удаляли и не восстанавливали — база могла "
-               "потерять данные: проверьте записи и попросите помощи",
+               "отдельно, обычные копии не удалялись; из отложенных хранятся первая и последняя (и копии до и после "
+               "повторной потери), промежуточные удаляются. Если вы ничего не удаляли и не восстанавливали — база "
+               "могла потерять данные: проверьте записи и попросите помощи",
     "changed": "одна из сохранённых копий изменилась после записи (не совпала контрольная сумма): она отложена "
                "отдельно, старые копии в этот раз не удалялись. Диск или другая программа могли её испортить — нужна "
                "помощь",
@@ -491,13 +494,14 @@ def _drop_staging(staged):
 
 def _published_twin(folder, manifest, leftover):
     """.incomplete-* — второе имя (жёсткая ссылка) копии описи или отложенной копии в suspect."""
-    targets = [folder.path / entry["name"] for entry in manifest["copies"]] +         [folder.suspect_path / entry["name"] for entry in manifest.get("suspect", [])]
+    targets = [folder.path / entry["name"] for entry in manifest["copies"]] + \
+        [folder.suspect_path / entry["name"] for entry in manifest.get("suspect", [])]
     for target in targets:
         try:
             if not _is_link(leftover) and target.is_file() and os.path.samefile(leftover, target):
                 return True
         except OSError:
-            return False
+            continue                              # О-db4-3: другие цели всё равно проверяются
     return False
 
 
@@ -525,7 +529,8 @@ def leftovers(folder, older_than=None, manifest=None):
     out = []
     try:
         for item in folder.path.iterdir():
-            if INCOMPLETE_RE.match(item.name) and not _is_link(item) and                     not (manifest is not None and _published_twin(folder, manifest, item)):
+            if INCOMPLETE_RE.match(item.name) and not _is_link(item) and \
+                    not (manifest is not None and _published_twin(folder, manifest, item)):
                 st = item.stat()
                 if older_than is None or datetime.now().timestamp() - st.st_mtime > older_than:
                     out.append((item.name, st.st_size))
@@ -822,7 +827,8 @@ def _finish(folder, plan, config, now, tz):
                                                           _known_summaries(manifest))
         if previous is not None and suspicious(previous.get("summary", {}), facts, after_restore=after_restore):
             last = manifest["suspect"][-1] if manifest["suspect"] else {}
-            if last.get("source_file") == entry["source_file"] and                     (last.get("summary") or {}).get("content") == facts["content"]:
+            if last.get("source_file") == entry["source_file"] and \
+                    (last.get("summary") or {}).get("content") == facts["content"]:
                 storage._remove_unpublished(staged)    # O-4: та же подозрительная база — второй копии не нужно
             else:
                 _keep_suspect(folder, manifest, staged, entry)
@@ -960,19 +966,38 @@ def _keep_suspect(folder, manifest, staged, entry):
     _prune_suspects(folder, manifest)
 
 
-def _prune_suspects(folder, manifest):
-    """O-4 (решение владельца 29.11.2026, «Первая и последняя»): из подозрительных копий, снятых после самой свежей
-    чистой копии описи, остаются первая и последняя; промежуточные удаляются. Не трогаются: отложенные изменившиеся
-    копии описи (reason changed), подозрительные до самой свежей чистой, файл не по шаблону, вне auto/suspect, ссылка,
-    с другим размером или SHA-256. Намерение — в описи до удаления (deleting), сбой доводит recover."""
+def _suspects_since_clean(manifest):
+    """Подозрительные копии (не изменившиеся копии описи), снятые после самой свежей чистой копии, по порядку."""
     clean = _newest(manifest)
     since = _utc(clean["taken_at"]) if clean and clean.get("taken_at") else None
-    group = [entry for entry in manifest["suspect"] if entry.get("reason") != "changed" and
-             (since is None or (_utc(entry.get("taken_at")) or since) > since)]
-    for entry in group[1:-1]:
+    return [entry for entry in manifest["suspect"] if entry.get("reason") != "changed" and
+            (since is None or (_utc(entry.get("taken_at")) or since) > since)]
+
+
+def _repeated_losses(group):
+    """О-db4-1: номера копий группы, подозрительных относительно предыдущей отложенной (потеря повторилась)."""
+    return {index for index in range(1, len(group))
+            if suspicious(group[index - 1].get("summary") or {}, group[index].get("summary") or {})}
+
+
+def _prune_suspects(folder, manifest):
+    """O-4 (решение владельца 29.11.2026, «Первая и последняя»): из подозрительных копий, снятых после самой свежей
+    чистой копии описи, остаются первая и последняя; промежуточные удаляются. О-db4-1: промежуточная остаётся, если
+    она подозрительна относительно предыдущей отложенной или следующая подозрительна относительно неё — копия до
+    повторной потери и после неё (единственная копия работы между потерями); человек видит строку о повторной
+    потере. Не трогаются: отложенные изменившиеся копии описи (reason changed), подозрительные до самой свежей чистой, файл не по шаблону, вне auto/suspect, ссылка,
+    с другим размером или SHA-256. Намерение — в описи до удаления (deleting), сбой доводит recover."""
+    group = _suspects_since_clean(manifest)
+    losses = _repeated_losses(group)
+    for index, entry in enumerate(group[1:-1], start=1):
+        if index in losses or index + 1 in losses:
+            continue                              # О-db4-1: копия до повторной потери и после неё — остаются
         target = folder.suspect_path / entry["name"]
         try:
-            if not SUSPECT_RE.match(entry["name"]) or _is_link(folder.suspect_path) or _is_link(target) or                     os.path.normcase(os.path.realpath(target.parent)) !=                     os.path.normcase(os.path.realpath(folder.suspect_path)) or                     target.stat().st_size != entry["size"] or _sha256(target) != entry["sha256"]:
+            if not SUSPECT_RE.match(entry["name"]) or _is_link(folder.suspect_path) or _is_link(target) or \
+                    os.path.normcase(os.path.realpath(target.parent)) != \
+                    os.path.normcase(os.path.realpath(folder.suspect_path)) or \
+                    target.stat().st_size != entry["size"] or _sha256(target) != entry["sha256"]:
                 continue                          # не та копия — не удаляется, остаётся в описи
             entry["deleting"] = True
             folder.save_manifest(manifest)
@@ -1041,6 +1066,10 @@ def status_view(path=None):
         known = folder.load_manifest()
     except (OSError, ValueError, ManifestError):
         known = None
+    if known is not None and _repeated_losses(_suspects_since_clean(known)):
+        lines.append("Автоматический резерв базы: потеря данных повторилась — отложенная копия меньше предыдущей "
+                     "отложенной. Копии до и после каждой потери сохранены в папке подозрительных; проверьте записи и "
+                     "попросите помощи.")
     left = leftovers(folder, older_than=3600, manifest=known)    # свежий может быть идущим снимком другого процесса
     if left:
         lines.append(f"В папке автоматических резервов остались незаконченные файлы после обрыва ({len(left)}, "

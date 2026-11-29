@@ -617,6 +617,46 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.manifest()["suspect"], [{"name": kept.name}])
         self.assertTrue(kept.exists())
 
+    def test_repeated_loss_keeps_the_copy_between_losses(self):
+        """О-db4-1: S1 (первая потеря) → S2…S(k-1) (работа растёт, но меньше чистой) → Sk (вторая потеря, меньше
+        S(k-1)). S(k-1) — единственная копия работы между потерями — не удаляется; Sk тоже; человек предупреждён."""
+        monday = date(2030, 3, 4)
+        with self.counted_users():
+            for day in range(3):
+                for hour in (8, 9, 10):
+                    self.write(local(monday + timedelta(days=day), hour, 0))
+                self.launch(local(monday + timedelta(days=day), 12, 0))
+            other = self.base / "other.sqlite3"
+            shutil.copyfile(self.main, other)
+            store = storage.open_store(other)
+            try:                                           # первая потеря: шесть строк из девяти
+                store.db.execute("DELETE FROM local_users WHERE display_name IN ('u1','u2','u3','u4','u5','u6')")
+            finally:
+                store.close()
+            self.restore(other, "10000000-0000-4000-8000-000000000009")
+            names = []
+            for day in range(3, 6):                        # S1, S2, S3: работа растёт, но строк меньше, чем в чистой
+                self.write(local(monday + timedelta(days=day), 8, 0))
+                self.assertEqual(self.launch(local(monday + timedelta(days=day), 9, 0))["state"], "suspect")
+                names.append(self.manifest()["suspect"][-1]["name"])
+            store = storage.open_store(self.main)
+            try:                                           # вторая потеря: работа S2…S3 пропала
+                store.db.execute("DELETE FROM local_users WHERE display_name IN ('u11', 'u12')")
+            finally:
+                store.close()
+            self.write(local(monday + timedelta(days=6), 8, 0))
+            self.assertEqual(self.launch(local(monday + timedelta(days=6), 9, 0))["state"], "suspect")
+            names.append(self.manifest()["suspect"][-1]["name"])
+            self.write(local(monday + timedelta(days=7), 8, 0))     # после второй потери работа снова растёт
+            self.assertEqual(self.launch(local(monday + timedelta(days=7), 9, 0))["state"], "suspect")
+            names.append(self.manifest()["suspect"][-1]["name"])
+        kept = [entry["name"] for entry in self.manifest()["suspect"]]
+        self.assertNotIn(names[1], kept, "S2 — обычная промежуточная, удалена")
+        for name in (names[0], names[2], names[3], names[4]):  # S1 первая, S3 до потери, S4 после, S5 последняя
+            self.assertIn(name, kept)
+            self.assertTrue((self.folder.suspect_path / name).is_file())
+        self.assertTrue(any("потеря данных повторилась" in line for line in autobackup.status_view()["lines"]))
+
     def held_staging(self):
         """Б29-1: временное имя .incomplete-* не удаляется (файл держит другая программа)."""
         real = Path.unlink
@@ -1010,7 +1050,8 @@ class DailyTests(unittest.TestCase):
                     "thin_pointer": 1, "thin_done": True}
         deleted = []
         folder = mock.Mock(delete_copy=lambda name, size, sha: deleted.append(name))
-        with mock.patch.object(autobackup, "_set_aside_changed", return_value=False),                 mock.patch.object(autobackup, "leftovers", return_value=[]):     # файлов нет: без сверки и остатков
+        with mock.patch.object(autobackup, "_set_aside_changed", return_value=False), \
+                mock.patch.object(autobackup, "leftovers", return_value=[]):     # файлов нет: без сверки и остатков
             self.assertEqual(autobackup.rotate(folder, manifest, 10 ** 9), {"kind": "count"})
         self.assertEqual(len(deleted), 1)
         view = autobackup._question_view({"kind": "count"}, manifest, self.config)
