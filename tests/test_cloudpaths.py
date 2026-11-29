@@ -226,7 +226,8 @@ class TestLowLevelAnswers(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows")
     def test_cloud_files_api_codes(self):
         import ctypes
-        for hr, expected in ((0, True), (0x80070186 - (1 << 32), False), (0x80070186, False)):
+        for hr, expected in ((0, True), (0x80070186 - (1 << 32), False), (0x80070186, False),
+                             (0x80070001 - (1 << 32), False)):        # фильтр Cloud Files не на этом томе (CI)
             fn = mock.MagicMock(return_value=hr)
             with mock.patch.object(ctypes, "WinDLL", lambda *a, **k: types.SimpleNamespace(CfGetSyncRootInfoByPath=fn)):
                 self.assertIs(cloudpaths._cf_sync_root(r"C:\x"), expected, hex(hr))

@@ -36,7 +36,10 @@ _REPARSE_POINT = 0x400
 _CLOUD_FLAGS = 0x40000 | 0x80000 | 0x100000 | 0x400000   # RECALL_ON_OPEN, PINNED, UNPINNED, RECALL_ON_DATA_ACCESS
 _DRIVE_REMOTE = 4
 _NOT_FOUND = (2, 3, 123, 267)           # FILE/PATH_NOT_FOUND, INVALID_NAME, DIRECTORY: записи нет
-_CF_NOT_UNDER_SYNC_ROOT = 0x80070186    # HRESULT ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT: «не облако» (проверено на Windows 11)
+# Ответы CfGetSyncRootInfoByPath «не облако»: ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT (замерено на Windows 11) и
+# ERROR_INVALID_FUNCTION — фильтр Cloud Files не подключён к этому тому, корня синхронизации на нём быть не может
+# (замерено в CI на Windows, диск D:)
+_CF_NOT_UNDER_SYNC_ROOT = (0x80070186, 0x80070001)
 
 
 class _Partial(OSError):
@@ -150,7 +153,7 @@ def _cf_sync_root(directory):
     hr = fn(str(directory), 0, buf, len(buf), ctypes.byref(returned)) & 0xFFFFFFFF
     if hr == 0:
         return True
-    if hr == _CF_NOT_UNDER_SYNC_ROOT:
+    if hr in _CF_NOT_UNDER_SYNC_ROOT:
         return False
     raise OSError(hr, "CfGetSyncRootInfoByPath")      # иной сбой — признак не проверен (T272-1)
 
