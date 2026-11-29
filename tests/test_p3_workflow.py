@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import json
 import shutil
 import tempfile
@@ -62,7 +63,63 @@ class WorkflowTests(unittest.TestCase):
         self.store.close()
         self.store = storage.open_store(self.root / "state.sqlite3")
         self.assertEqual(workflow.get(self.store, ident)["job_id"], job)
+        # Без файла статуса и до срока подтверждения запуска (БД-10) состояние прежнее: «starting».
+        # Раньше этот ассерт не зависел от времени; теперь он сохранён только для запроса моложе срока,
+        # а запрос старше срока без статуса задачи — «interrupted» (см. test_launch_without_status_*).
         self.assertEqual(workflow.observe(self.store, ident, None)["state"], "starting")
+
+    def age_request(self, request, seconds):
+        """Сдвинуть `updated_at` запроса в прошлое: так выглядит запрос, запущенный `seconds` секунд назад."""
+        old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds)).isoformat()
+        with self.store._transaction():
+            self.store.db.execute("UPDATE workflow_requests SET updated_at=? WHERE request_id=?", (old, request))
+
+    def test_launch_without_status_is_interrupted_after_timeout_without_restart(self):
+        request = workflow.create(self.store, self.source)
+        job = workflow.claim_start(self.store, request)
+        self.age_request(request, workflow.LAUNCH_CONFIRM_SEC - 60)
+        self.assertEqual(workflow.observe(self.store, request, None)["state"], "starting")   # ещё рано
+        self.assertIsNone(workflow.get(self.store, request)["launch_note"])
+        self.age_request(request, workflow.LAUNCH_CONFIRM_SEC + 60)
+        observed = workflow.observe(self.store, request, None)
+        self.assertEqual(observed["state"], "interrupted")
+        self.assertEqual(observed["job_id"], job)
+        self.assertIn("не подтвердился", observed["launch_note"])
+        self.assertEqual({item["state"] for item in observed["runs"] if item["kind"] == "asr"}, {"interrupted"})
+        self.assertEqual({item["state"] for item in observed["steps"]}, {"interrupted"})
+        # Повторного запуска нет: резерв job ID не выдаётся второй раз, наблюдение состояние не меняет.
+        with self.assertRaises(storage.Conflict):
+            workflow.claim_start(self.store, request)
+        self.assertEqual(workflow.observe(self.store, request, None)["state"], "interrupted")
+        self.assertEqual(workflow.get(self.store, request)["job_id"], job)
+
+    def test_launch_with_status_is_not_interrupted_by_timeout(self):
+        request = workflow.create(self.store, self.source)
+        workflow.claim_start(self.store, request)
+        self.age_request(request, workflow.LAUNCH_CONFIRM_SEC * 4)
+        self.assertEqual(workflow.observe(self.store, request, {"state": "queued"})["state"], "running")
+
+    def test_late_status_after_interrupted_launch_still_recovers(self):
+        # Если worker всё же запустился после срока, его результат принимается как раньше (interrupted разрешён).
+        request = workflow.create(self.store, self.source)
+        workflow.claim_start(self.store, request)
+        self.age_request(request, workflow.LAUNCH_CONFIRM_SEC + 60)
+        self.assertEqual(workflow.observe(self.store, request, None)["state"], "interrupted")
+        self.assertEqual(workflow.observe(self.store, request, {"state": "running"})["state"], "running")
+
+    def test_timeout_does_not_touch_request_changed_meanwhile(self):
+        request = workflow.create(self.store, self.source)
+        workflow.claim_start(self.store, request)
+        self.age_request(request, workflow.LAUNCH_CONFIRM_SEC + 60)
+        stale = workflow.get(self.store, request)
+        workflow.observe(self.store, request, {"state": "running"})     # другой процесс увидел статус первым
+        result = workflow._interrupt_unconfirmed_launch(self.store, stale)
+        self.assertEqual(result["state"], "running")
+
+    def test_queued_request_without_launch_is_not_interrupted(self):
+        request = workflow.create(self.store, self.source)
+        self.age_request(request, workflow.LAUNCH_CONFIRM_SEC * 4)
+        self.assertEqual(workflow.observe(self.store, request, None)["state"], "queued")
 
     def test_model_result_materializes_and_replay_does_not_duplicate(self):
         request = workflow.create(self.store, self.source, {"require_conspect": True})
@@ -521,10 +578,27 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(workflow.get(self.store, request)["model_task"], legacy)
         payload, md = self.conspect_files(recording)
         # файл версии 1 — прежнего вида: без расшифровки меток и времени
-        self.assertEqual(md, "# Конспект\n\nСоздан моделью; проверка человеком не подтверждена.\n\n"
-                             "Итог блока.\n\nИтог блока.\n")
+        import conspect
+        self.assertTrue(md.startswith("# Конспект\n\nСоздан моделью; проверка человеком не подтверждена.\n\n"
+                                      + conspect.INFO_MARK + "\nСобытие: "))
+        self.assertIn("Составлен: моделью OpenAI через OpenCode\n", md)
+        self.assertTrue(md.endswith("\n\nИтог блока.\n\nИтог блока.\n"))
+        self.assertNotIn("Участники", md)
         self.assertNotIn("speaker_labels", payload)
         self.assertEqual(len(self.store.list_conspects(recording)), 1)
+        self.assertEqual(md.count("Создан моделью"), 1)       # строку ставит render, не дописывает workflow (О260-1)
+        # пересборка (её запускает любой apply_answers / refresh_conspects) не теряет заголовок и оговорку (О260-1)
+        import paths
+        binding = recordings.document_binding(self.store, recording)
+        with mock.patch.object(paths, "STATE_DB", self.root / "state.sqlite3"):
+            conspect.rerender(binding["root"] / binding["paths"]["json"])
+        self.assertEqual(self.store.list_conspects(recording)[0]["current_revision"], 2)    # файл правда пересобран
+        _, rebuilt = self.conspect_files(recording)
+        self.assertTrue(rebuilt.startswith("# Конспект\n\nСоздан моделью; проверка человеком не подтверждена.\n\n"
+                                           + conspect.INFO_MARK + "\n"), rebuilt)
+        self.assertEqual(rebuilt.count("Создан моделью"), 1)
+        self.assertIn("Составлен: моделью OpenAI через OpenCode\n", rebuilt)
+        self.assertTrue(rebuilt.rstrip("\n").endswith("\n\nИтог блока.\n\nИтог блока."))
         # новое поколение задания для того же запроса (явное «начать заново») — уже текущей версии 3
         self.assertEqual(workflow.prepare_model_task(self.store, request), legacy)
         self.assertEqual(workflow.prepare_model_task(self.store, request, restart=True)["version"], 3)
@@ -620,6 +694,9 @@ class WorkflowTests(unittest.TestCase):
         md, _ = conspect.render(obj, data, update_last=False)
         self.assertEqual(md, (
             "# Конспект\n\nСоздан моделью; проверка человеком не подтверждена.\n\n"
+            "<!-- rus-transcriber: сведения шапки, ставит программа -->\n"
+            "Событие: не указано\nДата записи: не установлена\nСоставлен: моделью OpenAI через OpenCode\n"
+            "Стенограмма: версия 2\nМеста разбора: неизвестно (данные разбора не переданы)\n\n"
             "Участники (условные метки; имена — по текущей стенограмме):\n\n"
             "- Участник 1 — Анна Синтетическая; часть реплик в текущей стенограмме: Борис Синтетический\n"
             "- Участник 2 — имя не указано (в стенограмме: Спикер 7)\n"
@@ -630,9 +707,12 @@ class WorkflowTests(unittest.TestCase):
         # после подтверждения человеком на текущей ревизии строка об отсутствии проверки не пишется
         confirmed, _ = conspect.render({**obj, "analysis_revision": 2}, data, update_last=False)
         self.assertTrue(confirmed.startswith("# Конспект\n\nСоздан моделью.\n\n"))
-        # конспект без привязки меток собирается как раньше — без шапки
+        # конспект без привязки меток: без списка участников и времени, но со сведениями шапки (7.6а)
         plain = {key: value for key, value in obj.items() if key != "speaker_labels"}
-        self.assertEqual(conspect.render(plain, data, update_last=False)[0], "[00:00:01]\nТекст раздела.")
+        plain_md = conspect.render(plain, data, update_last=False)[0]
+        self.assertTrue(plain_md.endswith("\n\n[00:00:01]\nТекст раздела."))
+        self.assertNotIn("Участники", plain_md)
+        self.assertIn("Составлен: моделью OpenAI через OpenCode\n", plain_md)
 
     def test_section_time_spans_is_pure_and_tolerates_missing_words(self):
         transcript = {"segments": [

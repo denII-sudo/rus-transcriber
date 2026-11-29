@@ -19,6 +19,10 @@
     python rt.py screen [--port 8766]          # локальный экран в браузере (запуск, состояние, резерв)
     python rt.py workflow-list [--limit 20]    # последние запросы workflow
     python rt.py legacy-read ИМЯ.transcript.json [--offset 0 --limit 40]   # старые файлы записи: только чтение
+    python rt.py legacy-anchor-check [--db ФАЙЛ] [--recording ID] [--summary]
+        # записи из переноса старых файлов: места, привязанные не к тем словам; только чтение
+    python rt.py legacy-anchor-repair [--recording ID] [--apply]
+        # их ремонт: без --apply — план; --apply — подтверждение человека, резерв базы, ревизия от агента
     python rt.py db-backup НОВЫЙ-ФАЙЛ.sqlite3  # проверенная неактивная копия базы состояния
     python rt.py db-init [--check]           # базы нет — создать и выбрать; есть — проверить чтением и выбрать;
         # --check — только сказать, что будет; базу и настройки не меняет
@@ -49,6 +53,7 @@ from pathlib import Path
 import core
 import confirm
 import paths
+import product_policy
 
 
 def out(obj):
@@ -191,6 +196,12 @@ def build():
     wf.add_argument("--named-speakers", action="store_true")
     wf.add_argument("--human-verified", action="store_true")
     wf.add_argument("--participation", choices=["simple", "advanced", "developer"], default="simple")
+    wf.add_argument("--speakers", type=int, default=0, help="сколько голосов на записи (с --approx — примерно)")
+    wf.add_argument("--approx", action="store_true", help="число голосов примерное: от N-1 до N+1")
+    wf.add_argument("--participants", default="", help="«Анна=Аня/Анне, Борис»: имена и формы обращения")
+    wf.add_argument("--group", default="", help="группа голосовых профилей")
+    wf.add_argument("--stray-voices", action="store_true", help="возможны случайные голоса (запас +3)")
+    wf.add_argument("--no-enroll", action="store_true", help="голоса только сопоставлять, профиль не пополнять")
     wf.add_argument("--goal", default=""); wf.add_argument("--question-budget", type=int, default=0)
     ws = sub.add_parser("workflow-status"); ws.add_argument("request")
     wt = sub.add_parser("workflow-task"); wt.add_argument("request")
@@ -213,6 +224,16 @@ def build():
     lr = sub.add_parser("legacy-read", help="старые файлы записи рядом с аудио: что в них и на месте ли слова "
                         "карточек (не обещание внесения); только чтение"); lr.add_argument("path")
     lr.add_argument("--offset", type=int, default=0); lr.add_argument("--limit", type=int, default=40)
+    la = sub.add_parser("legacy-anchor-check", help="записи, перенесённые из старых файлов: места, привязанные не к "
+                        "тем словам (S24); только чтение")
+    la.add_argument("--db", help="файл базы (по умолчанию — база папки данных); открывается только для чтения")
+    la.add_argument("--recording", action="append", help="ID записи или его начало (можно несколько); без него — "
+                    "все записи")
+    la.add_argument("--summary", action="store_true", help="только числа, без слов стенограмм")
+    lp = sub.add_parser("legacy-anchor-repair", help="ремонт мест записей из переноса старых файлов (S24): без "
+                        "--apply — только план; с --apply — подтверждение человека, резерв базы, ревизия от агента")
+    lp.add_argument("--recording", action="append", help="ID записи (можно несколько); без него — все записи")
+    lp.add_argument("--apply", action="store_true", help="выполнить ремонт (после подтверждения человека)")
     sc = sub.add_parser("screen"); sc.add_argument("--port", type=int, default=8766)
     sc.add_argument("--hours", type=float, default=6.0)
     s = sub.add_parser("status"); s.add_argument("job"); s.add_argument("--wait", type=int, default=0)
@@ -282,7 +303,10 @@ def run(a):
                                          "require_named_speakers": a.named_speakers,
                                          "require_human_verification": a.human_verified,
                                          "participation": a.participation, "goal": a.goal,
-                                         "question_budget": a.question_budget}))
+                                         "question_budget": a.question_budget,
+                                         "speaker_hints": product_policy.hints_from_text(
+                                             a.speakers, a.approx, a.participants, a.group, a.stray_voices,
+                                             not a.no_enroll)}))
     elif c == "workflow-status":
         out(core.workflow_status(a.request))
     elif c == "workflow-task":
@@ -307,12 +331,67 @@ def run(a):
         except legacy_read.LegacyReadError as ex:
             say(f"Ошибка: {ex}")
             return 1
+    elif c == "legacy-anchor-check":
+        import legacy_anchors
+        import recordings
+        db = Path(a.db) if a.db else paths.STATE_DB
+        if not db.is_file():
+            say(f"Ошибка: базы нет: {db}")
+            return 1
+        store = recordings.open_store(db, readonly=True)
+        try:
+            report = legacy_anchors.check_store(store, a.recording, texts=not a.summary)
+        finally:
+            store.close()
+        if a.summary:
+            for rec in report["records"]:
+                rec["recording_id"] = rec["recording_id"][:8]
+        out({"database": str(db), **report})
+        if report["not_found"]:
+            say("Ошибка: записи не найдены (или начало ID подходит к нескольким): " + ", ".join(report["not_found"]))
+            return 1
+    elif c == "legacy-anchor-repair":
+        import legacy_anchors
+        if not paths.STATE_DB.is_file():
+            say(f"Ошибка: базы нет: {paths.STATE_DB}")
+            return 1
+        try:
+            report = legacy_anchors.repair_store(
+                a.recording, apply=a.apply,
+                approve=lambda lines, args: confirm.require(legacy_anchors.REPAIR_ACTION, args, lines))
+        except confirm.NotConfirmed as ex:
+            say(str(ex))
+            return 2
+        except legacy_anchors.PlanChanged as ex:
+            say("Ошибка: " + str(ex))
+            return 1
+        out({"database": str(paths.STATE_DB), **report})
+        if report["not_found"]:
+            say("Ошибка: записи не найдены (или начало ID подходит к нескольким): " + ", ".join(report["not_found"])
+                + ". Ремонт не выполнялся")
+            return 1
+        if report.get("stopped"):
+            say("Ошибка: " + legacy_anchors.stopped_text(report))
+            return 1
     elif c == "workflow-list":
         out(core.workflow_list(a.limit))
     elif c == "screen":
         import workflow_page
         workflow_page.main(["--port", str(a.port), "--hours", str(a.hours)])
     elif c == "db-backup":
+        check = core.backup_destination_check(a.dest)      # БД-8а, T268-1: до создания копии, не после
+        early = check["warning"]
+        if early and check["blocked"]:                      # сетевой диск: резерв там не создаётся (T272-4)
+            say("\n".join(early))
+            say("Не выполнено: резерв не создан.")
+            return 2
+        if early:
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                if not human_ok(early + ["Создать резерв в этом месте всё равно?"]):
+                    say("Не выполнено: резерв не создан.")
+                    return 2
+            else:                                           # скрипт: политика «Предупреждать» — предупредить и создать
+                say("\n".join(early))
         report = core.backup_store(a.dest)
         warning = report.get("warning")
         print(f"Резерв создан{' с предупреждением' if warning else ''}: {report['destination']}; "
@@ -437,6 +516,7 @@ def run(a):
     elif c == "self-check":
         import selfcheck
         r = selfcheck.run(None, not a.no_tests)
+        r["leftovers"] = core.leftovers_summary()     # остатки после обрывов: только список (БД-9а)
         out(r)
         return 0 if r["ok"] else 1
     elif c == "export":

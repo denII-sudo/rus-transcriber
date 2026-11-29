@@ -319,11 +319,22 @@ def cancel_job(job_id):
 
 def start_transcription(audio_path, num_speakers=0, emotions=True, vocab_path="", tag="", voices=True,
                         names="", whisper="", whisper_max_repeat=-1, group="", *,
-                        workflow_job_id=None, workflow_context=None, workflow_request_id=None):
+                        workflow_job_id=None, workflow_context=None, workflow_request_id=None,
+                        min_speakers=0, max_speakers=0, stray_voices=False, enroll=True, screen_hints=False):
     src = Path(audio_path).expanduser()
     if not src.exists():
         raise CoreError(f"Файл не найден: {src}")
     args = (["--speakers", str(num_speakers)] if num_speakers else []) + ([] if emotions else ["--no-emotions"])
+    if min_speakers:
+        args += ["--min-speakers", str(int(min_speakers))]
+    if max_speakers:
+        args += ["--max-speakers", str(int(max_speakers))]
+    if stray_voices:
+        args.append("--stray-voices")
+    if not enroll:
+        args.append("--no-enroll")
+    if screen_hints:
+        args.append("--screen-hints")
     if vocab_path:
         args += ["--vocab", vocab_path]
     if group:
@@ -384,25 +395,56 @@ def start_benchmark(audio_path, seconds=180, only="", chunk_max=20.0, min_simila
     return {"job_id": launch("bench.py", args, src, "benchmark")}
 
 
+def _hint_launch_args(hints):
+    """Аргументы запуска из подсказок формы «кто на записи»; без подсказок — прежний запуск."""
+    if not hints:
+        return {}
+    import product_policy
+    num, low, high = product_policy.diarization_bounds(hints)
+    return {"num_speakers": num, "min_speakers": low, "max_speakers": high,
+            "names": ", ".join(p["name"] for p in hints["participants"]), "group": hints["group"],
+            "stray_voices": hints["stray_voices"], "enroll": hints["enroll_profile"], "screen_hints": True}
+
+
 def start_workflow(audio_path, policy=None):
-    """Создать сохранённый запрос и один раз запустить SQLite-worker без обучения голосов."""
+    """Создать сохранённый запрос и один раз запустить SQLite-worker.
+
+    Без подсказок «кто на записи» (policy["speaker_hints"]) — без голосов, как раньше. С подсказками (экран
+    присылает их всегда) голоса включены, ищутся среди названных имён, а профиль группы пополняется, пока не снята
+    галочка (enroll_profile). Ответ может содержать "warnings": например, группы с таким именем ещё нет."""
     import recordings
     import workflow
     if settings.recording_backend() != "sqlite":
         raise CoreError("Для сохранённого процесса требуется явно выбранный SQLite backend")
+    import product_policy
+    import paths
+    warnings = []
+    hints = product_policy.resolve(policy).get("speaker_hints")
+    if hints and hints["group"]:
+        if paths.safe_group(hints["group"]) != hints["group"]:
+            raise CoreError("Имя группы может содержать только буквы, цифры, «-» и «_» (без пробелов): "
+                            "голоса не включены, ничего не запущено.")
+        if hints["group"] not in paths.list_groups():
+            warnings.append(f"Группы «{hints['group']}» ещё нет: при обработке она будет создана"
+                            + (" и её профиль начнёт пополняться." if hints["enroll_profile"] else "."))
     store = recordings.open_store()
     try:
         request_id = workflow.create(store, audio_path, policy)
         job_id = workflow.claim_start(store, request_id)
         request = workflow.get(store, request_id)
         try:
-            start_transcription(request["source"], voices=False, workflow_job_id=job_id,
-                                workflow_context=request["context"], workflow_request_id=request_id)
+            hints = request["policy"].get("speaker_hints")
+            extra = _hint_launch_args(hints)
+            start_transcription(request["source"], voices=bool(hints), workflow_job_id=job_id,
+                                workflow_context=request["context"], workflow_request_id=request_id, **extra)
         except Exception:
             workflow.mark_launch_interrupted(store, request_id)
             return {"request_id": request_id, "job_id": job_id, "state": "interrupted",
                     "note": "Исход запуска неизвестен; автоматический повтор отключён."}
-        return {"request_id": request_id, "job_id": job_id}
+        out = {"request_id": request_id, "job_id": job_id}
+        if warnings:
+            out["warnings"] = warnings
+        return out
     finally:
         store.close()
 
@@ -786,8 +828,11 @@ def _text_only(s, key):
         return body
     quality = data.get("quality") or {}
     summary = {k: quality[k] for k in ("asr_incomplete_chunks", "vote3_skipped", "vote3_partial",
-                                       "asr2_skipped", "asr3_skipped", "overlap_unmeasured_skipped")
+                                       "asr2_skipped", "asr3_skipped")
                if quality.get(k)}
+    skipped = transcript.overlap_skipped_summary(quality.get("overlap_unmeasured_skipped"))
+    if skipped:             # проверенное поле, отрезков не больше десяти (Р255-5)
+        summary["overlap_unmeasured_skipped"] = skipped
     if summary:
         data["asr_summary"] = summary
     if quality.get("voices_error"):
@@ -1124,7 +1169,9 @@ def _save_selected_conspect_locked(snapshot, text, selections):
             "analysis_needs_review": render_report["analysis_needs_review"],
             "assembly_revision": render_report["assembly_revision"],
             "analysis_revision": render_report["analysis_revision"],
-            "external_publication": render_report["external_publication"]}
+            "external_publication": render_report["external_publication"],
+            **({"overlap_unchecked": render_report["overlap_unchecked"]}
+               if "overlap_unchecked" in render_report else {})}
 
 
 def confirm_conspect_analysis(snapshot):
@@ -1241,6 +1288,43 @@ def _replace_open_cards(jp, report):
     return report
 
 
+REFRESH_OUTCOMES = ("apply_conflict", "not_found", "source_conflict")
+
+
+def refresh_unapplicable_cards(jp, report):
+    """Н-9, PR В (слово владельца 28.11: «появится новая по тому же месту», «Номер тот же»): ответ не вписался,
+    потому что слова места изменились или место не нашлось (`review_pack.APPEND_REFRESH`), — карточка того же
+    места сразу получает новую редакцию с нынешними словами, как при дособирании пакета (В-6), без агента.
+    Ответы, не вписанные из-за ответа другой карточки на те же слова (blocked_preflight), не трогаются: слова
+    места не менялись, решает человек; not_applied и listen_mismatch — тоже (слова те же, ответ человека остаётся).
+    Вопрос по нынешним словам тот же (место решил сам человек своей правкой) — карточка и ответ не меняются.
+    Зовёт страница после «Применить» (review_page, api/apply): агент, применяя ответы, дособирает карточки сам.
+    Только хранение в базе; сбой — в отчёте, применённое не отменяется. -> report."""
+    import review_pack
+    outcomes = report.get("outcomes") or []
+    ids = [row["id"] for row in outcomes if row.get("outcome") in REFRESH_OUTCOMES]
+    if not ids:
+        return report
+    try:
+        items = {it.get("id"): it for it in (review_pack.manifest(jp) or {}).get("items") or []}
+        cards = [{**{k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
+                     if items[aid].get(k) is not None}, "id": aid} for aid in ids if aid in items]
+        rep = review_pack.append_cards(jp, cards, actor="system", only=set(ids))   # T257-1: только эти места
+    except RuntimeError as ex:
+        if str(ex) == review_pack.APPEND_FILES_REFUSAL:
+            return report                                 # файловый режим: как прежде, дособирает агент
+        report["cards_not_replaced"] = (report.get("cards_not_replaced") or []) + \
+            [{"id": aid, "why": str(ex)} for aid in ids]
+        return report
+    except _card_errors() as ex:
+        report["cards_not_replaced"] = (report.get("cards_not_replaced") or []) + \
+            [{"id": aid, "why": str(ex)} for aid in ids]
+        return report
+    if rep:
+        report["refreshed_cards"] = [row["id"] for row in rep.get("replaced") or []]
+    return report
+
+
 def _apply_answers_files_once(jp, md):
     import conspect
     import recordings
@@ -1273,8 +1357,12 @@ def _apply_answers_files_once(jp, md):
                 sources = _answer_item_sources(store, binding["recording_id"], manifest)
                 guard = _answer_revision_conflicts(initial, manifest, state, source, sqlite=True,
                                                    sources=sources)
+                # S24: у записи из переноса старых файлов ответ на место с неверной привязкой не вносится — оно
+                # уходит человеку. Сверка — по ревизии переноса (она не меняется), поэтому verify_guard ниже
+                # пересверяет только guard.
+                anchors = _legacy_anchor_conflicts(store, binding["recording_id"], initial, manifest, state)
                 with recordings.answer_draft(jp, initial, state, context) as draft:
-                    draft["revision_conflicts"] = guard
+                    draft["revision_conflicts"] = {**anchors, **guard}
                     report = _apply_answers_files_locked(jp, md)
                     candidate = recordings.merge_answer_draft(draft["data"], draft["state"])
                 if candidate == initial:
@@ -1350,6 +1438,29 @@ def _answer_item_sources(store, recording_id, manifest):
     import review_pack
     return review_pack.item_sources(store, recording_id, manifest, snapshot=lambda revision: _answer_source_snapshot(
         store, recording_id, {"source_revision": revision}))
+
+
+def _legacy_anchor_conflicts(store, recording_id, data, manifest, state):
+    """S24: {id карточки: причина} — ответ лёг бы не на те слова места, перенесённого из старых файлов.
+    Ответы на нынешнюю редакцию карточки, ещё не внесённые, в том числе новый ответ поверх внесённого (К-В3: прежний
+    снимается, новый ложится на те же слова, O265-1). Ответ, не меняющий слов («Оставить человеку», пропуск), не
+    проверяется (O265-6) — как решение агента status human. Внесённый ответ проверяется, если человек подтверждает
+    его после отметки «проверьте» (К-23, confirms_check): подтверждение закрыло бы место на чужих словах (T265c-1)."""
+    import legacy_anchors
+    import review_pack
+    applied = review_pack._applied_map(state)
+    answers = state.get("answers") or {}
+    events = state.get("application_events") or []
+    items = {}
+    for item in manifest.get("items") or []:
+        aid = item.get("id") if isinstance(item, dict) else None
+        answer = answers.get(aid)
+        if (aid is None or not review_pack.answer_is_current(answer, item)
+                or (applied.get(aid) == review_pack._sig(answer) and not review_pack.confirms_check(answer, events))
+                or not review_pack.answer_touches_words(answer, item)):
+            continue
+        items[aid] = item
+    return legacy_anchors.card_conflicts(legacy_anchors.migration_mismatches(store, recording_id), data, items)
 
 
 def _answer_revision_conflicts(current, manifest, state, source, *, sqlite, sources=None):
@@ -1686,7 +1797,7 @@ def _apply_answers_files_locked(jp, md, revision_conflicts=None):
 
     def row(aid):
         out = {"id": aid, "card": states[aid]["card"], "outcome": outcomes[aid],
-               "why": P.OUTCOME_REASONS[outcomes[aid]]}
+               "why": P.outcome_why(outcomes[aid], details[aid])}
         if aid in rolled_back:
             out["why"] = P.previous_kept_text(out["why"])
         if outcomes[aid] == "applied" and aid in (rep.get("undo_unavailable") or []):
@@ -1742,7 +1853,32 @@ def edit_span_files(jp, md, t1, t2, text, speaker=None, note=None, by=None):
         except _card_errors() as ex:
             rep["card"] = "not_replaced"
             rep["cards_not_replaced"] = [{"id": rid, "why": str(ex)}]
+        state = rep["card"] if rep["card"] in ("pending", "not_replaced") else "sent"
+        rep["text"] = rep.get("text", "") + transcript.CONTRADICTION_NEXT[state].format(rid=rid)
     return rep
+
+
+def _legacy_anchor_refusals(jp, decisions):
+    """S24: решения о словах мест, перенесённых из старых файлов с неверной привязкой, не вносятся.
+    -> (остальные решения, [{"id", "why"}]). «Оставить человеку» (status human) и подтверждение внесённого
+    ответа (confirm_applied) слов не меняют и проходят."""
+    import legacy_anchors
+    import recordings
+    import transcript
+    words = {d.get("id"): d for d in decisions if isinstance(d, dict) and d.get("status") != "human"
+             and not d.get("confirm_applied")}
+    if not words:
+        return decisions, []
+    store, binding = recordings.open_for_document(jp, readonly=True)
+    if store is None:
+        return decisions, []
+    try:
+        mismatches = legacy_anchors.migration_mismatches(store, binding["recording_id"])
+    finally:
+        store.close()
+    refused = legacy_anchors.card_conflicts(mismatches, transcript.load(jp), words)
+    return ([d for d in decisions if not (isinstance(d, dict) and d.get("id") in refused)],
+            [{"id": aid, "why": why} for aid, why in refused.items()])
 
 
 def apply_review_files(jp, md, decisions, by="claude"):
@@ -1750,7 +1886,10 @@ def apply_review_files(jp, md, decisions, by="claude"):
     становятся карточками противоречия в открытом пакете (PR 13б): `contradictions`, `cards`."""
     import review_pack
     import transcript
+    decisions, anchored = _legacy_anchor_refusals(jp, decisions)
     _, rep = transcript.apply_review(jp, md, decisions, by=by)
+    if anchored:
+        rep.setdefault("conflicts", []).extend(anchored)
     ids = list(dict.fromkeys(rep.get("contradictions") or []))
     if ids:
         rep["contradictions"] = ids
@@ -1830,6 +1969,15 @@ def _hypotheses_summary():
     return hypstore.summary(settings.load_config())
 
 
+def leftovers_summary():
+    """Остатки после обрывов для самопроверки (БД-9а, только список). Сбой поиска самопроверку не роняет, а
+    называется в ответе."""
+    try:
+        return leftovers_report()
+    except Exception as ex:          # самопроверка показывает и сбой этой части, как у морфологии
+        return {"error": f"{type(ex).__name__}: {ex}"[:300]}
+
+
 def settings_info():
     import recordings
     import storage
@@ -1838,6 +1986,13 @@ def settings_info():
               "recording_backend": settings.recording_backend(), "groups": paths.list_groups(),
               # объём гипотез моделей (те же числа, что у очистки без отбора): записи с гипотезами, прогоны, байты
               "hypotheses": _hypotheses_summary()}
+    try:    # БД-8а: папка данных или резервов в облаке или на сетевом диске — предупреждение, не отказ
+        import cloudpaths
+        found = cloudpaths.data_dir_warnings(paths.DATA_DIR)
+    except Exception:
+        found = []
+    if found:
+        result["data_dir_warnings"] = found
     if paths.STATE_DB.is_file():
         try:
             store = recordings.open_store()
@@ -2051,12 +2206,15 @@ from core_conflicts import (  # noqa: E402,F401
     _view,
     _waits_for,
     _write_and_report,
+    backup_destination_check,
+    backup_destination_warning,
     backup_store,
     confirm_review_answers,
     conflict_copy,
     explain_error,
     find_recording_results,
     inspect_backup,
+    leftovers_report,
     list_all_conflicts,
     list_conspect_conflicts,
     list_document_conflicts,

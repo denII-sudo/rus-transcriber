@@ -267,9 +267,20 @@ def _item_line(it, third_name="Whisper", second_name="CTC", data=None, status=Fa
     return s
 
 
+OVERLAP_NOTE_SPANS = 5          # сколько отрезков пропущенных наложений перечислять в предупреждении
+
+
+def _span_ok(span):
+    return (isinstance(span, (list, tuple)) and len(span) == 2
+            and all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x) and x >= 0
+                    for x in span) and span[0] < span[1])
+
+
 def overlap_skipped_info(info):
-    """Поле quality.overlap_unmeasured_skipped -> {share, sec} или None, если поле испорчено: доля — конечное
-    число от 0 до 1, секунды — конечное неотрицательное число (bool не число)."""
+    """Поле quality.overlap_unmeasured_skipped -> {share, sec[, spans]} или None, если поле испорчено: доля —
+    конечное число от 0 до 1, секунды — конечное неотрицательное число (bool не число). spans — отрезки
+    [начало, конец] пропущенных наложений (Н28-1; в записях до него их нет); испорченный отрезок
+    отбрасывается, годные остаются (Р255-2); нет годных — ключа spans нет, предупреждение остаётся."""
     if not isinstance(info, dict):
         return None
     share, sec = info.get("share"), info.get("sec")
@@ -278,7 +289,46 @@ def overlap_skipped_info(info):
             return None
     if share > 1:
         return None
-    return {"share": share, "sec": sec}
+    out = {"share": share, "sec": sec}
+    spans = info.get("spans")
+    good = [[x[0], x[1]] for x in spans if _span_ok(x)] if isinstance(spans, list) else []
+    if good:
+        out["spans"] = good
+    return out
+
+
+def overlap_skipped_summary(info, limit=10):
+    """Поле для сводок (статус задачи, JSON read_transcript): проверенное overlap_skipped_info, первые limit
+    отрезков и число остальных (spans_more) — длинная запись с эхом не раздувает ответ. None — поля нет или
+    оно испорчено."""
+    info = overlap_skipped_info(info)
+    if info is None:
+        return None
+    spans = info.pop("spans", [])
+    if spans:
+        info["spans"] = spans[:limit]
+    if len(spans) > limit:
+        info["spans_more"] = len(spans) - limit
+    return info
+
+
+def overlap_skipped_word(data, word, spans=None):
+    """Отрезок пропущенного наложения, который задевает слово: «overlap_skipped:N» (N — номер отрезка),
+    «overlap_skipped» — у слова нет времени, None — не задевает (отрезков нет, слово вне их или его тронул
+    человек). Правило попадания — как у words.doubt_flags: начало слова + 0,1 с внутри [начало, конец)."""
+    spans = overlap_skipped_spans(data) if spans is None else spans
+    if not spans or human_touched(word):
+        return None
+    start = word.get("s")
+    if not _finite_number(start):
+        return "overlap_skipped"
+    return next((f"overlap_skipped:{n}" for n, (a, b) in enumerate(spans) if a <= start + 0.1 < b), None)
+
+
+def overlap_skipped_spans(data):
+    """Отрезки пропущенных наложений записи [(начало, конец)]; пусто — нет поля, отрезков или поле испорчено."""
+    info = overlap_skipped_info((data.get("quality") or {}).get("overlap_unmeasured_skipped"))
+    return [tuple(x) for x in (info or {}).get("spans", [])]
 
 
 def overlap_skipped_note(info):
@@ -290,9 +340,16 @@ def overlap_skipped_note(info):
         return None
     pct = math.ceil(info["share"] * 1000 - 1e-6) / 10
     share = f"{pct:g}".replace(".", ",")
-    return (f"Внимание: pyannote нашёл одновременную речь на {share} % речи — похоже на эхо или гул; места "
-            "наложений там, где голос слова не сверялся со вторым голосом, не поставлены. Если говорили "
-            "одновременно — прослушайте.")
+    spans = info.get("spans") or []
+    where = ""
+    if spans:
+        shown = ", ".join(f"{hms(a)}–{hms(math.ceil(b))}" for a, b in spans[:OVERLAP_NOTE_SPANS])
+        more = len(spans) - OVERLAP_NOTE_SPANS
+        where = f": {shown}" + (f" и ещё {more}" if more > 0 else "")
+    # текст выбрал владелец 28.11.2026 (вариант «Короче, без «pyannote»»)
+    return (f"Внимание: на {share} % речи звучит больше одного голоса сразу (эхо, гул или разговор "
+            "вперебивку). Там не сверено, чей голос у слова, поэтому цитаты оттуда не считаются проверенными. "
+            f"Прослушайте{where}.")
 
 
 def render_md(data, text_only=False):
@@ -838,11 +895,45 @@ def _restore_patches(rows, patches):
     return result
 
 
+def undo_preview(json_path, aid, snapshot):
+    """T257-6: удастся ли отмена ответа сейчас — без записи. -> {"id", "reverted": True, "segments", "review"}
+    (стенограмма после отмены) или {"id", "conflict"} — как ответит undo_answer."""
+    data = load(json_path)
+    out = _undo_restore(data, aid, snapshot)
+    if "conflict" in out:
+        return out
+    return {"id": aid, "reverted": True, "segments": out["segments"], "review": out["review"]}
+
+
 @recording_locked
 def undo_answer(json_path, md_path, aid, snapshot):
     """Отменяет ответ, если его участок с тех пор не меняли (формат 3, К-В4) или — у прежних снимков (формат 2
     и полный) — если стенограмма после ответа не менялась вовсе."""
     data = load(json_path)
+    out = _undo_restore(data, aid, snapshot)
+    if "conflict" in out:
+        return out
+    segments, review, reverted = out["segments"], out["review"], out["reverted"]
+    data["segments"], data["review"] = segments, review
+    for edit in reverted:
+        if edit.get("by") == "human":
+            edit["original_by"] = edit["by"]
+            edit["by"] = "reverted"
+        edit["reverted"] = True
+    for item in data["review"]:
+        if item.get("id") == aid:
+            item["status"] = "open"
+            item.pop("note", None)
+    # Подсказки словаря, возникшие из отменённого ответа, больше не предлагаем.
+    data["vocab_suggestions"] = [v for v in data.get("vocab_suggestions") or []
+                                 if v.get("card") != aid]
+    data["review_done"] = review_finished(data)
+    save(data, json_path, md_path)
+    return {"id": aid, "reverted": True, "conspects": _refresh_conspects(json_path)}
+
+
+def _undo_restore(data, aid, snapshot):
+    """Общая проверка undo_answer и undo_preview: -> {"segments", "review", "reverted"} или {"id", "conflict"}."""
     later = {"id": aid, "conflict": "нет снимка или после ответа появились изменения"}
     if not isinstance(snapshot, dict) or not snapshot:
         return later
@@ -880,22 +971,7 @@ def undo_answer(json_path, md_path, aid, snapshot):
         except (ValueError, TypeError):
             return {"id": aid, "conflict": "повреждён структурный снимок"}
         reverted = edits[n:]              # стенограмма не менялась: после ответа правок, кроме его, нет
-    data["segments"], data["review"] = segments, review
-    for edit in reverted:
-        if edit.get("by") == "human":
-            edit["original_by"] = edit["by"]
-            edit["by"] = "reverted"
-        edit["reverted"] = True
-    for item in data["review"]:
-        if item.get("id") == aid:
-            item["status"] = "open"
-            item.pop("note", None)
-    # Подсказки словаря, возникшие из отменённого ответа, больше не предлагаем.
-    data["vocab_suggestions"] = [v for v in data.get("vocab_suggestions") or []
-                                 if v.get("card") != aid]
-    data["review_done"] = review_finished(data)
-    save(data, json_path, md_path)
-    return {"id": aid, "reverted": True, "conspects": _refresh_conspects(json_path)}
+    return {"segments": segments, "review": review, "reverted": reverted}
 
 
 @recording_locked
@@ -1284,11 +1360,11 @@ def _edit_span_locked(json_path, md_path, t1, t2, text, speaker=None, note=None,
         _ensure_ids(data)
         rid, new = propose_contradiction(data, [w for w, _ in pairs], {
             "text": (text or "").strip(), "speaker": speaker, "by": by, "via": "edit_span",
-            "speaker_now": pairs[0][1]}, confirmed)
+            "speaker_now": pairs[0][1], **({"note": note.strip()} if (note or "").strip() else {})}, confirmed)
         if new:
             save(data, json_path, md_path)
         return data, {"written": False, "contradiction": rid, "new": new,
-                      "text": CONTRADICTION_NOT_WRITTEN.format(rid=rid)}
+                      "text": CONTRADICTION_NOT_WRITTEN.format(rid=rid, by_card=_decided_by(confirmed))}
     e = {"op": "place_text", "t1": t1, "t2": t2, "text": (text or "").strip(), "card": card}
     if speaker:
         e["speaker"] = speaker
@@ -1483,9 +1559,23 @@ def overwrite_refusal(word, data, writer, card):
 
 
 CONTRADICTION = "contradiction"
-CONTRADICTION_NOT_WRITTEN = ("не записано: противоречие, карточка {rid} — слова не изменены; "
-                             "выберите вариант на карточке этого места")
+CONTRADICTION_NOT_WRITTEN = ("не записано: противоречие, карточка {rid} — слова не изменены: эти слова решил человек"
+                             "{by_card}")
+# что дальше — по тому, встала ли карточка в открытый пакет (core.edit_span_files)
+CONTRADICTION_NEXT = {
+    "sent": "; ваше предложение отправлено ему карточкой {rid}. Ждите его выбора на этой карточке и не повторяйте правку",
+    "pending": "; предложение записано на место {rid}, но открытого пакета карточек нет: человек увидит его, когда "
+               "соберёте карточки (build_review_pack). Правку не повторяйте",
+    "not_replaced": "; карточку {rid} поставить не удалось: повторите ту же правку — она поставит карточку"}
 CONTRADICTION_VIA_RU = {"edit_span": "правкой отрезка", "apply_review": "решением агента", "card": "карточкой"}
+
+
+def _decided_by(confirmed):
+    """Чем человек решил слова — для сообщения агенту: « (карточка rN)», « (правка отрезка с N,NN с)» или пусто."""
+    card = str((confirmed or {}).get("card") or "")
+    if card.startswith("span@"):
+        return f" (своей правкой отрезка с {card[5:].replace('.', ',')} с)"
+    return f" (карточка {card})" if card else ""
 
 
 def contradiction_pending(item):
@@ -1540,7 +1630,8 @@ def propose_contradiction(data, words, proposal, confirmed=None):
         places.append(item)
         places.sort(key=lambda i: i.get("t", 0))
     record = item.setdefault(CONTRADICTION, {"words": ids, "proposals": [], "history": []})
-    key = hashlib.sha1(json.dumps([sorted(ids), proposal.get("text"), proposal.get("speaker"), proposal.get("by")],
+    key = hashlib.sha1(json.dumps([sorted(ids), proposal.get("text"), proposal.get("speaker"), proposal.get("by")]
+                                  + ([proposal["note"]] if proposal.get("note") else []),
                                   ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
     if any(p.get("key") == key for p in record["proposals"]):
         return item["id"], False
@@ -1549,6 +1640,7 @@ def propose_contradiction(data, words, proposal, confirmed=None):
         record["confirmed"] = {"text": current, "by": "human", "at": now, **(confirmed or {})}
     record["proposals"].append({"text": proposal.get("text", ""), "by": proposal.get("by"),
                                 "via": proposal.get("via"), "at": now, "key": key,
+                                **({"note": proposal["note"]} if proposal.get("note") else {}),
                                 **({"speaker": proposal["speaker"]} if proposal.get("speaker") else {})})
     if CONTRADICTION not in (item.get("reasons") or []):
         item["reasons"] = list(item.get("reasons") or []) + [CONTRADICTION]
