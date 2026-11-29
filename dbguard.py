@@ -9,7 +9,10 @@ quick_check проверяет строение файла (страницы, д
 Провал — запись в главную базу отклоняется (StorageError по-русски), чтение работает: человек может посмотреть
 и выгрузить. Провал — только ответ SQLite о нарушенном строении файла (quick_check не «ok», коды SQLITE_CORRUPT и
 SQLITE_NOTADB); перед тем как запомнить провал, проверка повторяется. Занятость базы, ошибка открытия и ошибка
-чтения диска — не провал: проверка повторится при следующем открытии (S264-2).
+чтения диска — не провал: проверка повторится при следующем открытии (S264-2). Но и не успех: если файл не открылся
+или не прочитался, эта запись откладывается (Unverified, T266-17); занятость — не отказ, очередь SQLite.
+Итог привязан к файлу, который проверялся: ключ берётся до и после проверки, при замене файла посреди неё итог не
+запоминается, проверка повторяется (T264-5).
 
 Чтение — живым читателем storage._connect_live_readonly (mode=ro, БД-2): основной файл и -wal не меняются, рядом
 может появиться или измениться -shm (на закрытой базе — ещё пустой -wal), их убирает следующее закрытие соединения
@@ -35,8 +38,23 @@ DAMAGED_TEXT = ("База записей не прошла проверку це
                 "помощи; после восстановления перезапустите программу.")
 
 
+UNVERIFIED_TEXT = ("Базу записей не удалось проверить перед записью: файл не открылся или не прочитался (права "
+                   "доступа, диск, файл на время занят другой программой). Запись отложена, чтобы не писать в базу, "
+                   "которую не удалось прочитать; повторите действие. Если повторяется — перезапустите программу "
+                   "или попросите помощи.")
+
+REFUSED_TEXT = ("Раньше в этом процессе база записей не прошла проверку целостности, и запись в неё остановлена до "
+                "перезапуска программы; свежая проверка сейчас прошла. Перезапустите программу: база будет проверена "
+                "заново. Если и тогда проверка не пройдёт — восстановите базу из резерва командой python rt.py "
+                "db-restore РЕЗЕРВ.sqlite3 или попросите помощи.")
+
+
 class Damaged(storage.StorageError):
     """Главная база не прошла quick_check: запись в неё отклоняется."""
+
+
+class Unverified(storage.StorageError):
+    """Главную базу не удалось проверить (файл не открылся или не прочитался): эта запись откладывается."""
 
 
 def _main_db():
@@ -126,6 +144,19 @@ def _checked(path):
     return result
 
 
+def _checked_file(path, attempts=3):
+    """_checked для одного и того же файла (T264-5): ключ до и после проверки совпадает.
+    -> (ключ, итог); (None, None) — файла нет. Файл менялся при каждой попытке — итог ok=None без ключа."""
+    for _ in range(attempts):
+        before = _key(path)
+        if before is None:
+            return None, None
+        result = _checked(path)
+        if _key(path) == before:
+            return before, result
+    return None, {"ok": None, "reason": "changing", "messages": [], "seconds": result["seconds"]}
+
+
 def ensure_checked(path=None):
     """Итог проверки главной базы для этого процесса: проверить, если этот файл ещё не проверялся.
 
@@ -140,18 +171,25 @@ def ensure_checked(path=None):
         known = _RESULTS.get(key)
         if known is not None:
             return dict(known)
-        result = _checked(path)
+        checked_key, result = _checked_file(path)
+        if result is None:
+            return None
         result["checked_at"] = datetime.now(timezone.utc).isoformat()
-        if result["ok"] is not None:           # занятость не запоминаем: следующее открытие проверит снова
-            _RESULTS[key] = result
+        if result["ok"] is not None and checked_key is not None:   # занятость не запоминаем: проверит снова
+            _RESULTS[checked_key] = result
         return dict(result)
 
 
 def require_writable(path=None):
-    """Отказ Damaged, если главная база не прошла проверку в этом процессе. Другие файлы — без проверки."""
+    """Отказ Damaged, если главная база не прошла проверку в этом процессе; Unverified — если проверить её не удалось
+    (файл не открылся или не прочитался; занятость — не отказ). Другие файлы — без проверки."""
     result = ensure_checked(path)
-    if result is not None and result["ok"] is False:
+    if result is None:
+        return
+    if result["ok"] is False:
         raise Damaged(DAMAGED_TEXT)
+    if result["ok"] is None and result.get("reason") in ("open", "read", "changing"):
+        raise Unverified(UNVERIFIED_TEXT)
 
 
 def state(path=None):
@@ -178,12 +216,16 @@ def self_check_report():
     path = _main_db()
     if not path.is_file():
         return {"ok": True, "state": "absent", "note": "базы записей нет — проверять нечего"}
-    result = _checked(path)
-    if result["ok"] is False:                  # T264-3: провал виден не только в отчёте — запись тоже остановлена
-        key = _key(path)
-        if key is not None:
-            with _LOCK:
-                _RESULTS[key] = {**result, "checked_at": datetime.now(timezone.utc).isoformat()}
+    key, result = _checked_file(path)
+    if result is None:
+        return {"ok": True, "state": "absent", "note": "базы записей нет — проверять нечего"}
+    with _LOCK:
+        known = _RESULTS.get(key) if key is not None else None
+        if result["ok"] is False and key is not None:   # T264-3: провал виден не только в отчёте — запись тоже стоит
+            _RESULTS[key] = {**result, "checked_at": datetime.now(timezone.utc).isoformat()}
+    if result["ok"] is True and known is not None and known["ok"] is False:
+        # T264-1: свежая проверка прошла, но запрет записи этого процесса остаётся до перезапуска — не «всё в порядке»
+        return {"ok": False, "state": "refused", "seconds": result["seconds"], "note": REFUSED_TEXT}
     if result["ok"] is None and result.get("reason") == "busy":
         return {"ok": True, "state": "not_checked", "seconds": result["seconds"],
                 "note": "база занята — проверка не выполнена, повторите позже"}

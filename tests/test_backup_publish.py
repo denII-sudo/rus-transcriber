@@ -102,6 +102,68 @@ class PublishTests(Base):
         self.assertEqual(self.leftovers(self.base), [])
 
 
+class PublishedLeftoverTests(Base):
+    """T264-4: резерв опубликован, а временное имя не удалилось (файл держит другая программа)."""
+
+    def unlink_fails_after_publish(self):
+        published = {"done": False}
+        real_publish, real_unlink = storage._publish_new, Path.unlink
+
+        def publish(staged, destination):
+            result = real_publish(staged, destination)
+            published["done"] = True
+            return result
+
+        def unlink(path, *args, **kwargs):
+            if published["done"] and ".incomplete-" in path.name and not path.name.endswith(("-wal", "-shm")):
+                raise PermissionError(32, "held by another program")
+            return real_unlink(path, *args, **kwargs)
+        return mock.patch.object(storage, "_publish_new", side_effect=publish),             mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink)
+
+    def check(self, destination):
+        p1, p2 = self.unlink_fails_after_publish()
+        with p1, p2:
+            result = core_conflicts.backup_store(destination)
+        self.assertTrue(destination.is_file())
+        self.assertTrue(result["report"]["staging_left"])
+        self.assertTrue(any("Резерв создан" in line for line in result["warning"]))
+        self.assertFalse(any(str(self.base) in line for line in result["warning"]), "без путей")
+        return result
+
+    def test_published_backup_is_not_reported_as_error(self):
+        destination = self.base / "backup.sqlite3"
+        self.check(destination)
+        self.assert_backup(destination)
+        self.assertEqual(len(self.leftovers(self.base)), 1, "временный файл остался и виден как остаток")
+
+    def test_published_backup_on_removable_drive_is_not_reported_as_error(self):
+        stick = self.base / "stick"
+        stick.mkdir()
+        mark = os.path.normcase(str(stick.resolve()))
+        with mock.patch.object(storage, "_drive_type", side_effect=lambda p: 2 if os.path.normcase(
+                str(Path(p).resolve())).startswith(mark) else 3):
+            result = self.check(stick / "copy.sqlite3")
+        self.assertEqual(len(result["report"]["staging_left"]), 2, "на носителе и рядом с базой")
+
+
+class SecondNameTests(Base):
+    def test_second_name_of_the_working_base_is_read_under_the_main_name(self):
+        """T264-6: просмотр «резерва», который на деле второе имя рабочей базы: видно записанное в -wal основного."""
+        alias = self.base / "alias.sqlite3"
+        try:
+            os.link(self.main, alias)
+        except OSError:
+            self.skipTest("том без жёстких ссылок")
+        self.store.db.execute("PRAGMA wal_autocheckpoint=0")
+        stamp = "2030-03-04T07:00:00+00:00"
+        self.store.db.execute("INSERT INTO local_users VALUES ('00000000-0000-4000-8000-000000000099', 'в журнале', "
+                              "?, ?)", (stamp, stamp))
+        self.assertGreater(os.path.getsize(str(self.main) + "-wal"), 0)
+        info = core_conflicts.inspect_backup(alias)
+        self.assertIn("в журнале", [user["display_name"] for user in info["users"]])
+        self.assertFalse(Path(str(alias) + "-wal").exists(), "у второго имени служебных файлов не появилось")
+
+
 class RemovableTests(Base):
     def setUp(self):
         super().setUp()

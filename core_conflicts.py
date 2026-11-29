@@ -1062,6 +1062,10 @@ def backup_store(destination, on_stage=None):
         report = store.backup(destination, allow_damaged_copies=True, on_stage=on_stage)
         # облако — первой строкой: строки о повреждённых копиях после первой содержат пути, агент их не получает
         warning = backup_destination_warning(destination) + _damaged_copies_warning(report.get("damaged_copies"))
+        if report.get("staging_left"):         # T264-4: резерв создан, временный файл не удалился
+            warning.append(f"Резерв создан, но временный файл ({len(report['staging_left'])}) рядом с ним или с базой "
+                           "не удалился: его держит другая программа. Это не резерв; удалите его позже вручную "
+                           "(имя оканчивается на .incomplete-…), когда программа его отпустит.")
         return {"destination": str(destination), "report": report, **({"warning": warning} if warning else {})}
     finally:
         store.close()
@@ -1097,9 +1101,11 @@ def inspect_backup(backup_path):
 
     Резерв никто не пишет: он открывается как снимок и следов рядом не оставляет (БД-2). Если вместо резерва
     указана рабочая база программы, её может писать другой процесс — тогда живое чтение (mode=ro)."""
+    import paths
     import storage
     if _is_working_database(backup_path):
-        store = storage.open_store_readonly(str(backup_path))
+        # T264-6: под основным именем — SQLite связывает -wal с именем файла, второе имя его не видит
+        store = storage.open_store_readonly(str(paths.STATE_DB))
     elif _on_removable_drive(backup_path):
         store = _open_removable_backup(Path(backup_path))
     else:
