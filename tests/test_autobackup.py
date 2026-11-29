@@ -184,6 +184,58 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(len(copies.manifest["copies"]), 9)
         self.assertEqual(copies.manifest["copies"][0]["step"], 2)
 
+    def test_crash_between_setting_aside_and_manifest_is_resolved(self):
+        """T266b-4: сбой после переноса изменившейся копии в suspect, до записи описи — следующий запуск не
+        останавливается на описи: копия учтена как отложенная, файл на месте, прореживание идёт дальше."""
+        copies = FakeCopies(self)
+        for number in range(1, 10):
+            copies.step(number, 9 * copies.size)
+        oldest = copies.folder.path / copies.manifest["copies"][0]["name"]
+        body = bytearray(oldest.read_bytes())
+        body[100:110] = b"\x00" * 10
+        oldest.write_bytes(bytes(body))
+
+        class Crash(BaseException):
+            pass
+        real = os.rename
+
+        def rename_then_crash(source, target):
+            real(source, target)
+            if Path(target).parent.name == "suspect":
+                raise Crash
+        with mock.patch("os.rename", rename_then_crash), self.assertRaises(Crash):
+            copies.step(10, 9 * copies.size)
+        manifest = copies.folder.load_manifest()                        # опись с диска, как при новом запуске
+        autobackup.recover(copies.folder, manifest)
+        self.assertEqual([e["step"] for e in manifest["copies"]], list(range(2, 11)), "ничего не удалено")
+        self.assertEqual([e["reason"] for e in manifest["suspect"]], ["changed"])
+        aside = copies.folder.suspect_path / manifest["suspect"][0]["name"]
+        self.assertEqual(autobackup._sha256(aside), manifest["suspect"][0]["sha256"])
+        self.assertFalse(any("setting_aside" in e for e in manifest["copies"]))
+        copies.manifest = manifest
+        copies.step(11, 9 * copies.size)
+        self.assertEqual(len(copies.manifest["copies"]), 9)
+
+    def test_crash_before_setting_aside_keeps_the_copy_listed(self):
+        """T266b-4: сбой до переноса — копия на месте и в описи, следующий запуск переносит её заново."""
+        copies = FakeCopies(self)
+        for number in range(1, 10):
+            copies.step(number, 9 * copies.size)
+        oldest = copies.folder.path / copies.manifest["copies"][0]["name"]
+        body = bytearray(oldest.read_bytes())
+        body[100:110] = b"\x00" * 10
+        oldest.write_bytes(bytes(body))
+
+        class Crash(BaseException):
+            pass
+        with mock.patch("os.rename", side_effect=Crash), self.assertRaises(Crash):
+            copies.step(10, 9 * copies.size)
+        manifest = copies.folder.load_manifest()
+        autobackup.recover(copies.folder, manifest)
+        self.assertEqual(len(manifest["copies"]), 10)
+        self.assertTrue(oldest.is_file())
+        self.assertFalse(any("setting_aside" in e for e in manifest["copies"]))
+
     def test_crash_between_deletion_and_manifest_is_completed(self):
         """T266-1: сбой после удаления вытесняемой, до записи описи — следующий запуск доводит, резервы идут."""
         copies = FakeCopies(self)
@@ -454,6 +506,127 @@ class DailyTests(unittest.TestCase):
             result = self.launch(local(monday + timedelta(days=3), 9, 0))
         self.assertEqual(result["state"], "suspect")
         self.assertEqual(self.names(), before)
+
+    def test_foreign_base_stays_suspect_the_next_day(self):
+        """T266b-2: подозрительная копия чужой базы не становится доказательством «восстановления» на следующий день."""
+        monday = date(2030, 3, 4)
+        with self.counted_users():
+            for day in range(3):
+                self.write(local(monday + timedelta(days=day), 10, 0))
+                self.launch(local(monday + timedelta(days=day), 12, 0))
+            before = self.names()
+            other = self.base / "other.sqlite3"
+            shutil.copyfile(self.main, other)
+            store = storage.open_store(other)
+            try:
+                store.db.execute("DELETE FROM local_users WHERE display_name IN ('u1', 'u2', 'u3')")
+            finally:
+                store.close()
+            self.restore(other, "10000000-0000-4000-8000-000000000009")
+            self.write(local(monday + timedelta(days=3), 8, 0))
+            self.assertEqual(self.launch(local(monday + timedelta(days=3), 9, 0))["state"], "suspect")
+            result = self.launch(local(monday + timedelta(days=4), 9, 0))       # база та же, без изменений
+        self.assertEqual(result["state"], "suspect")
+        self.assertEqual(self.names(), before)
+
+    def test_same_counts_and_time_with_other_data_is_not_a_restore(self):
+        """T266b-3: другая база с теми же числами строк и временем последней записи, что у известной копии, но с
+        другими данными — не восстановление: копия подозрительная."""
+        monday = date(2030, 3, 4)
+        with self.counted_users():
+            for day in range(3):
+                self.write(local(monday + timedelta(days=day), 10, 0))
+                self.launch(local(monday + timedelta(days=day), 12, 0))
+            before = self.names()
+            other = self.base / "other.sqlite3"
+            shutil.copyfile(self.folder.path / "state-2030-03-05.sqlite3", other)    # копия вторника …
+            store = storage.open_store(other)
+            try:                                                          # … с другими данными, числа и время те же
+                store.db.execute("UPDATE local_users SET display_name='чужой' WHERE display_name='u1'")
+            finally:
+                store.close()
+            self.restore(other, "10000000-0000-4000-8000-000000000008")
+            result = self.launch(local(monday + timedelta(days=3), 9, 0))
+        self.assertEqual(result["state"], "suspect")
+        self.assertEqual(self.names(), before)
+
+    def test_clean_copy_of_the_same_day_is_not_replaced_by_a_damaged_one(self):
+        """T266b-1: единственная копия без повреждённых правок — за этот же рабочий день; новая копия дня с
+        повреждёнными правками её не вытесняет: чистая остаётся на диске и в описи."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.assertEqual(self.launch(local(monday, 12, 0))["state"], "added")
+        clean = self.manifest()["copies"][0]
+        self.write(local(monday, 18, 0))
+        real = storage.finish_snapshot
+
+        def damaged(*args, **kwargs):
+            report = real(*args, **kwargs)
+            return {**report, "damaged_copies": [{"scope": "document"}]}
+        with mock.patch.object(storage, "finish_snapshot", damaged):
+            self.launch(local(monday + timedelta(days=1), 9, 0))
+        copies = self.manifest()["copies"]
+        kept = [entry for entry in copies if entry["sha256"] == clean["sha256"]]
+        self.assertEqual(len(kept), 1, "чистая копия в описи")
+        self.assertNotIn("damaged_copies", kept[0])
+        self.assertEqual(autobackup._sha256(self.folder.path / kept[0]["name"]), clean["sha256"], "и на диске")
+        self.assertTrue(any(entry.get("damaged_copies") for entry in copies), "новая копия тоже сохранена")
+        autobackup.recover(self.folder, self.folder.load_manifest())   # опись читается
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        with mock.patch.object(storage, "finish_snapshot", damaged):
+            self.assertEqual(self.launch(local(monday + timedelta(days=2), 9, 0))["state"], "added")
+        self.assertIn(clean["sha256"], [entry["sha256"] for entry in self.manifest()["copies"]])
+
+    def test_crash_while_keeping_the_clean_copy_does_not_lose_it(self):
+        """T266b-1: обрыв после публикации новой копии с повреждёнными правками, до описи — следующий запуск доводит
+        замену и оставляет чистую копию под вторым именем, а не удаляет её."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        clean = self.manifest()["copies"][0]
+        self.write(local(monday, 18, 0))
+        real_finish, real_save = storage.finish_snapshot, self.folder.save_manifest
+        calls = []
+
+        class Crash(BaseException):
+            pass
+
+        def damaged(*args, **kwargs):
+            return {**real_finish(*args, **kwargs), "damaged_copies": [{"scope": "document"}]}
+
+        def save(manifest):
+            calls.append(1)
+            if len(calls) == 2:                                       # 1 — «заменяется», 2 — после публикации
+                raise Crash
+            real_save(manifest)
+        with mock.patch.object(storage, "finish_snapshot", damaged), \
+                mock.patch.object(autobackup.Folder, "save_manifest", side_effect=lambda m: save(m)), \
+                self.assertRaises(Crash):
+            self.launch(local(monday + timedelta(days=1), 9, 0))
+        manifest = self.folder.load_manifest()
+        autobackup.recover(self.folder, manifest)
+        kept = [entry for entry in manifest["copies"] if entry["sha256"] == clean["sha256"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(autobackup._sha256(self.folder.path / kept[0]["name"]), clean["sha256"])
+        self.assertEqual(manifest["aside_pending"], [])
+
+    def test_unreadable_base_is_reported_not_called_busy(self):
+        """T266b-5: базу не удалось прочитать для проверки — неудача видна человеку и не называется занятостью."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        unread = {"ok": None, "reason": "read", "messages": [], "seconds": 0.0}
+        dbguard._forget_all()
+        with mock.patch.object(dbguard, "quick_check", return_value=unread):
+            result = self.launch(local(monday + timedelta(days=1), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "unverified"))
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("не удалось прочитать" in line for line in lines), lines)
+        dbguard._forget_all()
+        busy = {"ok": None, "reason": "busy", "messages": [], "seconds": 0.0}
+        with mock.patch.object(dbguard, "quick_check", return_value=busy):
+            self.assertEqual(self.launch(local(monday + timedelta(days=1), 13, 0))["state"], "busy")
 
     def test_daily_step_does_not_write_into_the_base(self):
         """T266-14: база с непустым -wal без соединений (после обрыва) — шаг запуска журнал не вносит: основной файл

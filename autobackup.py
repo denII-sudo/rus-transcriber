@@ -22,20 +22,26 @@
 копии, потом удаление вытесняемой: сбой между ними не теряет ни одной копии. Перед удалением в описи отмечается
 намерение (deleting): сбой между удалением и описью следующий запуск доводит, резервы не останавливаются (T266-1).
 Прежде чем удалить хоть одну копию, сверяются SHA-256 всех копий: изменившаяся копия откладывается в auto/suspect,
-в этот раз ничего не удаляется, человек предупреждён (T266-2).
+в этот раз ничего не удаляется, человек предупреждён (T266-2). Перенос в suspect тоже отмечается в описи заранее
+(setting_aside): сбой посреди переноса следующий запуск доводит (T266b-4).
 
 Защита от вытеснения испорченными (3.4). Сводка копии: число строк основных таблиц и время последней записи. Если
 по сравнению с прежней копией что-то уменьшилось или время откатилось, копия подозрительная: она кладётся в
 auto/suspect, ничего не удаляется, человек предупреждён. Уменьшение законно только после восстановления: база —
-другой файл, другой набор установок и её данные совпадают с одной из известных копий (T266-9). Повреждённые копии
+другой файл, другой набор установок и содержимое строк основных таблиц (COUNT_TABLES) совпадает с одной из копий описи
+по отпечатку (T266-9, T266b-3); отложенные подозрительные копии доказательством не служат (T266b-2). Таблицы вне
+COUNT_TABLES (установки, корни, гипотезы, процессы) в отпечаток не входят: восстановление их меняет. Повреждённые копии
 правок в базе (validate_copy) не мешают резерву (решение владельца 23.11.2026), но последняя копия без них не
-удаляется, а человек предупреждён (T266-13). Запись с датой из будущего (сбитые часы) не прячет изменения: копия
+удаляется — ни прореживанием, ни заменой копией того же дня (она остаётся под вторым именем .replaced-*), а человек
+предупреждён (T266-13, T266b-1). Запись с датой из будущего (сбитые часы) не прячет изменения: копия
 снимается каждый новый рабочий день и называется днём снятия (T266-15).
 
 Чтение базы для решения и снимка — живым читателем (mode=ro, БД-2): основной файл и -wal не меняются (T266-14).
 
 Неудачи (3.1) — в auto/status.json (вид и время, без путей и содержимого); полоса экрана и self_check держат их до
-следующего удачного шага. Повреждённая база (quick_check, dbguard) — шага нет и ничего не удаляется.
+следующего удачного шага. Повреждённая база (quick_check, dbguard) — шага нет и ничего не удаляется. Базу не удалось
+открыть или прочитать для проверки — тоже шага нет, неудача своя (unverified), не «занята» (T266b-5); занятость базы
+не неудача: шаг повторит следующий запуск.
 
 Копия на другом диске (В-2) — automirror: после шага, под тем же замком и в том же потоке; если основной шаг не
 нужен (копия дня уже есть), копия на другом диске всё равно догоняется — например, когда диск подключили позже.
@@ -91,6 +97,8 @@ FAILURES = {
     "changed": "одна из сохранённых копий изменилась после записи (не совпала контрольная сумма): она отложена "
                "отдельно, старые копии в этот раз не удалялись. Диск или другая программа могли её испортить — нужна "
                "помощь",
+    "unverified": "базу не удалось прочитать для проверки целостности (права доступа, диск или файл занят другой "
+                  "программой) — резерв не делался, старые копии не тронуты",
     "error": "неожиданный сбой авторезерва",
 }
 FUTURE_MARGIN = timedelta(hours=1)                # запись позже «сейчас» больше чем на это — часы были сбиты
@@ -148,8 +156,23 @@ def last_write(db, *, skip=()):
     return best
 
 
-def summary(db):
-    """Сводка копии (3.4): числа строк основных таблиц, время последней записи, установки (хэш), схема."""
+def content_digest(db):
+    """Отпечаток содержимого строк основных таблиц (COUNT_TABLES), не зависящий от порядка строк в файле: сумма SHA-256
+    строк по модулю 2**256 для каждой таблицы, затем SHA-256 итогов (T266b-3). Пути и содержимое не сохраняются."""
+    outer = hashlib.sha256()
+    for table in COUNT_TABLES:
+        if not _columns(db, table):
+            continue
+        total = 0
+        for row in db.execute(f"SELECT * FROM {table}"):
+            total = (total + int.from_bytes(hashlib.sha256(repr(tuple(row)).encode()).digest(), "big")) % (1 << 256)
+        outer.update(f"{table}:{total:064x}\n".encode())
+    return outer.hexdigest()
+
+
+def summary(db, *, content=False):
+    """Сводка копии (3.4): числа строк основных таблиц, время последней записи, установки (хэш), схема; content —
+    и отпечаток содержимого строк (для копии в фоне: читает все строки основных таблиц)."""
     counts = {}
     for table in COUNT_TABLES:
         if _columns(db, table):
@@ -157,10 +180,13 @@ def summary(db):
     installs = sorted(row[0] for row in db.execute("SELECT installation_id FROM installations"))
     moment = last_write(db)
     kept = last_write(db, skip=REMOVABLE_TIME_COLUMNS)
-    return {"counts": counts, "last_write": moment.isoformat() if moment else None,
-            "last_kept_write": kept.isoformat() if kept else None,
-            "installations": hashlib.sha256("\n".join(installs).encode()).hexdigest(),
-            "schema_version": db.execute("SELECT schema_version FROM store_meta").fetchone()[0]}
+    out = {"counts": counts, "last_write": moment.isoformat() if moment else None,
+           "last_kept_write": kept.isoformat() if kept else None,
+           "installations": hashlib.sha256("\n".join(installs).encode()).hexdigest(),
+           "schema_version": db.execute("SELECT schema_version FROM store_meta").fetchone()[0]}
+    if content:
+        out["content"] = content_digest(db)
+    return out
 
 
 def same_state(previous, current):
@@ -186,10 +212,11 @@ def file_identity(path):
 
 def restored(previous_entry, facts, identity, known=()):
     """Признак восстановления базы из резерва между копиями (T266-9): база — другой файл, набор установок другой И
-    её данные совпадают с одной из известных копий known (сводки копий описи и отложенных) — те же числа строк и то же
-    время последней записи: восстановили известное состояние (привязка установки rebind_restored_copy их не меняет).
-    Одна смена установок, один новый файл, база, не совпавшая ни с одной копией (в том числе восстановленная и уже
-    дописанная до этого шага), — нет: такая копия, если в ней меньше данных, откладывается как подозрительная."""
+    содержимое строк основных таблиц совпадает с одной из копий описи known — те же числа строк и тот же отпечаток
+    content_digest (T266b-3): восстановили известное состояние (привязка установки rebind_restored_copy основных таблиц
+    не меняет). Одна смена установок, один новый файл, база, не совпавшая ни с одной копией (в том числе восстановленная
+    и уже дописанная до этого шага), копия без отпечатка (снята до T266b-3) — нет: такая копия, если в ней меньше
+    данных, откладывается как подозрительная."""
     before = previous_entry.get("source_file")
     if not (before is not None and identity is not None and before != identity and
             previous_entry.get("summary", {}).get("installations") != facts.get("installations")):
@@ -198,12 +225,13 @@ def restored(previous_entry, facts, identity, known=()):
 
 
 def _same_data(copy, facts):
-    key = "last_kept_write" if "last_kept_write" in copy and "last_kept_write" in facts else "last_write"
-    return copy.get("counts") == facts.get("counts") and _utc(copy.get(key)) == _utc(facts.get(key))
+    return (copy.get("content") is not None and copy.get("content") == facts.get("content") and
+            copy.get("counts") == facts.get("counts"))
 
 
 def _known_summaries(manifest):
-    return [entry.get("summary") for entry in manifest["copies"] + manifest.get("suspect", [])]
+    """Сводки копий описи. Отложенные (suspect) не входят: подозрительная копия не доказывает восстановления (T266b-2)."""
+    return [entry.get("summary") for entry in manifest["copies"]]
 
 
 def suspicious(previous, current, *, after_restore=False):
@@ -309,8 +337,9 @@ class Folder:
             copies = data["copies"]
             if data.get("version") != 1 or not isinstance(copies, list):
                 raise ValueError("version")
-            for entry in copies:
-                if not NAME_RE.match(entry["name"]) or not isinstance(entry["size"], int) or \
+            for entry in copies:                  # под вторым именем — сохранённая при замене копия (T266b-1)
+                if not (NAME_RE.match(entry["name"]) or ASIDE_RE.match(entry["name"])) or \
+                        not isinstance(entry["size"], int) or \
                         len(entry["sha256"]) != 64 or _utc(entry["last_write"]) is None:
                     raise ValueError("entry")
             data.setdefault("thin_pointer", 1)
@@ -373,7 +402,10 @@ def recover(folder, manifest):
                 raise ManifestError("bad replacement record")
             if target.exists() and _sha256(target) == new["sha256"]:
                 manifest["copies"][manifest["copies"].index(entry)] = new
-                if aside.exists():                # удалит _delete_asides ниже; пока не удалён — в описи
+                if aside.exists() and replacing.get("keep"):     # прежняя остаётся копией под вторым именем
+                    kept = {key: value for key, value in entry.items() if key != "replacing"}
+                    manifest["copies"].append({**kept, "name": replacing["aside"]})
+                elif aside.exists():              # удалит _delete_asides ниже; пока не удалён — в описи
                     manifest.setdefault("aside_pending", []).append(
                         {"name": replacing["aside"], "size": entry["size"], "sha256": entry["sha256"]})
                 folder.save_manifest(manifest)
@@ -393,6 +425,16 @@ def recover(folder, manifest):
             else:                                 # удаления не было — проход как до него
                 entry.pop("deleting")
                 manifest["thin_pointer"], manifest["thin_done"] = deleting["pointer"], deleting["done"]
+            changed = True
+            continue
+        moving = entry.get("setting_aside")
+        if moving:                                # T266b-4: сбой посреди переноса изменившейся копии в suspect
+            if not SUSPECT_RE.match(moving):
+                raise ManifestError("bad set-aside record")
+            if (folder.suspect_path / moving).is_file() and not target.exists():
+                _finish_setting_aside(folder, manifest, entry)     # перенос был — довести опись
+            else:
+                entry.pop("setting_aside")        # переноса не было — копия на месте, сверка повторится
             changed = True
             continue
         if not target.is_file() or target.stat().st_size != entry["size"]:
@@ -456,13 +498,20 @@ def _set_aside_changed(folder, manifest):
     changed = [entry for entry in manifest["copies"] if _sha256(folder.path / entry["name"]) != entry["sha256"]]
     for entry in changed:
         folder.suspect_path.mkdir(exist_ok=True)
-        name = f"state-{entry['workday']}-{uuid.uuid4().hex[:8]}.sqlite3"
-        os.rename(folder.path / entry["name"], folder.suspect_path / name)
-        manifest["copies"].remove(entry)
-        manifest["suspect"].append({**entry, "name": name, "reason": "changed",
-                                    "sha256": _sha256(folder.suspect_path / name)})
-        folder.save_manifest(manifest)
+        entry["setting_aside"] = f"state-{entry['workday']}-{uuid.uuid4().hex[:8]}.sqlite3"
+        folder.save_manifest(manifest)            # T266b-4: намерение — в описи до переноса
+        os.rename(folder.path / entry["name"], folder.suspect_path / entry["setting_aside"])
+        _finish_setting_aside(folder, manifest, entry)
     return bool(changed)
+
+
+def _finish_setting_aside(folder, manifest, entry):
+    """Копия уже в suspect: из описи копий — в отложенные (контрольная сумма — по файлу в suspect)."""
+    name = entry.pop("setting_aside")
+    manifest["copies"].remove(entry)
+    manifest["suspect"].append({**entry, "name": name, "reason": "changed",
+                                "sha256": _sha256(folder.suspect_path / name)})
+    folder.save_manifest(manifest)
 
 
 def rotate(folder, manifest, limit_bytes):
@@ -549,6 +598,9 @@ def start_daily(path=None, *, now=None, tz=None, background=True, config=None):
     if checked is not None and checked["ok"] is False:
         folder.record_failure("damaged", now)
         return {"state": "damaged"}
+    if checked is not None and checked["ok"] is None and checked.get("reason") in ("open", "read", "changing"):
+        folder.record_failure("unverified", now)  # T266b-5: не прочиталась — не «занята»
+        return {"state": "failed", "kind": "unverified"}
     if checked is None or checked["ok"] is None:
         return {"state": "busy"}                  # база занята: попробует следующий запуск
     try:
@@ -629,8 +681,8 @@ def _mark_checked(folder, today, *, success, now=None, question=None, keep_quest
     status["checked_workday"] = today
     if success:
         status["last_success"] = {"at": _now(now).isoformat(), "workday": today}
-        if not keep_failure:
-            status.pop("last_failure", None)
+        if not keep_failure or (status.get("last_failure") or {}).get("kind") == "unverified":
+            status.pop("last_failure", None)      # база прочиталась — прежнее «не прочиталась» снято
     if not keep_question:
         if question:
             status["question"] = question
@@ -649,7 +701,7 @@ def _finish(folder, plan, config, now, tz):
         damaged = len(report.get("damaged_copies") or [])
         copy = storage.open_snapshot_readonly(staged)   # свой неопубликованный файл: без -wal/-shm рядом
         try:
-            facts = summary(copy.db)
+            facts = summary(copy.db, content=True)
         finally:
             copy.close()
         moment = _utc(facts["last_write"])
@@ -745,9 +797,13 @@ def _publish(folder, manifest, staged, entry):
 
 def _replace(folder, manifest, previous, staged, entry):
     """Замена копии того же рабочего дня (9.3): прежняя → .replaced-<hex>, новая → имя дня, опись, прежняя удаляется.
-    Сбой между шагами: прежняя копия лежит под .replaced-* и в описи действующая, recover доведёт или вернёт."""
+    Сбой между шагами: прежняя копия лежит под .replaced-* и в описи действующая, recover доведёт или вернёт.
+    Прежняя не удаляется, а остаётся копией под вторым именем, если она опора или копия без повреждённых правок, а в
+    новой они есть (T266b-1: последняя чистая не вытесняется и заменой)."""
+    keep = bool(previous.get("restore_verified") or (entry.get("damaged_copies") and
+                                                      not previous.get("damaged_copies")))
     aside = f"{previous['name']}.replaced-{uuid.uuid4().hex}"
-    previous["replacing"] = {"aside": aside, "new": entry}
+    previous["replacing"] = {"aside": aside, "new": entry, "keep": keep}
     folder.save_manifest(manifest)
     target = folder.path / previous["name"]
     try:
@@ -766,7 +822,7 @@ def _replace(folder, manifest, previous, staged, entry):
     if not renamed:
         staged.unlink()
     index = manifest["copies"].index(previous)
-    if previous.get("restore_verified"):          # опору не удаляем: остаётся под своим вторым именем
+    if keep:                                      # опору и последнюю чистую не удаляем: остаются под вторым именем
         kept = {key: value for key, value in previous.items() if key != "replacing"}
         manifest["copies"][index] = entry
         manifest["copies"].append({**kept, "name": aside})
