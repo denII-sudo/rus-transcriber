@@ -135,7 +135,7 @@ jobs:
         shell: pwsh
         run: |
           # Модули лежат в tests/ без __init__.py и импортируют код из корня: нужны оба пути (разделитель Windows - ";").
-          $env:PYTHONPATH = "$PWD;$PWD	ests"
+          $env:PYTHONPATH = "$PWD;$PWD\tests"
           python -B -m unittest -v test_text_hygiene test_user_texts test_agent_conspect_quote_marks test_screen_quote_marks test_long_parts
       # Остальные проверки самопроверки установленной копии (файлы на личные данные, морфология,
       # сведения о сборке) без повторного запуска набора: selfcheck.py без --no-tests прогонял бы
