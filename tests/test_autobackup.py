@@ -557,6 +557,129 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.launch(local(monday + timedelta(days=5), 9, 0))["state"], "suspect")
         self.assertEqual(len(self.manifest()["suspect"]), 2)
 
+    def test_only_first_and_last_suspect_copies_stay(self):
+        """O-4 (решение владельца 29.11.2026, «Первая и последняя»): после чистой копии из подозрительных остаются
+        первая и последняя, промежуточные удаляются; чистые копии и файлы вне suspect не трогаются."""
+        monday = date(2030, 3, 4)
+        with self.counted_users():
+            for day in range(3):
+                self.write(local(monday + timedelta(days=day), 10, 0))
+                self.launch(local(monday + timedelta(days=day), 12, 0))
+            before = self.names()
+            other = self.base / "other.sqlite3"
+            shutil.copyfile(self.main, other)
+            store = storage.open_store(other)
+            try:
+                store.db.execute("DELETE FROM local_users WHERE display_name IN ('u1', 'u2', 'u3')")
+            finally:
+                store.close()
+            self.restore(other, "10000000-0000-4000-8000-000000000009")
+            self.write(local(monday + timedelta(days=3), 8, 0))
+            for day in range(3, 7):                        # четыре разных подозрительных снимка подряд
+                if day > 3:                                # то же число строк, другое содержимое
+                    store = storage.open_store(self.main)
+                    try:
+                        store.db.execute("UPDATE local_users SET display_name=? WHERE display_name LIKE 'u%'",
+                                         (f"u-правка-{day}",))
+                    finally:
+                        store.close()
+                known = {entry["name"] for entry in self.manifest()["suspect"]}
+                self.assertEqual(self.launch(local(monday + timedelta(days=day), 9, 0))["state"], "suspect")
+                if day == 3:
+                    first = self.manifest()["suspect"][0]
+                if day == 4:
+                    third_party = self.folder.suspect_path / "чужой.sqlite3"
+                    third_party.write_bytes(b"x")
+        suspect = self.manifest()["suspect"]
+        self.assertEqual(len(suspect), 2)
+        self.assertEqual(suspect[0]["name"], first["name"], "первая после чистой остаётся")
+        self.assertNotIn(suspect[1]["name"], known, "последняя (снятая в последний запуск) остаётся")
+        on_disk = sorted(p.name for p in self.folder.suspect_path.iterdir())
+        self.assertEqual(on_disk, sorted([entry["name"] for entry in suspect] + ["чужой.sqlite3"]))
+        self.assertEqual(self.names(), before, "чистые копии не тронуты")
+        for entry in suspect:
+            self.assertEqual(autobackup._sha256(self.folder.suspect_path / entry["name"]), entry["sha256"])
+
+    def test_crash_while_deleting_middle_suspect_is_resolved(self):
+        """O-4: сбой между удалением промежуточной отложенной копии и описью — следующий запуск доводит опись;
+        файл на месте — отметка снимается, копия остаётся."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        manifest = self.folder.load_manifest()
+        self.folder.suspect_path.mkdir()
+        kept = self.folder.suspect_path / "state-2030-03-04-0000000b.sqlite3"
+        kept.write_bytes(b"k")
+        manifest["suspect"] = [{"name": "state-2030-03-04-0000000a.sqlite3", "deleting": True},
+                               {"name": kept.name, "deleting": True}]
+        self.folder.save_manifest(manifest)
+        autobackup.recover(self.folder, manifest)
+        self.assertEqual(self.manifest()["suspect"], [{"name": kept.name}])
+        self.assertTrue(kept.exists())
+
+    def held_staging(self):
+        """Б29-1: временное имя .incomplete-* не удаляется (файл держит другая программа)."""
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if autobackup.INCOMPLETE_RE.match(path.name):
+                raise PermissionError(32, "держит другая программа")
+            return real(path, *args, **kwargs)
+        return mock.patch.object(Path, "unlink", unlink)
+
+    def assert_second_name_goes_next_time(self, moment):
+        left = [p for p in self.folder.path.iterdir() if autobackup.INCOMPLETE_RE.match(p.name)]
+        self.assertEqual(len(left), 1, "второе имя осталось")
+        self.assertFalse(any("незаконченные" in line for line in autobackup.status_view()["lines"]))
+        self.launch(moment)
+        self.assertFalse([p for p in self.folder.path.iterdir() if autobackup.INCOMPLETE_RE.match(p.name)])
+
+    def test_held_staging_after_new_copy_is_not_a_failure(self):
+        """Б29-1, _publish: копия опубликована, временное имя не удалилось — резерв удался, второе имя уберёт
+        следующий запуск, в пределе оно не считается."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        with self.held_staging():
+            result = self.launch(local(monday, 12, 0), db_backup_max_gb=0.000001)
+        self.assertEqual(result["state"], "added", result)
+        self.assertEqual(self.names(), ["state-2030-03-04.sqlite3"])
+        self.assertFalse(autobackup.Folder(self.main).load_status().get("last_failure"))
+        self.assert_second_name_goes_next_time(local(monday + timedelta(days=1), 12, 0))
+
+    def test_held_staging_after_same_day_replacement_is_not_a_failure(self):
+        """Б29-1, _replace: замена копии того же дня удалась, временное имя не удалилось — не отказ."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        self.write(local(monday + timedelta(days=1), 3, 59))         # 03:59 — ещё понедельник
+        with self.held_staging():
+            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+        self.assertEqual(result["state"], "replaced", result)
+        self.assertEqual(autobackup._sha256(self.folder.path / "state-2030-03-04.sqlite3"),
+                         self.manifest()["copies"][-1]["sha256"])
+        self.assertFalse(autobackup.Folder(self.main).load_status().get("last_failure"))
+        self.assert_second_name_goes_next_time(local(monday + timedelta(days=2), 12, 0))
+
+    def test_held_staging_after_suspect_copy_is_not_a_publish_failure(self):
+        """Б29-1, _keep_suspect: подозрительная отложена, временное имя не удалилось — итог «suspect», не «publish»;
+        второе имя отложенной копии уберёт следующий запуск."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.write(local(monday, 11, 0))
+        self.launch(local(monday, 12, 0))
+        store = storage.open_store(self.main)
+        try:
+            store.db.execute("UPDATE local_users SET created_at=?, updated_at=? WHERE display_name='u2'",
+                             ("2030-03-03T08:00:00+00:00",) * 2)
+        finally:
+            store.close()
+        with self.held_staging():
+            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+        self.assertEqual(result["state"], "suspect", result)
+        self.assertEqual(autobackup.Folder(self.main).load_status()["last_failure"]["kind"], "suspect")
+        self.assertEqual(len(self.manifest()["suspect"]), 1)
+        self.assert_second_name_goes_next_time(local(monday + timedelta(days=2), 9, 0))
+
     def test_same_counts_and_time_with_other_data_is_not_a_restore(self):
         """T266b-3: другая база с теми же числами строк и временем последней записи, что у известной копии, но с
         другими данными — не восстановление: копия подозрительная."""
