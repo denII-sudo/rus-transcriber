@@ -241,6 +241,24 @@ def run_morph():
     return {"ok": got == MORPH_EXPECT, "pymorphy3": True, "got": got, "expected": MORPH_EXPECT}
 
 
+def run_database():
+    """БД-4(а): PRAGMA quick_check главной базы (только чтение). None — базы нет или программа не загружена: `paths`
+    здесь не импортируется, иначе проверка из командной строки создала бы папки данных."""
+    paths = sys.modules.get("paths")
+    if paths is None or not paths.STATE_DB.is_file():
+        return None
+    import storage
+    try:
+        db = storage._connect_readonly(paths.STATE_DB)
+        try:
+            problems = storage.quick_check(db)
+        finally:
+            db.close()
+    except (OSError, ValueError, storage.StorageError) as ex:
+        return {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:300]}
+    return {"ok": not problems, "quick_check": problems or "ok"}
+
+
 def run(version=None, tests=True, repo=True, morph=True):
     out = {"version": version, "python": platform.python_version(), "program": HERE.name}
     try:
@@ -255,7 +273,10 @@ def run(version=None, tests=True, repo=True, morph=True):
         out["check_repo"] = run_check_repo()
     if morph:
         out["morphology"] = run_morph()
-    parts = [k for k in ("tests", "check_repo", "morphology") if k in out]
+    database = run_database()
+    if database is not None:
+        out["database"] = database
+    parts = [k for k in ("tests", "check_repo", "morphology", "database") if k in out]
     out["ok"] = all(out[k].get("ok") for k in parts)
     bad = [k for k in parts if not out[k].get("ok")]
     out["summary"] = "всё в порядке" if out["ok"] else "не в порядке: " + ", ".join(bad)

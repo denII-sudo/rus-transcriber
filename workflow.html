@@ -959,15 +959,23 @@ $("recordings-refresh").onclick = loadRecordings;
 ["rec-filter", "rec-unresolved", "rec-main", "rec-order"].forEach(id => $(id).oninput = renderRecordings);
 document.querySelectorAll(".hist").forEach(b => b.onclick = () => loadHistory(b.dataset.kind));
 $("backup").onclick = async () => {
+  const report = $("backup-report"), button = $("backup");
+  button.disabled = true;
   try {
-    const d = await post("api/backup", {destination: $("backup-dest").value});
-    const warning = d.warning || [];
-    const report = $("backup-report");
+    let job = await post("api/backup/start", {destination: $("backup-dest").value});
+    while (job.state === "running") {
+      report.innerHTML = `<p class="muted">Резерв: ${esc(job.stage_ru)}${job.stage === "copy" ? ", " + esc(job.percent) + " %" : ""}…</p>`;
+      await new Promise(done => setTimeout(done, 500));
+      job = await call("api/backup/status");
+    }
+    if (job.state === "failed") throw new Error(job.error);
+    const d = job.result, warning = d.warning || [];
     report.innerHTML = `<p class="${warning.length ? "warn" : "ok"}">Резерв создан${warning.length
       ? " с предупреждением" : ""}: ${esc(d.destination)}.
       Проверка копии: ${esc(d.report.integrity)}, схема ${esc(d.report.schema_version)}.</p>`;
     warning.forEach(line => report.append(node("p", line, "warn")));
-  } catch (ex) { $("backup-report").innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
+  } catch (ex) { report.innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
+  button.disabled = false;
 };
 $("conflicts-refresh").onclick = () => { conflictNote(""); loadConflicts(); };
 loadConflicts();

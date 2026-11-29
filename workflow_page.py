@@ -59,6 +59,44 @@ class ExclusiveHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
+class BackupJob:
+    """Ручной резерв состояния в фоне (БД-4(а)): по проверке копии базы в сотни мегабайт страница не ждёт ответа.
+    Один резерв за раз; ход (стадия и процент копирования) и итог читает `api/backup/status`."""
+    STAGES = {"copy": "копирование", "check": "проверка копии", "publish": "публикация"}
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._state = {"state": "idle"}
+
+    def status(self):
+        with self._lock:
+            return dict(self._state)
+
+    def start(self, destination):
+        with self._lock:
+            if self._state["state"] == "running":
+                raise core.CoreError("резерв уже идёт: дождитесь его конца")
+            self._state = {"state": "running", "stage": "copy", "stage_ru": self.STAGES["copy"], "percent": 0,
+                           "destination": destination}
+        threading.Thread(target=self._run, args=(destination,)).start()    # не демон: резерв дописывается до конца
+        return self.status()
+
+    def _progress(self, stage, done, total):
+        with self._lock:
+            self._state.update(stage=stage, stage_ru=self.STAGES.get(stage, stage),
+                               percent=int(100 * done / total) if total else 0)
+
+    def _run(self, destination):
+        try:
+            final = {"state": "done", "result": core.backup_store(destination, progress=self._progress)}
+        except core.CoreError as ex:
+            final = {"state": "failed", "error": str(ex)}
+        except Exception as ex:      # как в обработчике запросов: человек видит русское пояснение, а не обрыв
+            final = {"state": "failed", "error": core.explain_error(ex)}
+        with self._lock:
+            self._state = final
+
+
 def pick_audio_path():
     """Нативное окно выбора файла Windows: диалог в отдельном процессе, экран продолжает отвечать.
 
@@ -128,6 +166,7 @@ def state_ru(state):
 def make_server(port):
     """Собрать локальный сервер экрана; возвращает (server, url, last)."""
     last = [time.time()]
+    backup_job = BackupJob()
     token = secrets.token_urlsafe(32)
     prefix = f"/{token}/"
 
@@ -251,6 +290,8 @@ def make_server(port):
                     return self._send(200, core.read_recording_revision(
                         q.get("recording_id", ""), q.get("kind", "transcript"),
                         int(q.get("revision", "0"))))
+                if u == "api/backup/status":
+                    return self._send(200, backup_job.status())
                 if u == "api/conflicts/all":
                     return self._send(200, core.list_all_conflicts())
                 if u == "api/conflicts":
@@ -305,6 +346,11 @@ def make_server(port):
                     if not destination or len(destination) > 300:
                         return self._send(400, {"error": "укажите путь к новому файлу резерва"})
                     return self._send(200, core.backup_store(destination))
+                if u == "api/backup/start":
+                    destination = str(body.get("destination", "")).strip()
+                    if not destination or len(destination) > 300:
+                        return self._send(400, {"error": "укажите путь к новому файлу резерва"})
+                    return self._send(200, backup_job.start(destination))
                 if u == "api/verify/prepare":
                     return self._send(200, core.workflow_verification_snapshot(
                         str(body.get("request_id", ""))))

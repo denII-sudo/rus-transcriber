@@ -1,5 +1,6 @@
 """Изолированный прототип хранения П1а. Не подключён к рабочему приложению."""
 
+import errno
 import hashlib
 import json
 import math
@@ -75,6 +76,10 @@ class Busy(Conflict):
     pass
 
 
+class DatabaseDamaged(StorageError):
+    """База не прошла PRAGMA quick_check: запись запрещена, чтение и восстановление из резерва остаются."""
+
+
 class ReviewEventsMissing(StorageError):
     """В базе нет таблицы событий карточек: база создана до Х1 и ещё не обновлена."""
 
@@ -85,21 +90,54 @@ def _is_busy(exc):
             or "locked" in str(exc).lower() or "busy" in str(exc).lower())
 
 
-def check_local_path(path):
-    """Не принимать UNC и диски Windows, не являющиеся локальными fixed-дисками."""
+def _drive_type(anchor):
+    """Тип диска Windows (GetDriveTypeW): 2 — съёмный, 3 — фиксированный, 4 — сетевой."""
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(str(anchor))
+
+
+def check_local_path(path, *, allow_removable=False):
+    """Не принимать UNC и диски Windows, не являющиеся локальными fixed-дисками.
+
+    allow_removable — только для нового файла резерва: съёмный диск (тип 2, флешка) допустим (БД-7, решение
+    владельца 28.11.2026). База и всё остальное остаются на фиксированном диске."""
     try:
         path = Path(path).absolute()
         resolved = path.resolve()
     except (OSError, RuntimeError) as exc:
         raise ValueError("invalid path") from exc
     if os.name == "nt":
-        import ctypes
         anchor = resolved.anchor
         if anchor.startswith("\\\\") or not anchor:
             raise ValueError("network paths are not supported")
-        if ctypes.windll.kernel32.GetDriveTypeW(str(anchor)) != 3:
+        kind = _drive_type(anchor)
+        if kind != 3 and not (allow_removable and kind == 2):
             raise ValueError("only local fixed drives are supported")
     return path
+
+
+BACKUP_STEP_PAGES = 1024        # копирование резерва шагами: между ними виден ход
+_WINDOWS = os.name == "nt"
+_NO_LINK_ERRNO = frozenset(code for code in (errno.EXDEV, errno.EMLINK, getattr(errno, "ENOTSUP", None),
+                                             getattr(errno, "EOPNOTSUPP", None)) if code)
+_NO_LINK_WINERROR = (1, 50, 1142)     # функция не поддерживается, запрос не поддерживается, слишком много ссылок
+
+
+def publish_new_file(staged, destination):
+    """Опубликовать готовый файл под новым именем без замены существующего. -> "link" (остаётся второе имя
+    `staged`, его убирает вызывающий) или "rename" (БД-7: том без жёстких ссылок, exFAT/FAT; второго имени нет).
+    Переименование без замены гарантирует только Windows (существующий файл — FileExistsError); вне Windows
+    rename молча заменил бы файл, поэтому там том без ссылок — отказ."""
+    try:
+        os.link(staged, destination)
+        return "link"
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if not (_WINDOWS and (exc.errno in _NO_LINK_ERRNO or getattr(exc, "winerror", None) in _NO_LINK_WINERROR)):
+            raise
+    os.rename(staged, destination)
+    return "rename"
 
 
 _FILE_SHARE_DELETE = 0x4
@@ -394,7 +432,7 @@ def validate_pair(transcript, review):
     _validate_embedded_provenance(review)
 
 
-def _connect_readonly(path):
+def _connect_readonly(path, removable_ok=False):
     """Соединение только для чтения; следов не оставляет только у закрытой базы.
 
     База всегда в режиме WAL. Обычное mode=ro на закрытой базе создаёт -wal/-shm и не может
@@ -406,13 +444,13 @@ def _connect_readonly(path):
       - есть только -wal: создаётся новый -shm.
     Основной файл и -wal не меняются, данные записей не затрагиваются.
     """
-    resolved = check_local_path(path).resolve()
+    resolved = check_local_path(path, allow_removable=removable_ok).resolve()
     busy = any(Path(str(resolved) + suffix).exists() for suffix in ("-wal", "-shm"))
-    return _connect(resolved, "ro" if busy else "ro&immutable=1")
+    return _connect(resolved, "ro" if busy else "ro&immutable=1", removable_ok=removable_ok)
 
 
-def _connect(path, mode):
-    uri = check_local_path(path).resolve().as_uri() + "?mode=" + mode
+def _connect(path, mode, *, removable_ok=False):
+    uri = check_local_path(path, allow_removable=removable_ok).resolve().as_uri() + "?mode=" + mode
     try:
         db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
     except sqlite3.OperationalError as exc:
@@ -642,7 +680,7 @@ def initialize(path, *, initial_display_name=None):
     return open_store(path)
 
 
-def _release_wal_files(path):
+def _release_wal_files(path, removable_ok=False):
     """Убрать служебные -wal/-shm временного имени до публикации файла.
 
     validate_copy обычно не оставляет служебных файлов (см. _connect_readonly), но страхуемся:
@@ -651,7 +689,7 @@ def _release_wal_files(path):
     журнал в файл и удаляет их; журнал SQLite открывает только при первом обращении к базе,
     поэтому нужно одно чтение.
     """
-    db = _connect(path, "rw")
+    db = _connect(path, "rw", removable_ok=removable_ok)
     try:
         db.execute("SELECT count(*) FROM sqlite_master").fetchone()
     finally:
@@ -739,11 +777,45 @@ def _check_schema(db):
         raise UnsupportedSchema("invalid or unsupported database") from exc
 
 
+_INTEGRITY = {}      # путь -> (отпечаток файла, замечания quick_check); вердикт «цела» не перепроверяется
+
+
+def quick_check(db):
+    """PRAGMA quick_check: [] — цела, иначе первые замечания. Занятость — Busy, а не вердикт."""
+    try:
+        rows = [row[0] for row in db.execute("PRAGMA quick_check")]
+    except sqlite3.DatabaseError as exc:
+        if _is_busy(exc):
+            raise Busy("database is busy") from exc
+        return [str(exc)]
+    return [] if rows == ["ok"] else [str(row) for row in rows[:5]]
+
+
+def _guard_integrity(db, path):
+    """БД-4(а): первое открытие базы на запись в процессе проверяет её quick_check; не прошла — запись запрещена,
+    пока файл не заменён (восстановление) или процесс не перезапущен. Чтение и восстановление из резерва открыты."""
+    key = os.path.normcase(str(Path(path).resolve()))
+    try:
+        stat = os.stat(path)
+        mark = (stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        mark = None
+    known = _INTEGRITY.get(key)
+    if known is None or (known[1] and known[0] != mark):
+        known = _INTEGRITY[key] = (mark, quick_check(db))
+    if known[1]:
+        raise DatabaseDamaged("База записей не прошла проверку целостности (PRAGMA quick_check: "
+                              + "; ".join(known[1][:3]) + "). Запись в неё запрещена, чтобы не испортить её сильнее; "
+                              "чтение и восстановление остаются. Восстановите базу из резерва (rt.py db-restore) "
+                              "и перезапустите программу.")
+
+
 def open_store(path):
     """Открыть существующую совместимую БД, не создавать и не мигрировать."""
     db = _connect(path, "rw")
     try:
         _check_schema(db)
+        _guard_integrity(db, path)
         db.execute("PRAGMA synchronous=FULL")
         return Store(db)
     except BaseException:
@@ -777,13 +849,13 @@ def damaged_conflict_copies(db):
     return found
 
 
-def validate_copy(path, *, allow_damaged_copies=False):
+def validate_copy(path, *, allow_damaged_copies=False, removable_ok=False):
     """Проверка копии без записи и запуска восстановленных очередей.
 
     allow_damaged_copies — только для резерва и восстановления (решение владельца 23.11.2026): повреждённая
     копия правки не отказ, а список damaged_copies в отчёте. Любое другое нарушение — отказ, как прежде.
     """
-    db = _connect_readonly(path)
+    db = _connect_readonly(path, removable_ok)
     try:
         _check_schema(db)
         if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -953,44 +1025,60 @@ class Store:
             raise StorageError("store must have exactly one active installation")
         return dict(rows[0])
 
-    def backup(self, destination, *, allow_damaged_copies=False):
-        """SQLite backup в новый файл; восстановленная копия неактивна."""
+    def snapshot(self, staged, *, progress=None, removable_ok=False):
+        """SQLite backup в новый файл `staged` (создаётся здесь) и метки «копия неактивна». Файл не проверяется и не
+        публикуется. progress(стадия, сделано, всего) — по страницам копирования; без него — одним шагом."""
         if self.db.in_transaction:
             raise Conflict("cannot back up an open transaction")
-        destination = check_local_path(destination)
+        with Path(staged).open("xb"):
+            pass
+        target = _connect(staged, "rw", removable_ok=removable_ok)
+        try:
+            if progress is None:
+                self.db.backup(target)
+            else:
+                self.db.backup(target, pages=BACKUP_STEP_PAGES,
+                               progress=lambda status, left, total: progress("copy", total - left, total))
+            target.execute("BEGIN IMMEDIATE")
+            target.execute("UPDATE restore_guard SET locked=1 WHERE id=1")
+            target.execute("UPDATE allowed_roots SET requires_remap=1")
+            target.execute("UPDATE installations SET active=0")
+            target.execute("UPDATE workflow_requests SET state='interrupted', job_id=NULL "
+                           "WHERE state IN ('queued', 'starting', 'running')")
+            target.execute("UPDATE workflow_runs SET state='interrupted' WHERE state IN ('queued', 'running')")
+            target.execute("UPDATE workflow_steps SET state='interrupted' WHERE state IN ('queued', 'running')")
+            target.execute("COMMIT")
+        except BaseException:
+            if target.in_transaction:
+                target.execute("ROLLBACK")
+            raise
+        finally:
+            target.close()
+
+    def backup(self, destination, *, allow_damaged_copies=False, progress=None):
+        """Проверенная неактивная копия в новый файл; назначение может быть на съёмном диске и на томе без жёстких
+        ссылок (БД-7). progress(стадия, сделано, всего): "copy" (страницы), "check", "publish"."""
+        if self.db.in_transaction:
+            raise Conflict("cannot back up an open transaction")
+        destination = check_local_path(destination, allow_removable=True)
         if destination.exists():
             raise FileExistsError(destination)
         staged = destination.with_name(destination.name + ".incomplete-" + uuid.uuid4().hex)
-        with staged.open("xb"):
-            pass
+        note = progress or (lambda *args: None)
         try:
-            target = _connect(staged, "rw")
-            try:
-                self.db.backup(target)
-                target.execute("BEGIN IMMEDIATE")
-                target.execute("UPDATE restore_guard SET locked=1 WHERE id=1")
-                target.execute("UPDATE allowed_roots SET requires_remap=1")
-                target.execute("UPDATE installations SET active=0")
-                target.execute("UPDATE workflow_requests SET state='interrupted', job_id=NULL "
-                               "WHERE state IN ('queued', 'starting', 'running')")
-                target.execute("UPDATE workflow_runs SET state='interrupted' WHERE state IN ('queued', 'running')")
-                target.execute("UPDATE workflow_steps SET state='interrupted' WHERE state IN ('queued', 'running')")
-                target.execute("COMMIT")
-            except BaseException:
-                if target.in_transaction:
-                    target.execute("ROLLBACK")
-                raise
-            finally:
-                target.close()
-            report = validate_copy(staged, allow_damaged_copies=allow_damaged_copies)
-            _release_wal_files(staged)
-            os.link(staged, destination)
+            self.snapshot(staged, progress=progress, removable_ok=True)
+            note("check", 0, 1)
+            report = validate_copy(staged, allow_damaged_copies=allow_damaged_copies, removable_ok=True)
+            _release_wal_files(staged, removable_ok=True)
+            note("publish", 0, 1)
+            how = publish_new_file(staged, destination)
         except BaseException:
             # Ф204-2 (слово владельца 26.11.2026): до публикации убрать только свой временный файл этого вызова;
             # назначение, база, другие .incomplete-* и резервы не трогаются; не удалось удалить — файл остаётся
             _remove_unpublished(staged)
             raise
-        staged.unlink()
+        if how == "link":
+            staged.unlink()
         return report
 
     def rebind_restored_copy(self, root_mapping, installation_id, user_id):
