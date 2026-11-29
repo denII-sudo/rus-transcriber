@@ -235,8 +235,8 @@
 - Действующие ограничения: `docs/development-boundaries.md` (ASR, цитаты, хранение, приёмка; читай
   с документом пакета) и `docs/voice-biometrics-policy.md` (биометрия, резервы, качество аудио).
 - Работай в клоне, не в установленной программе: `docs/development-and-installation.md`.
-- Код пишется экономно и по корню причины: `docs/code-writing-practices.md`.
   Автослияние и застрявшие PR: `docs/ci-automerge.md`.
+- Код пишется экономно и по корню причины: `docs/code-writing-practices.md`.
 - Архивы — не действующие инструкции и не описание кода, только контекст прежних решений; выводы
   сверяй с кодом и действующими документами: `docs/history/architecture-audit-2026-11.md`,
   `docs/history/development-legacy/README.md` (карты, П1/П2).
