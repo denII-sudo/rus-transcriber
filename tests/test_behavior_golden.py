@@ -86,22 +86,33 @@ class ChangesStepTests(unittest.TestCase):
         self.assertEqual(changes.explained(""), set())
         self.assertEqual(changes.explained("# Изменение поведения:\nS01 — так правильно по решению владельца"),
                          {"S01"})
+        hidden = "## Изменение поведения\n\n<!-- S05 — так правильно, скрыто в комментарии -->\n<!-- S04 без конца"
+        self.assertEqual(changes.explained(hidden), set())                    # комментарий HTML не виден в PR
 
     def test_verdict(self):
         rows = [("M", "S05", "", True), ("M", "S04", "", False), ("A", "S20", "", True), ("D", "S06", "", False)]
         code, notes = changes.verdict(rows, self.BODY, in_pr=True)
         self.assertEqual(code, 1)
         errors = [t for level, t in notes if level == "error"]
-        self.assertEqual([t.split(":")[0] for t in errors], ["S04"])          # S04 без объяснения
+        # S04 без объяснения; S06 удалён — ошибка, хоть и объяснён (Б.6: только по слову владельца)
+        self.assertEqual([t.split(":")[0] for t in errors], ["S04", "S06"])
+        self.assertIn("S06: эталон удалён", errors[1])
         warnings = " ".join(t for level, t in notes if level == "warning")
         self.assertIn("S05: изменение «у человека»", warnings)
-        self.assertIn("S06: эталон удалён", warnings)                          # удалён, хоть и объяснён
-        self.assertIn("S20: новый эталон", " ".join(t for level, t in notes if level == "notice"))
+        notices = [t for level, t in notes if level == "notice"]
+        self.assertIn("S20: новый эталон", " ".join(notices))
+        self.assertIn(changes.NOT_CERTIFIED, notices)                          # шаг не удостоверяет слово
         self.assertEqual(changes.verdict(rows[:1], self.BODY, in_pr=True)[0], 0)
-        self.assertEqual(changes.verdict(rows, "", in_pr=False)[0], 0)        # вне PR только печать
+        self.assertEqual(changes.verdict(rows[3:], self.BODY, in_pr=False)[0], 1)   # удаление — и вне PR
+        self.assertEqual(changes.verdict(rows[:3], "", in_pr=False)[0], 0)    # вне PR только печать
+        code, notes = changes.verdict([], "", in_pr=True, kit_files=["tests/behavior/kit.py"])
+        self.assertEqual(code, 0)
+        self.assertIn("tests/behavior/kit.py: изменено устройство эталонов",
+                      " ".join(t for level, t in notes if level == "warning"))
+        self.assertEqual(changes.verdict([], "", in_pr=True), (0, []))
 
     def test_step_on_temporary_repository(self):
-        """Шаг целиком (`changes.py --pr`) во временном репозитории: эталон изменён в голове — без раздела
+        """Шаг целиком (`changes.py --pr`) во временном репозитории: эталон изменён в голове (и снята метка [Ч]) — без раздела
         описания PR код 1, с разделом — 0; сводка задания с диффом пишется в GITHUB_STEP_SUMMARY."""
         with tempfile.TemporaryDirectory(prefix="behavior-changes-") as temp:
             repo = Path(temp) / "repo"
@@ -115,7 +126,8 @@ class ChangesStepTests(unittest.TestCase):
             (golden / "S04.txt").write_bytes("# S04 — цикл [Ч]\n\nприменено: 2\n".encode("utf-8"))
             git("add", "-A")
             git("commit", "-q", "-m", "base")
-            (golden / "S04.txt").write_bytes("# S04 — цикл [Ч]\n\nприменено: 1\n".encode("utf-8"))
+            # голова снимает метку [Ч]: предупреждение о перепроверке остаётся (метка берётся и из базы)
+            (golden / "S04.txt").write_bytes("# S04 — цикл\n\nприменено: 1\n".encode("utf-8"))
             git("commit", "-q", "-am", "head")
             summary = Path(temp) / "summary.md"
             script = str(Path(changes.__file__).resolve())
@@ -127,7 +139,9 @@ class ChangesStepTests(unittest.TestCase):
                     p = subprocess.run([sys.executable, "-B", script, "--pr"], cwd=repo, env=env,
                                        capture_output=True, text=True, encoding="utf-8")
                     self.assertEqual(p.returncode, code, p.stdout + p.stderr)
-                    self.assertIn("**S04** [Ч]: изменён, +1 −1 строк", p.stdout)
+                    self.assertIn("**S04** [Ч]: изменён, +2 −2 строк", p.stdout)
+                    self.assertIn("::warning::S04: изменение «у человека» [Ч]", p.stdout)
+                    self.assertIn("::notice::" + changes.NOT_CERTIFIED, p.stdout)
             text = summary.read_text(encoding="utf-8")
             self.assertIn("-применено: 2", text)
             self.assertIn("+применено: 1", text)

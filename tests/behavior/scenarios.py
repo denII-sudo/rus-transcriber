@@ -66,12 +66,17 @@ def s01(ctx):
     kit.places(g, jp)
     listed = core.review_items(job, status="all", limit=200)
     g.line(f"review_items(status=all): всего {listed.get('total')}, по причинам {kit.dump(listed.get('by_reason'))}")
+    g.section("Места для агента (review_items): варианты моделей, голоса, реплики")
+    for it in listed.get("items") or []:
+        g.line(kit.dump(it))
+    g.line("speakers: " + kit.dump(listed.get("speakers")) + "; alt_models: " + kit.dump(listed.get("alt_models")))
+    g.line("hint: " + kit.dump(listed.get("hint")))
     return g.text()
 
 
 # ---------- общая запись карточек ----------
-def _cards_record(ctx, name):
-    """Три реплики двух говорящих и четыре места с низкой уверенностью."""
+def _cards_record(ctx, name, extra=()):
+    """Три реплики двух говорящих и четыре места с низкой уверенностью; extra — ещё места."""
     data = {"duration": "00:00:08", "speakers": ["Анна", "Борис"], "speaker_labels": ["Спикер 1", "Спикер 2"],
             "segments": [
                 segment("Анна", "Спикер 1", [word("мы", 0.2, 0.4), word("пошли", 0.5, 0.8, 0.3),
@@ -81,7 +86,7 @@ def _cards_record(ctx, name):
                 segment("Анна", "Спикер 1", [word("до", 5.0, 5.2), word("завтро", 5.3, 6.0, 0.3)])],
             "review": [place("r1", "Анна", "пошли", 0.5, 0.8), place("r2", "Анна", "вчера", 1.4, 1.9),
                        place("r3", "Борис", "ладна", 2.8, 3.3, ("asr",)),
-                       place("r4", "Анна", "завтро", 5.3, 6.0)],
+                       place("r4", "Анна", "завтро", 5.3, 6.0)] + list(extra),
             "review_done": False, "edits": []}
     return kit.record(ctx, data, name, 8)
 
@@ -120,7 +125,8 @@ def s04(ctx):
     g.section("Ответы человека на странице")
     g.line("r1 — вариант 2: " + kit.dump(kit.answer(jp, version, "r1", 1, option=1)))
     g.line("r2 — «Пропустить»: " + kit.dump(kit.answer(jp, version, "r2", 2, kind="skip")))
-    g.line("r3 — свой текст «ладно»: " + kit.dump(kit.answer(jp, version, "r3", 3, text="ладно")))
+    g.line("r3 — свой текст «ладненько» (не совпадает с вариантом): "
+           + kit.dump(kit.answer(jp, version, "r3", 3, text="ладненько")))
     g.section("Состояние ответов до «Применить»")
     kit.states(g, jp)
     g.section("«Применить» (apply_answers)")
@@ -146,6 +152,10 @@ def s04(ctx):
     g.section("Места в конце")
     kit.places(g, jp)
     g.section("Состояние ответов в конце")
+    kit.states(g, jp)
+    g.section("Полная пересборка, когда ждущих ответов нет (rebuild=true, место r2)")
+    kit.report(g, _build(job, [_question("r2", ("вчера", ""), ("вечером", "вечером"))], True))
+    kit.cards(g, jp)
     kit.states(g, jp)
     return g.text()
 
@@ -184,7 +194,50 @@ def s05(ctx):
     kit.states(g, jp)
     g.section("Журнал правок")
     kit.edits(g, jp)
+    _stale_pack_part(g, ctx)
     return g.text()
+
+
+def _stale_pack(jp):
+    """Пакет как у перенесённой записи (AMD-3): карточки собраны по версии стенограммы 0, такой в базе нет; слова
+    мест при этом прежние. Тот же приём, что `tests/test_cards_ui_buttons.stale`."""
+    state = P.answers_state(jp)
+    state["manifest"]["source_revision"] = 0
+    for item in state["manifest"]["items"]:
+        item.pop("source_revision", None)
+    P._write_answers(jp, state)
+
+
+def _stale_pack_part(g, ctx):
+    """AMD-3: исходная версия стенограммы карточки недоступна, слова места не менялись -> «Применить» отказывает с
+    шагом, дособирание обновляет карточку по нынешней версии, ответ на новую редакцию вносится."""
+    jp, md, job = _cards_record(ctx, "s05-stale")
+    questions = [_question("r4", ("завтра", "завтра"), ("как есть", ""))]
+    version = _build(job, questions)["version"]
+    _stale_pack(jp)
+    g.section("Вторая запись: карточка r4 собрана по версии стенограммы, которой нет в базе (AMD-3), слова те же")
+    g.line("card_conditions: " + kit.dump(P.card_conditions(jp)))
+    g.line("r4 — вариант 1: " + kit.dump(kit.answer(jp, version, "r4", 11, option=0)))
+    g.line("предпросмотр (answer_guard): "
+           + kit.dump(P.answer_guard(jp, md, "r4", {"kind": "free", "text": "завтра"})))
+    g.section("«Применить» при недоступной исходной версии")
+    kit.report(g, core.apply_answers(job))
+    g.section("Стенограмма после отказа")
+    g.line(kit.transcript_md(md))
+    g.section("Дособирание той же карточки (build_review_pack)")
+    rep = _build(job, questions)
+    kit.report(g, rep)
+    g.line("card_conditions: " + kit.dump(P.card_conditions(jp)))
+    kit.cards(g, jp)
+    g.line("r4 — вариант 1 на новой редакции: "
+           + kit.dump(kit.answer(jp, rep.get("version") or version, "r4", 12, option=0,
+                                 rev=P.card_rev(next(i for i in P.manifest(jp)["items"] if i["id"] == "r4")))))
+    g.section("«Применить» после дособирания")
+    kit.report(g, core.apply_answers(job))
+    g.section("Стенограмма в конце (вторая запись)")
+    g.line(kit.transcript_md(md))
+    g.section("Состояние ответов в конце (вторая запись)")
+    kit.states(g, jp)
 
 
 # ---------- S06: правка агента против решения человека; соседние карточки ----------
@@ -192,15 +245,23 @@ def s06(ctx):
     g = Golden("S06", "Правка агента против решения человека; карточка противоречия; соседние карточки (Н-9)",
                human=True)
     g.roots.append(ctx.root)
-    jp, md, job = _cards_record(ctx, "s06")
+    # пропуск r5 вплотную к первому слову Бориса «ну» (2,5 с): ответ «Вот.Ну» без пробела после точки — «Вот.» и
+    # «Ну»; «Ну» уже стоит в стенограмме у края паузы и второй раз не вписывается (Н-9, PR Б: «Вот.Ну Ну»)
+    gap = dict(place("r5", "Борис", "", 2.0, 2.5, ("missed",)), gap=[2.0, 2.5])
+    jp, md, job = _cards_record(ctx, "s06", [gap])
     rep = _build(job, [_question("r1", ("пошли", ""), ("шли", "шли")),
                        _question("r2", ("вчера", ""), ("вечером", "вечером")),
-                       _question("r3", ("ладно", "ладно"), ("как есть", ""))])
+                       _question("r3", ("ладно", "ладно"), ("как есть", "")),
+                       _question("r5", ("Оставить как есть", ""))])
     version = rep["version"]
-    g.section("Решения человека: r1 — вариант «шли»; соседние места r2 и r3 — свой текст")
+    g.section("Карточки")
+    kit.cards(g, jp)
+    g.section("Решения человека: r1 — вариант «шли»; соседние места r2, r3 и пропуск r5 — свой текст")
     g.line("r1: " + kit.dump(kit.answer(jp, version, "r1", 1, option=1)))
     g.line("r2 «вчера вечером.»: " + kit.dump(kit.answer(jp, version, "r2", 2, text="вчера вечером.")))
     g.line("r3 «Ну ладно»: " + kit.dump(kit.answer(jp, version, "r3", 3, text="Борис: ну ладно")))
+    g.line("r5 «Борис: Вот.Ну» (без пробела после точки): "
+           + kit.dump(kit.answer(jp, version, "r5", 4, text="Борис: Вот.Ну")))
     g.section("«Применить»")
     kit.report(g, core.apply_answers(job))
     g.section("Стенограмма после решений человека")
@@ -313,7 +374,8 @@ def s17(ctx):
     kit.isolated_db(ctx, data_dir)
     jp, md, job = _cards_record(ctx, "s17")
     rep = _build(job, [_question("r1", ("пошли", ""), ("шли", "шли")),
-                       _question("r3", ("ладно", "ладно"), ("как есть", ""))])
+                       _question("r3", ("ладно", "ладно"), ("как есть", "")),
+                       _question("r4", ("завтра", "завтра"), ("как есть", ""))])
     version = rep["version"]
     page = _Page(ctx, jp, md, data_dir)
     g.section("Страница")
@@ -327,24 +389,40 @@ def s17(ctx):
     g.section("Звук карточек")
     for it in man.get("items") or []:
         status, clip, heads = page.request(it["clip"]) if it.get("clip") else (None, b"", {})
+        # длина клипа детерминирована (WAV-вырезка подменённой нарезки): усечённый клип или неверный размер
+        # в Content-Range меняют эталон
         g.line(f"{it['id']}: клип {it.get('clip') and 'есть' or 'нет'}; GET {status}, {heads.get('content-type')}, "
-               f"байт больше 0: {'да' if clip else 'нет'}, Accept-Ranges: {heads.get('accept-ranges')}")
+               f"{len(clip)} байт, Content-Length: {heads.get('content-length')}, "
+               f"длительность по заголовку: {kit.wav_seconds(clip)} с, Accept-Ranges: {heads.get('accept-ranges')}")
         if it.get("clip"):
             status, part, heads = page.request(it["clip"], headers={"Range": "bytes=0-43"})
-            g.line(f"   Range 0-43: {status}, {len(part)} байт, Content-Range: "
-                   f"{(heads.get('content-range') or '').split('/')[0]}/{'длина файла' if clip else '?'}; "
+            g.line(f"   Range 0-43: {status}, {len(part)} байт, Content-Range: {heads.get('content-range')}; "
                    f"начало совпадает: {'да' if clip[:44] == part else 'нет'}")
+            tail = len(clip) - 100
+            status, part, heads = page.request(it["clip"], headers={"Range": f"bytes={tail}-"})
+            g.line(f"   Range с {tail} до конца: {status}, {len(part)} байт, Content-Range: "
+                   f"{heads.get('content-range')}; конец совпадает: {'да' if clip[tail:] == part else 'нет'}")
             status, _, heads = page.request(it["clip"], headers={"Range": f"bytes={len(clip) + 10}-"})
-            g.line(f"   Range за концом файла: {status}")
+            g.line(f"   Range за концом файла: {status}, Content-Range: {heads.get('content-range')}")
     g.section("Ответы со страницы")
     g.line("r1 — вариант 2: " + kit.dump(page.json("api/answer", "POST",
                                                    {"id": "r1", "version": version, "option": 1})))
-    g.line("r3 — свой текст: " + kit.dump(page.json("api/answer", "POST",
-                                                    {"id": "r3", "version": version, "text": "ладно"})))
+    g.line("r3 — свой текст «ладненько» (не совпадает с вариантом): "
+           + kit.dump(page.json("api/answer", "POST", {"id": "r3", "version": version, "text": "ладненько"})))
+    g.line("r4 — вариант 1: " + kit.dump(page.json("api/answer", "POST",
+                                                   {"id": "r4", "version": version, "option": 0})))
     g.line("ответ со старой версией пакета: " + kit.dump(page.json("api/answer", "POST",
                                                                    {"id": "r1", "version": "old", "option": 0})))
     status, view = page.json("api/answers")
-    g.line(f"GET api/answers: {status}, ответов {len((view.get('answers') or {}))}")
+    g.line(f"GET api/answers: {status}")
+    view = view if isinstance(view, dict) else {}
+    for aid, row in sorted((view.get("answers") or {}).items()):
+        g.line(f"   ответ {aid}: " + kit.dump({k: row.get(k) for k in ("kind", "option", "text", "version")
+                                               if row.get(k) is not None}))
+    g.line("   answer_states: " + kit.dump(view.get("answer_states")))
+    g.line("   card_conditions: " + kit.dump(view.get("card_conditions")))
+    g.line("   heard_ids: " + kit.dump(view.get("heard_ids")) + f"; pack_rev: {view.get('pack_rev')}; "
+           f"версия пакета совпадает: {'да' if view.get('pack_version') == version else 'нет'}")
     g.section("Список перед «Применить» (api/plan)")
     status, plan = page.json("api/plan", "POST", {"version": version})
     g.line(f"{status}")

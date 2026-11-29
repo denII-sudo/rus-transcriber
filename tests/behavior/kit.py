@@ -8,6 +8,7 @@
 `tests/test_behavior_golden.py` или `tests/behavior/render.py`. Запись каждого сценария — своя временная папка и
 своя база (`db_record.isolate`); звук — синтетический тон (`wave`), модели подменены, сети нет."""
 import contextlib
+import io
 import json
 import math
 import re
@@ -83,6 +84,15 @@ def fake_cut_clip(src, t1, t2, out):
 def clip_seconds(path):
     with wave.open(str(path), "rb") as r:
         return r.getnframes() / r.getframerate()
+
+
+def wav_seconds(raw):
+    """Длительность клипа по заголовку WAV (байты ответа страницы), до 0,01 с; не WAV — «не читается»."""
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as r:
+            return f"{r.getnframes() / r.getframerate():.2f}"
+    except (wave.Error, EOFError, ZeroDivisionError):
+        return "не читается"
 
 
 def record(ctx, data, name, seconds):

@@ -25,7 +25,7 @@ version: <версия пакета>
 
 r1 — вариант 2: {"accepted": [{"answer": "2: шли", "id": "r1", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 3}
 r2 — «Пропустить»: {"accepted": [{"id": "r2", "kind": "skip", "stored": false}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 3}
-r3 — свой текст «ладно»: {"accepted": [{"answer": "1: ладно", "id": "r3", "kind": "option"}], "answered": 2, "conflicts": [], "free": [], "rejected": [], "total": 3}
+r3 — свой текст «ладненько» (не совпадает с вариантом): {"accepted": [{"answer": "свой ответ: ладненько", "id": "r3", "kind": "free"}], "answered": 2, "conflicts": [], "free": [{"id": "r3", "text": "ладненько"}], "rejected": [], "total": 3}
 
 ## Состояние ответов до «Применить»
 
@@ -36,9 +36,11 @@ r3 (карточка 3): saved — ответ сохранён, ещё не пр
 
 r1 (карточка 1): applied — ответ применён к стенограмме
 r3 (карточка 3): applied — ответ применён к стенограмме
-applied_from_answers: 2
+applied_from_answers: 1
 document_sync: synced
-review: {"applied": 2, "conspects": {"deferred": true}, "human": 0, "kept": 0, "open_left": 2, "successful_ids": ["r3", "r1"], "unknown": [], "vocab_suggestions": []}
+free: [{"id": "r3", "text": "ладненько"}]
+free_text: {"cards": [{"answer": "ладненько", "applied": ["«ладна» → «ладненько»"], "id": "r3", "inserted": [], "kind": "place_text", "typos": [], "was_now": "Борис: ладна → Борис: ладненько"}], "closed_via": {}, "conflicts": [], "conspects": {"deferred": true}, "counts": {"insert": 0, "relabel": 0, "replace": 1}, "failed": {}, "hints": [], "left_to_human": [], "not_found": [], "notes_written": [], "proposed_delete": [], "successful_ids": ["r3"], "vocab_suggestions": []}
+review: {"applied": 1, "conspects": {"deferred": true}, "human": 0, "kept": 0, "open_left": 3, "successful_ids": ["r1"], "unknown": [], "vocab_suggestions": []}
 unanswered: ["r2"]
 
 ## Стенограмма после «Применить»
@@ -47,7 +49,7 @@ unanswered: ["r2"]
 
 **[0.2] Анна:** мы шли домой вчера
 
-**[2.5] Борис:** ну ладно тогда
+**[2.5] Борис:** ну ладненько тогда
 
 **[5.0] Анна:** до завтро
 
@@ -55,7 +57,7 @@ unanswered: ["r2"]
 
 - r1 (00:00:00): решено; «шли»
 - r2 (00:00:01): открыто; «вчера»
-- r3 (00:00:02): решено; «ладно»
+- r3 (00:00:02): решено; «ладненько»
 - r4 (00:00:05): открыто; «завтро»
 
 ## Состояние ответов после «Применить»
@@ -121,7 +123,7 @@ unchanged: ["r1", "r3", "r4"]
 
 **[0.2] Анна:** мы шли домой вчера
 
-**[2.5] Борис:** ну ладно тогда
+**[2.5] Борис:** ну ладненько тогда
 
 **[5.0] Анна:** до завтра
 
@@ -129,7 +131,7 @@ unchanged: ["r1", "r3", "r4"]
 
 - r1 (00:00:00): решено; «шли»
 - r2 (00:00:01): открыто; «вчера»
-- r3 (00:00:02): решено; «ладно»
+- r3 (00:00:02): решено; «ладненько»
 - r4 (00:00:05): решено; «завтра»
 
 ## Места в конце
@@ -144,3 +146,15 @@ r4  5.3–6.0  [conf]  Анна  «завтро»  resolved
 r1 (карточка 1): applied — ответ применён к стенограмме
 r3 (карточка 3): applied — ответ применён к стенограмме
 r4 (карточка 4): applied — ответ применён к стенограмме
+
+## Полная пересборка, когда ждущих ответов нет (rebuild=true, место r2)
+
+clips_bytes: 54444
+items: 1
+undo_lost: 3
+version: <версия пакета>
+1. r2 (ред. 1): Как правильно?
+   варианты: 1) вчера; 2) вечером
+   реплика: Анна: мы шли домой ⟦вчера⟧
+   клип: 3.4 с, место 1.4–1.9 с клипа
+(ответов нет)
