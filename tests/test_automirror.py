@@ -642,6 +642,28 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(self.launch(local(monday, 14, 0))["mirror"], "current")
         self.assertFalse(aside.exists(), "следующий проход доудалил")
 
+    def test_kept_previous_copy_on_the_other_disk_is_never_deleted(self):
+        """T294-15 (другой диск, те же функции): сохраняемая прежняя копия в ожидании удаления — другой базы остаётся,
+        своей — обратно копией в ротацию; удаляющий шаг её не удаляет."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        current = self.auto_manifest()["copies"][0]["summary"]["store_id"]
+        aside = self.mirror_aside(None)
+        mirror = automirror.MirrorFolder(self.other)
+        theirs = mirror.load_manifest()
+        kept = dict(theirs["copies"][0])
+        theirs["aside_pending"][0].update({"keep": True, "kept": kept})
+        with mock.patch.object(storage, "open_snapshot_readonly") as opened:
+            autobackup._delete_asides(mirror, theirs, current, base_of=lambda item: "другая-база")
+            self.assertTrue(aside.exists())
+            self.assertEqual([item["name"] for item in theirs["aside_pending"]], [aside.name])
+            autobackup._delete_asides(mirror, theirs, current, base_of=lambda item: current)
+            opened.assert_not_called()
+        self.assertTrue(aside.exists(), "не удалена")
+        self.assertEqual(theirs["aside_pending"], [])
+        self.assertIn(aside.name, [item["name"] for item in theirs["copies"]])
+
     def test_unconfirmed_move_on_the_other_disk_is_shown_even_if_copying_then_fails(self):
         """T294-10: на другом диске перенос копии прежней базы не подтвердился, а затем не хватило места — человек
         видит и неудачу, и то, что удаления там остановлены."""

@@ -637,10 +637,11 @@ def confirm_asides(folder, manifest, store_id, base_of=None):
                                                     _file_store_id(folder.path / item["name"], item["sha256"]))
             if item.get("keep") and known == store_id:
                 manifest["copies"].append({**item["kept"], "name": item["name"]})
-            else:
+            else:                                 # T294-15: сохраняемая (keep) остаётся сохраняемой и там
                 manifest.setdefault("aside_pending", []).append(
                     {"name": item["name"], "size": item["size"], "sha256": item["sha256"],
-                     **({"store_id": known} if known else {})})
+                     **({"store_id": known} if known else {}),
+                     **({"keep": True, "kept": item["kept"]} if item.get("keep") else {})})
             manifest["unconfirmed_asides"].remove(item)
             changed = True
     if changed:
@@ -882,8 +883,11 @@ def _delete_asides(folder, manifest, store_id, base_of=None):
     в описи и в пределе, попытка повторится при следующем запуске. -> не было ли отказа удаления."""
     if not store_id or deletions_paused(manifest):
         return True
-    left, refused = [], False
+    left, refused, moved = [], False, False
     for entry in manifest.get("aside_pending", []):
+        if entry.get("keep"):                     # T294-15: сохраняемая копия отсюда никогда не удаляется
+            moved = _keep_aside(folder, manifest, entry, store_id, base_of, left) or moved
+            continue
         if not (folder.path / entry["name"]).exists():
             continue
         known = entry.get("store_id") or (base_of(entry) if base_of else
@@ -896,10 +900,29 @@ def _delete_asides(folder, manifest, store_id, base_of=None):
         except OSError:
             left.append(entry)
             refused = True
-    if left != manifest.get("aside_pending", []):
+    if moved or left != manifest.get("aside_pending", []):
         manifest["aside_pending"] = left
         folder.save_manifest(manifest)
     return not refused
+
+
+def _keep_aside(folder, manifest, entry, store_id, base_of, left):
+    """T294-15: сохраняемая прежняя копия (опора, последняя чистая) в ожидании удаления: своя база и файл на месте —
+    обратно копией под вторым именем в ротацию; файла нет или он не тот — неподтверждённая (строка, пауза удалений);
+    иначе (другая или неизвестная база) — остаётся. Не удаляется никогда. -> перенесена ли из ожидания."""
+    target = folder.path / entry["name"]
+    if not _matches(target, entry):
+        manifest.setdefault("unconfirmed_asides", []).append(
+            {"name": entry["name"], "size": entry["size"], "sha256": entry["sha256"],
+             "workday": NAME_RE.match(entry["name"].split(".replaced-")[0]).group(1), "keep": True,
+             "kept": entry["kept"]})
+        return True
+    known = entry.get("store_id") or (base_of(entry) if base_of else _file_store_id(target, entry["sha256"]))
+    if known == store_id:
+        manifest["copies"].append({**entry["kept"], "name": entry["name"]})
+        return True
+    left.append(entry)
+    return False
 
 
 def _protected(copies):

@@ -659,6 +659,37 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(manifest.get("unconfirmed_asides"), [])
         self.assertEqual(aside.read_bytes(), body, "копия прежней базы цела")
 
+    def test_kept_previous_copy_is_never_deleted_when_its_base_becomes_known(self):
+        """T294-15: возвращённая сохраняемая прежняя копия, чья база при возврате не определилась, ждёт с признаком keep;
+        когда база определилась и совпала с текущей — она снова копия в ротации под вторым именем, а не удалена."""
+        entry, body = self.interrupted_replacement(keep=True)
+        manifest = self.manifest()
+        for item in (manifest["copies"][0], manifest["copies"][0]["replacing"]["new"]):
+            item["summary"].pop("store_id")
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        aside = self.folder.path / entry["replacing"]["aside"]
+        self.write(local(date(2030, 3, 5), 10, 0))
+        self.launch(local(date(2030, 3, 5), 12, 0))
+        self.assertEqual(len(self.manifest()["unconfirmed_asides"]), 1)
+        aside.write_bytes(body)                                         # вернули
+        real = storage.open_snapshot_readonly
+
+        def unreadable(path):
+            if ".replaced-" in Path(path).name:
+                raise OSError("не читается")
+            return real(path)
+        self.write(local(date(2030, 3, 6), 10, 0))
+        with mock.patch.object(storage, "open_snapshot_readonly", unreadable):
+            self.launch(local(date(2030, 3, 6), 12, 0))
+        pending = self.manifest()["aside_pending"]
+        self.assertEqual(([item["name"] for item in pending], pending[0].get("keep")), ([aside.name], True))
+        self.write(local(date(2030, 3, 7), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 7), 12, 0))["state"], "added")
+        manifest = self.manifest()
+        self.assertEqual(manifest["aside_pending"], [])
+        self.assertIn(aside.name, [item["name"] for item in manifest["copies"]])
+        self.assertEqual(aside.read_bytes(), body, "сохраняемая копия не удалена")
+
     def test_suspicious_copy_is_not_published_into_a_linked_suspect_folder(self):
         """O294-4: папка suspect — ссылка или junction: подозрительная копия туда не публикуется (set_aside)."""
         monday = date(2030, 3, 4)
