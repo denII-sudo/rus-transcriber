@@ -747,6 +747,43 @@ def workflow_abandon(snapshot):
         store.close()
 
 
+def workflow_launch_again(request_id, allow_cloud_model):
+    """«Запустить снова» для запроса, чей запуск не подтвердился (БД-10), одной серверной операцией.
+
+    Сначала прежний запрос отменяется (тот же отказ, что `workflow_abandon`: после него прежний worker не сохранит
+    результат и не пополнит профиль голосов), потом создаётся новый запрос с теми же настройками. Проверка и отказ
+    — в одной транзакции над прежним запросом: если он уже сдвинулся (поздний статус, запись), нового запроса нет.
+    Настройки берутся из прежнего запроса здесь, а не с экрана. Отправка в облако не может появиться сама:
+    её включает только явное согласие, и только если прежний запрос её разрешал."""
+    if type(allow_cloud_model) is not bool:
+        raise ValueError("allow_cloud_model: требуется логическое значение")
+    import recordings
+    import storage
+    import workflow
+    store = recordings.open_store()
+    try:
+        request = workflow.get(store, str(request_id))
+        if not request["launch_note"]:
+            raise CoreError("Запуск этого запроса уже не в состоянии «не подтвердился»: запускать снова не нужно. "
+                            "Обновите экран.")
+        policy = dict(request["policy"])
+        if allow_cloud_model and not policy.get("allow_cloud_model"):
+            raise CoreError("Прежний запрос не разрешал отправку в облако: разрешение само не появляется.")
+        policy["allow_cloud_model"] = allow_cloud_model
+        source = request["source"]
+        snapshot = workflow.abandon_snapshot(store, request["request_id"])
+        if snapshot["state"] != "interrupted":
+            raise storage.Conflict("состояние запроса изменилось")
+        workflow.abandon(store, snapshot, reason=(
+            "Запуск не подтвердился. Человек нажал «Запустить снова»: этот запрос отменён и заменён новым "
+            "запросом с теми же настройками."))
+    finally:
+        store.close()
+    result = start_workflow(source, policy)
+    result["replaced_request_id"] = request["request_id"]
+    return result
+
+
 # ---------- экран: перенесён в core_screen.py (имена прежние, переотдача — в конце файла) ----------
 
 

@@ -394,6 +394,51 @@ class WorkflowTests(unittest.TestCase):
                 worker._save_worker_result({}, self.source, status, target, None, None)
         self.assertIsNone(workflow.get(self.store, request_id)["recording_id"])
 
+    def test_abandoned_request_stops_worker_before_voice_profile_is_touched(self):
+        """T274-1: запоздавший прежний worker после отказа не доходит до пополнения профиля голосов."""
+        request_id = workflow.create(self.store, self.source)
+        workflow.claim_start(self.store, request_id)
+        request = workflow.get(self.store, request_id)
+        status = mock.Mock()
+        status.data = {"workflow_request_id": request_id}
+        target = {"root_id": "r", "paths": {}, "context": request["context"]}
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)):
+            worker._require_workflow_allows(status, target, self.source)           # живой запрос — проходит
+            worker._require_workflow_allows(mock.Mock(data={}), target, self.source)   # без запроса — как раньше
+            workflow.abandon(self.store, workflow.abandon_snapshot(self.store, request_id))
+            with self.assertRaises(RuntimeError):
+                worker._require_workflow_allows(status, target, self.source)
+
+    def test_launch_again_blocks_old_worker_at_both_points_and_records_the_reason(self):
+        """T274-1: после «Запустить снова» прежний worker не пополняет профиль и не сохраняет результат."""
+        request_id = workflow.create(self.store, self.source)
+        workflow.claim_start(self.store, request_id)
+        workflow.mark_launch_interrupted(self.store, request_id)
+        request = workflow.get(self.store, request_id)
+        layout = recordings.document_layout(self.source, "")
+        layout["root"].mkdir()
+        root_id, paths = recordings.prepare_new_layout(self.store, layout["root"], layout["paths"])
+        status = mock.Mock()
+        status.data = {"workflow_request_id": request_id}
+        target = {"root_id": root_id, "paths": paths, "context": request["context"]}
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
+                mock.patch.object(core, "start_workflow", return_value={"request_id": "new", "job_id": "j"}) as start:
+            done = core.workflow_launch_again(request_id, False)
+            self.assertEqual(done["replaced_request_id"], request_id)
+            start.assert_called_once()
+            with self.assertRaises(RuntimeError):                   # точка 1: пополнение профиля голосов
+                worker._require_workflow_allows(status, target, self.source)
+            with self.assertRaises(RuntimeError):                   # точка 2: сохранение результата
+                worker._save_worker_result({}, self.source, status, target, None, None)
+        after = workflow.get(self.store, request_id)
+        self.assertEqual((after["state"], after["recording_id"]), ("failed", None))
+        reasons = [storage._loads(row["result_json"]).get("reason") for row in self.store.db.execute(
+            "SELECT s.result_json FROM workflow_steps s JOIN workflow_runs r USING(run_id) "
+            "WHERE r.request_id=? AND r.kind='asr'", (request_id,))]
+        self.assertTrue(any(reason and "Запустить снова" in reason for reason in reasons), reasons)
+
     def test_abandon_cannot_discard_already_committed_recording(self):
         request = workflow.create(self.store, self.source)
         workflow.claim_start(self.store, request)

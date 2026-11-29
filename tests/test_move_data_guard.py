@@ -154,6 +154,21 @@ class MoveDataGuardTests(unittest.TestCase):
                 self.assertEqual(self.snapshot(), before)
 
 
+    def test_destination_behind_a_link_into_the_source_is_refused(self):
+        """T274-4: вложенность видна и тогда, когда назначение лежит за junction/ссылкой на источник."""
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        link = self.tmp / "via-link"
+        if not make_folder_link(link, self.src):
+            self.skipTest("ссылку или junction создать не удалось")
+        self.dest = link / "inside"
+        before = self.snapshot()
+        code, _out = self.run_tool()
+        self.assertIsInstance(code, str)
+        self.assertIn("вложены", code)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.src / "inside").exists())
+
+
 def make_folder_link(link, target):
     """Папка-ссылка: junction на Windows (права не нужны), иначе символическая ссылка. False — не получилось."""
     try:
@@ -263,6 +278,19 @@ class MoveDataPowerShellGuardTests(unittest.TestCase):
             result = self.run_script()
             self.assertNotEqual(result.returncode, 0, str(dest))
             self.assertEqual(self.tree(), before)
+
+    def test_destination_behind_a_link_into_the_source_is_refused(self):
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        link = self.tmp / "via-link"
+        if not make_folder_link(link, self.src):
+            self.skipTest("ссылку или junction создать не удалось")
+        self.dest = link / "inside"
+        before = self.tree()
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse((self.src / "inside").exists())
+        self.assertFalse((self.src / "note.txt.moved").exists())
 
     def test_database_header_and_destination_are_checked(self):
         con = sqlite3.connect(self.src / "copy.bin")

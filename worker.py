@@ -1786,6 +1786,8 @@ def main():
             import voices
             emb = voices.Embedder(pipe)
         if not a.no_voices and cfg.get("voices", True):
+            # БД-10: запоздавший прежний worker после отказа от запуска не должен пополнять профиль голосов
+            _require_workflow_allows(st, sqlite_target, src)
             tv = time.time()
             # Блок голосов — всё или ничего: результат собирается во временных переменных (рабочие копии реплик,
             # свои словари меток) и применяется одним шагом в конце, где только присваивания. Сбой на любом шаге
@@ -2033,6 +2035,21 @@ def main():
         st.set(state="error", stage="ошибка", error=f"{type(ex).__name__}: {ex}",
                trace=traceback.format_exc()[-3000:])
         sys.exit(1)
+
+
+def _require_workflow_allows(status, sqlite_target, src):
+    """Запрос отменён или заменён — worker останавливается до записи профиля голосов (чтение, без записи)."""
+    request_id = getattr(status, "data", {}).get("workflow_request_id")
+    if not request_id or not sqlite_target:
+        return
+    import recordings
+    import workflow
+    store = recordings.open_store()
+    try:
+        with store._transaction():
+            workflow.check_worker_result_allowed(store, request_id, sqlite_target["context"], src)
+    finally:
+        store.close()
 
 
 def _save_worker_result(data, src, status, sqlite_target, json_path, md_path):

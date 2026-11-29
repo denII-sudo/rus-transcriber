@@ -183,8 +183,10 @@ def abandon_snapshot(store, request_id):
             "source": request["source"], "context": recordings.operation_context(store, "human")}
 
 
-def abandon(store, snapshot):
-    """Запретить прежнему worker сохранять результат; повторно запускать его нельзя."""
+def abandon(store, snapshot, reason=None):
+    """Запретить прежнему worker сохранять результат; повторно запускать его нельзя.
+
+    `reason` — понятный человеку текст для истории шага (например, «запуск заменён кнопкой "Запустить снова"»)."""
     if not isinstance(snapshot, dict) or "request_id" not in snapshot:
         raise ValueError("неверный снимок отказа")
     if abandon_snapshot(store, snapshot["request_id"]) != snapshot:
@@ -205,7 +207,8 @@ def abandon(store, snapshot):
                          "WHERE request_id=? AND kind='asr'", (now, snapshot["request_id"]))
         store.db.execute("UPDATE workflow_steps SET state='abandoned', result_json=?, updated_at=? WHERE run_id IN "
                          "(SELECT run_id FROM workflow_runs WHERE request_id=? AND kind='asr')",
-                         (storage._json({"context": snapshot["context"]}), now, snapshot["request_id"]))
+                         (storage._json({"context": snapshot["context"], **({"reason": reason} if reason else {})}),
+                          now, snapshot["request_id"]))
     return {"request_id": snapshot["request_id"], "state": "failed",
             "note": "Старый worker не сможет сохранить результат; процесс отдельно не останавливался."}
 

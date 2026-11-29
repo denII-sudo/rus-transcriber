@@ -342,6 +342,9 @@ def make_server(port):
                     return self._send(200, core.workflow_abandon_snapshot(str(body.get("request_id", ""))))
                 if u == "api/abandon/confirm":
                     return self._send(200, core.workflow_abandon(body.get("snapshot")))
+                if u == "api/launch/again":
+                    return self._send(200, core.workflow_launch_again(str(body.get("request_id", "")),
+                                                                      body.get("allow_cloud_model")))
                 if u == "api/verify/prepare":
                     return self._send(200, core.workflow_verification_snapshot(
                         str(body.get("request_id", ""))))

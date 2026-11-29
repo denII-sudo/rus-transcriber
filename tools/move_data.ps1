@@ -94,10 +94,36 @@ function Find-UnsafeEntries($root, $label) {
     }
     return $found
 }
+# Настоящее расположение пути: junction и ссылки в родительских папках разрешаются (T274-4), иначе вложенность
+# источника и назначения через ссылку не видна по тексту пути.
+function Get-RealPath($path) {
+    $p = [System.IO.Path]::GetFullPath($path).TrimEnd('\')
+    for ($i = 0; $i -lt 32; $i++) {
+        $changed = $false
+        $cur = $p
+        while ($cur) {
+            if (Test-Path -LiteralPath $cur) {
+                $item = Get-Item -LiteralPath $cur -Force
+                if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $item.Target) {
+                    $t = ([string]@($item.Target)[0]) -replace '^\\\?\?\\', ''
+                    if (-not [System.IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path $cur -Parent) $t }
+                    $p = ([System.IO.Path]::GetFullPath($t)).TrimEnd('\') + $p.Substring($cur.Length)
+                    $changed = $true
+                    break
+                }
+            }
+            $parent = Split-Path $cur -Parent
+            if (-not $parent -or $parent -eq $cur) { break }
+            $cur = $parent
+        }
+        if (-not $changed) { return $p }
+    }
+    throw "Отказ: слишком много уровней ссылок в пути $path. Ничего не изменено."
+}
 $unsafeProblems = @()
-$destPrefix = $destReal + '\'
+$destPrefix = (Get-RealPath $Dest) + '\'
 foreach ($s in $srcs) {
-    $srcPrefix = ([System.IO.Path]::GetFullPath($s)).TrimEnd('\') + '\'
+    $srcPrefix = (Get-RealPath $s) + '\'
     if ($srcPrefix.StartsWith($destPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
         $destPrefix.StartsWith($srcPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         $unsafeProblems += "  источник $s и назначение $Dest вложены друг в друга"
