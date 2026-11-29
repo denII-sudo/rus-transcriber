@@ -12,6 +12,7 @@
 Реальные и старые данные не подключаются до П5 и отдельно согласованной миграции.
 """
 import argparse
+import html as html_lib
 import json
 import mimetypes
 import secrets
@@ -118,7 +119,10 @@ def _shown_files(files):
             for kind, path in files.items()}
 
 
-def state_ru(state):
+def state_ru(state, request=None):
+    """Состояние словами. Запрос, от запуска которого человек отказался (ASR-запуск `abandoned`), — «отменён»."""
+    if state == "failed" and request and any(run.get("state") == "abandoned" for run in request.get("runs") or []):
+        return "запуск отменён"
     return {"queued": "в очереди", "starting": "запуск", "running": "выполняется",
             "processed": "обработано", "waiting_model": "ожидает конспект от модели",
             "completed": "завершено", "failed": "ошибка модельного шага",
@@ -208,6 +212,18 @@ def health():
     return {"lines": lines + backups["lines"], "question": backups["question"]}
 
 
+def data_dir_banner():
+    """БД-8а: полоса вверху экрана, если папка данных или резервов в облаке или на сетевом диске; иначе пусто.
+    Только читает признаки папки; сбой проверки — без полосы."""
+    try:
+        import cloudpaths
+        found = cloudpaths.data_dir_warnings(paths.DATA_DIR)
+    except Exception:
+        return ""
+    return "".join(f'<p class="warn" role="alert" data-banner="data-dir"><b>{html_lib.escape(line)}</b></p>\n'
+                   for line in found)
+
+
 def make_server(port):
     """Собрать локальный сервер экрана; возвращает (server, url, last)."""
     last = [time.time()]
@@ -292,6 +308,7 @@ def make_server(port):
             try:
                 if u in ("", "index.html"):
                     html = (HERE / "workflow.html").read_text(encoding="utf-8")
+                    html = html.replace("</style>\n", "</style>\n" + data_dir_banner(), 1)
                     return self._send(200, SKELETON.replace("{BODY}", html).encode("utf-8"),
                                       "text/html; charset=utf-8")
                 if u == "api/pick":
@@ -307,7 +324,8 @@ def make_server(port):
                     request = status["request"]
                     return self._send(200, {
                         "request_id": q.get("request_id"), "state": request["state"],
-                        "state_ru": state_ru(request["state"]),
+                        "state_ru": state_ru(request["state"], request),
+                        "launch_note": request.get("launch_note"),
                         "source": request["source"], "recording_id": request["recording_id"],
                         "policy_revision": request["policy_revision"],
                         "policy": request["policy"], "model_task": request["model_task"],
@@ -339,6 +357,9 @@ def make_server(port):
                     return self._send(200, core.read_recording_revision(
                         q.get("recording_id", ""), q.get("kind", "transcript"),
                         int(q.get("revision", "0"))))
+                if u == "api/leftovers":
+                    # остатки после обрывов (БД-9а): только список, ничего не удаляется и не открывается
+                    return self._send(200, core.leftovers_report())
                 if u == "api/conflicts/all":
                     return self._send(200, core.list_all_conflicts())
                 if u == "api/conflicts":
@@ -402,6 +423,10 @@ def make_server(port):
                     if not destination or len(destination) > 300:
                         return self._send(400, {"error": "укажите путь к новому файлу резерва"})
                     return self._send(200, backups.start(destination))
+                if u == "api/abandon/prepare":
+                    return self._send(200, core.workflow_abandon_snapshot(str(body.get("request_id", ""))))
+                if u == "api/abandon/confirm":
+                    return self._send(200, core.workflow_abandon(body.get("snapshot")))
                 if u == "api/verify/prepare":
                     return self._send(200, core.workflow_verification_snapshot(
                         str(body.get("request_id", ""))))

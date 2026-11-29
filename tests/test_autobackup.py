@@ -282,6 +282,197 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(autobackup._sha256(self.folder.path / copies[0]["name"]), copies[0]["sha256"])
         self.assertFalse([p for p in self.folder.path.iterdir() if ".replaced-" in p.name])
 
+    def counted_users(self):
+        """В сводку считаются и пользователи: у синтетической базы тестов строки только в local_users."""
+        return mock.patch.object(autobackup, "COUNT_TABLES", autobackup.COUNT_TABLES + ("local_users",))
+
+    def sql(self, *statements):
+        store = storage.open_store(self.main)
+        try:
+            for statement, args in statements:
+                store.db.execute(statement, args)
+        finally:
+            store.close()
+
+    def test_equal_time_with_fewer_rows_is_checked(self):
+        """T266-10: время последней записи то же, а строк меньше — не «без изменений», а подозрительная копия."""
+        monday = date(2030, 3, 4)
+        with self.counted_users():
+            self.write(local(monday, 10, 0))
+            self.write(local(monday, 11, 0))
+            self.assertEqual(self.launch(local(monday, 12, 0))["state"], "added")
+            self.sql(("DELETE FROM local_users WHERE display_name='u1'", ()))
+            before = self.names()
+            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+        self.assertEqual(result["state"], "suspect")
+        self.assertEqual(self.names(), before)
+
+    def test_new_installation_alone_does_not_skip_the_check(self):
+        """T266-9: новая установка в той же базе (тот же файл) — сверка как обычно."""
+        monday = date(2030, 3, 4)
+        with self.counted_users():
+            self.write(local(monday, 10, 0))
+            self.write(local(monday, 11, 0))
+            self.launch(local(monday, 12, 0))
+            store = storage.open_store_readonly(self.main)
+            try:
+                user = store.db.execute("SELECT current_user_id FROM installations").fetchone()[0]
+            finally:
+                store.close()
+            self.sql(("DELETE FROM local_users WHERE display_name IN ('u1', 'u2')", ()),
+                     ("INSERT INTO installations VALUES (?, ?, 1)", ("10000000-0000-4000-8000-000000000001", user)))
+            self.write(local(monday, 13, 0))      # время позже прежнего: решает только сверка числа строк
+            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+        self.assertEqual(result["state"], "suspect")
+
+    def test_restored_base_is_not_suspect(self):
+        """T266-9: восстановление — другой файл под тем же именем и другой набор установок: уменьшение законно."""
+        monday = date(2030, 3, 4)
+        with self.counted_users():
+            self.write(local(monday, 10, 0))
+            self.write(local(monday, 11, 0))
+            self.launch(local(monday, 12, 0))
+            restored = self.base / "restored.sqlite3"
+            shutil.copyfile(self.main, restored)
+            store = storage.open_store(restored)
+            try:
+                user = store.db.execute("SELECT current_user_id FROM installations").fetchone()[0]
+                store.db.execute("DELETE FROM local_users WHERE display_name='u2'")
+                store.db.execute("UPDATE installations SET active=0")
+                store.db.execute("INSERT INTO installations VALUES (?, ?, 1)",
+                                 ("10000000-0000-4000-8000-000000000002", user))
+            finally:
+                store.close()
+            os.replace(restored, self.main)
+            self.write(local(monday + timedelta(days=1), 8, 0))
+            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+        self.assertEqual(result["state"], "added")
+        self.assertFalse(self.manifest()["suspect"])
+
+    def test_unchanged_keeps_question_and_failure(self):
+        """T266-11 и T264-6: запуск без изменений не снимает вопрос о пределе и прежнюю неудачу."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        status = self.folder.load_status()
+        status["question"] = {"kind": "limit", "count": 9, "oldest_workday": "2030-03-01", "limit_gb": 1.0,
+                              "needed_gb": 1.2}
+        status["last_failure"] = {"kind": "delete", "at": "2030-03-04T12:00:00+00:00"}
+        self.folder.save_status(status)
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 9, 0))["state"], "unchanged")
+        status = self.folder.load_status()
+        self.assertEqual(status["question"]["kind"], "limit")
+        self.assertEqual(status["last_failure"]["kind"], "delete")
+        self.assertEqual(status["checked_workday"], "2030-03-05")
+
+    def test_replaced_copy_that_cannot_be_deleted_stays_listed(self):
+        """S266-1: прежняя копия, которую не удалось удалить, остаётся в описи и в пределе и удаляется потом."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        self.write(local(monday, 18, 0))
+        real = autobackup.Folder.delete_copy
+
+        def busy(folder, name, size, sha256):
+            if ".replaced-" in name:
+                raise PermissionError("held by another program")
+            return real(folder, name, size, sha256)
+        with mock.patch.object(autobackup.Folder, "delete_copy", busy):
+            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "delete"))
+        pending = self.manifest()["aside_pending"]
+        self.assertEqual(len(pending), 1)
+        self.assertTrue((self.folder.path / pending[0]["name"]).exists())
+        self.assertEqual(self.names(), ["state-2030-03-04.sqlite3"])
+        manifest = self.folder.load_manifest()
+        limit = sum(entry["size"] for entry in manifest["copies"]) + pending[0]["size"] - 1
+        with mock.patch.object(autobackup.Folder, "delete_copy", busy):
+            self.assertEqual(autobackup.rotate(self.folder, manifest, limit), {"kind": "small_limit"},
+                             "остаток считается в пределе")
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        with mock.patch.object(autobackup.Folder, "delete_copy", busy):
+            self.assertEqual(self.launch(local(monday + timedelta(days=2), 9, 0))["state"], "added")
+        self.assertEqual(self.folder.load_status()["last_failure"]["kind"], "delete", "пока лежит — неудача видна")
+        self.write(local(monday + timedelta(days=2), 10, 0))
+        self.assertEqual(self.launch(local(monday + timedelta(days=3), 9, 0))["state"], "added")
+        self.assertEqual(self.manifest()["aside_pending"], [])
+        self.assertFalse([p for p in self.folder.path.iterdir() if ".replaced-" in p.name])
+        self.assertNotIn("last_failure", self.folder.load_status())
+
+    def test_cleanup_of_newest_hypotheses_is_not_suspect(self):
+        """j: очистка гипотез (законное удаление) — время последней записи откатилось, но копия не подозрительная."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        later = {"last_write": "2030-03-04T15:00:00+00:00", "last_kept_write": "2030-03-04T09:00:00+00:00",
+                 "counts": {}}
+        cleaned = {"last_write": "2030-03-04T09:00:00+00:00", "last_kept_write": "2030-03-04T09:00:00+00:00",
+                   "counts": {}}
+        self.assertFalse(autobackup.suspicious(later, cleaned), "ушло только время гипотез")
+        lost = dict(cleaned, last_kept_write="2030-03-04T08:00:00+00:00", last_write="2030-03-04T08:00:00+00:00")
+        self.assertTrue(autobackup.suspicious(later, lost), "ушла и другая запись — подозрительно")
+        store = storage.open_store_readonly(self.main)
+        try:
+            facts = autobackup.summary(store.db)
+        finally:
+            store.close()
+        self.assertEqual(facts["last_kept_write"], facts["last_write"])
+        self.assertIn(("hypotheses", "created_at"), autobackup.TIME_COLUMNS, "запись гипотез — по-прежнему изменение")
+
+    def test_restore_of_an_older_copy_adds_a_copy_once(self):
+        """p: восстановили не самую свежую копию — новая копия встаёт свежей (день снятия), без «не удалось
+        сохранить» при каждом запуске; прежние копии не заменяются."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        older = self.base / "older.sqlite3"
+        shutil.copyfile(self.main, older)
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 12, 0))["state"], "added")
+        store = storage.open_store(older)                         # «восстановление»: новая установка
+        try:
+            user = store.db.execute("SELECT current_user_id FROM installations").fetchone()[0]
+            store.db.execute("UPDATE installations SET active=0")
+            store.db.execute("INSERT INTO installations VALUES (?, ?, 1)",
+                             ("10000000-0000-4000-8000-000000000003", user))
+        finally:
+            store.close()
+        os.replace(older, self.main)
+        before = self.names()
+        result = self.launch(local(monday + timedelta(days=3), 9, 0))
+        self.assertEqual(result["state"], "added", result)
+        self.assertEqual(self.names(), before + ["state-2030-03-07.sqlite3"])
+        self.assertEqual(self.launch(local(monday + timedelta(days=4), 9, 0))["state"], "unchanged")
+        self.assertNotIn("last_failure", self.folder.load_status())
+
+    def test_count_limit_question_does_not_offer_gigabytes(self):
+        """l: скольжение из-за предела 10 копий (не гигабайт) — свой вопрос, без «поднять предел»."""
+        manifest = {"copies": [{"name": f"state-2030-03-{i + 1:02d}.sqlite3", "size": 100, "sha256": "0" * 64,
+                                "last_write": f"2030-03-{i + 1:02d}T10:00:00+00:00",
+                                "workday": f"2030-03-{i + 1:02d}"} for i in range(11)],
+                    "thin_pointer": 1, "thin_done": True}
+        deleted = []
+        folder = mock.Mock(delete_copy=lambda name, size, sha: deleted.append(name))
+        self.assertEqual(autobackup.rotate(folder, manifest, 10 ** 9), {"kind": "count"})
+        self.assertEqual(len(deleted), 1)
+        view = autobackup._question_view({"kind": "count"}, manifest, self.config)
+        self.folder.prepare()
+        self.folder.save_status({"question": view})
+        line = autobackup.status_view()["lines"][0]
+        self.assertIn("больше программа не держит", line)
+        self.assertNotIn("ГБ", line)
+
+    def test_raise_starts_a_new_thinning_pass(self):
+        """m: после «поднять предел» прореживание идёт новым проходом, а не скольжением сразу."""
+        self.folder.prepare()
+        self.folder.save_manifest({"version": 1, "copies": [], "thin_pointer": 7, "thin_done": True, "suspect": []})
+        self.folder.save_status({"question": {"kind": "limit", "count": 9, "oldest_workday": "2030-03-01",
+                                              "limit_gb": 1.0, "needed_gb": 1.2}})
+        with mock.patch("settings.update"), mock.patch("settings.load_config", return_value={"db_backup_max_gb": 1.0}):
+            autobackup.answer("raise", 2)
+        manifest = self.manifest()
+        self.assertEqual((manifest["thin_done"], manifest["thin_pointer"]), (False, 1))
+
     def test_rollback_of_time_makes_copy_suspect_and_deletes_nothing(self):
         monday = date(2030, 3, 4)
         self.write(local(monday, 10, 0))
