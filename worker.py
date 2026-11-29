@@ -1470,8 +1470,8 @@ class _ProfileBackupFailed(Exception):
 def prepare_group_voice_profile(group, src, embedder, names, quality, enroll=True, write_guard=None):
     """Подготовить профиль и безопасно выполнить разрешённое автоматическое пополнение.
 
-    `write_guard` — фабрика контекста, внутри которого пишется профиль (резерв и файл): проверка, что запрос
-    процесса ещё ждёт этот запуск (T274b-1). Отказ внутри неё прерывает пополнение до записи."""
+    `write_guard` — фабрика контекста, внутри которого пишется профиль (резерв и файл) и настройки группы:
+    проверка, что запрос процесса ещё ждёт этот запуск (T274b-1, T274c-1). Отказ прерывает пополнение до записи."""
     import voices
     ppath = voices.profile_path(group)
     with settings.group_voice_lock(group):
@@ -1509,7 +1509,8 @@ def prepare_group_voice_profile(group, src, embedder, names, quality, enroll=Tru
                     voices.save_profile(ppath, prof)
 
             try:
-                learned, quality["voice_auto_learn"] = voices.auto_learn_group(prof, group, names, run_learn, save)
+                learned, quality["voice_auto_learn"] = voices.auto_learn_group(
+                    prof, group, names, run_learn, save, write_guard=write_guard)
             except _ProfileBackupFailed as ex:
                 # профиль на диске не тронут; распознавание идёт по нему, а не по несохранённому пересчёту
                 prof, _ = load_group_profile_for_recognition(ppath, quality)

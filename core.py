@@ -406,6 +406,18 @@ def _hint_launch_args(hints):
             "stray_voices": hints["stray_voices"], "enroll": hints["enroll_profile"], "screen_hints": True}
 
 
+class WorkflowNotStarted(CoreError):
+    """Запрос процесса сохранён (`request_id`), но worker не запускался: сбой сразу после создания."""
+
+    def __init__(self, request_id, error, marked):
+        self.request_id = request_id
+        self.marked = marked
+        tail = (" На экране он показан как «запуск не подтвердился»: его можно запустить снова или отменить."
+                if marked else " Пометить его не удалось: он остаётся в очереди и сам не запустится.")
+        super().__init__(f"Запрос {request_id} сохранён, но обработка не запускалась "
+                         f"({type(error).__name__}: {str(error)[:200]}).{tail}")
+
+
 def start_workflow(audio_path, policy=None):
     """Создать сохранённый запрос и один раз запустить SQLite-worker.
 
@@ -418,8 +430,18 @@ def start_workflow(audio_path, policy=None):
     store = recordings.open_store()
     try:
         request_id = workflow.create(store, audio_path, policy)
-        job_id = workflow.claim_start(store, request_id)
-        request = workflow.get(store, request_id)
+        try:
+            job_id = workflow.claim_start(store, request_id)
+            request = workflow.get(store, request_id)
+        except Exception as ex:
+            # T274c-2: запрос уже сохранён, worker не запускался. Пометить его «запуск не подтвердился» (тогда
+            # на экране есть «Запустить снова» и «Отменить») и сказать об этом прямо, с номером.
+            try:
+                workflow.mark_launch_interrupted(store, request_id)
+                marked = True
+            except Exception:
+                marked = False
+            raise WorkflowNotStarted(request_id, ex, marked) from ex
         try:
             hints = request["policy"].get("speaker_hints")
             extra = _hint_launch_args(hints)
@@ -727,10 +749,14 @@ def workflow_abandon_snapshot(request_id):
 
 def workflow_abandon(snapshot):
     import recordings
+    import storage
     import workflow
     store = recordings.open_store()
     try:
-        return workflow.abandon(store, snapshot)
+        try:
+            return workflow.abandon(store, snapshot)
+        except storage.Busy as ex:
+            raise CoreError(_ABANDON_BUSY) from ex         # T274c-3
     finally:
         store.close()
 
@@ -787,30 +813,47 @@ def workflow_launch_again(request_id, allow_cloud_model):
         snapshot = workflow.abandon_snapshot(store, request["request_id"])
         if snapshot["state"] != "interrupted":
             raise storage.Conflict("состояние запроса изменилось")
-        workflow.abandon(store, snapshot, reason=(
-            "Запуск не подтвердился. Человек нажал «Запустить снова»: этот запрос отменён и заменён новым "
-            "запросом с теми же настройками."))
+        try:
+            workflow.abandon(store, snapshot, reason=(
+                "Запуск не подтвердился. Человек нажал «Запустить снова»: этот запрос отменён и заменён новым "
+                "запросом с теми же настройками."))
+        except storage.Busy as ex:
+            raise CoreError(_ABANDON_BUSY) from ex     # T274c-3: прежний запрос не отменён, новый не создан
     finally:
         store.close()
     try:
         result = start_workflow(source, policy)
     except Exception as ex:
-        # Прежний запрос уже отменён, и вернуть его нельзя: его worker мог ожить. История говорит правду.
-        _workflow_note_replacement_failed(request["request_id"], ex)
-        raise CoreError("Прежний запрос отменён, но новый не создан: "
-                        f"{type(ex).__name__}: {ex}. Запустите обработку записи заново.") from ex
+        # Прежний запрос уже отменён, и вернуть его нельзя: его worker мог ожить. История говорит правду (T274c-2):
+        # новый запрос либо не создан, либо создан, но не запущен (его номер — в ошибке).
+        created = getattr(ex, "request_id", None)
+        detail = f"{type(ex).__name__}: {str(ex)[:200]}"
+        if created:
+            note = (f"этот запрос отменён; новый запрос {created} сохранён, но обработка не запускалась ({detail})")
+            message = f"Прежний запрос отменён. {ex}"
+        else:
+            note = f"этот запрос отменён, но новый запрос создать не удалось ({detail})"
+            message = f"Прежний запрос отменён, но новый не создан: {detail}. Запустите обработку записи заново."
+        try:
+            _workflow_note_replacement_failed(request["request_id"], note)
+        except Exception:
+            message += " Историю прежнего запроса исправить не удалось: в ней может стоять «заменён новым»."
+        raise CoreError(message) from ex
     result["replaced_request_id"] = request["request_id"]
     return result
 
 
-def _workflow_note_replacement_failed(request_id, error):
+_ABANDON_BUSY = ("База занята другой записью (например, пополнением профиля голосов): отмена не выполнена, "
+                 "ничего не изменено. Повторите через несколько секунд.")
+
+
+def _workflow_note_replacement_failed(request_id, note):
     import recordings
     import workflow
     store = recordings.open_store()
     try:
-        workflow.set_abandon_reason(store, request_id, (
-            "Запуск не подтвердился. Человек нажал «Запустить снова»: этот запрос отменён, но новый запрос "
-            f"создать не удалось ({type(error).__name__}: {str(error)[:200]})."))
+        workflow.set_abandon_reason(store, request_id,
+                                    "Запуск не подтвердился. Человек нажал «Запустить снова»: " + note + ".")
     finally:
         store.close()
 
