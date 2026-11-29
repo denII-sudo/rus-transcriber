@@ -6,8 +6,10 @@
 неактивной, validate_copy, сводка, публикация и прореживание — в фоновом потоке.
 
 Дата и пропуск. Время последней записи — самое позднее время по столбцам времени базы (вариант А, без смены схемы);
-копия называется рабочим днём этого времени: state-ГГГГ-ММ-ДД.sqlite3. Время равно времени самой свежей копии —
-шага нет. Тот же рабочий день, позже — замена копии этого дня (прежняя переименовывается в .replaced-<32 hex>, новая
+копия называется рабочим днём этого времени: state-ГГГГ-ММ-ДД.sqlite3. Время и числа строк равны самой свежей копии —
+шага нет. Это сводка, а не сверка содержимого: правка существующей строки без новой отметки времени (не через
+программу: программа пишет ревизии и операции со временем) до снимка не видна. Поэтому не реже раза в STALE_DAYS
+рабочих дня снимок снимается всё равно и сверяется с прежней копией по отпечатку; совпал — не сохраняется (T266c-2). Тот же рабочий день, позже — замена копии этого дня (прежняя переименовывается в .replaced-<32 hex>, новая
 публикуется, опись, прежняя удаляется). Новый рабочий день — шаг прореживания.
 
 Хранение. Не больше MAX_COPIES копий и не больше db_backup_max_gb ГБ (ГБ = 2**30 байт, как в Проводнике; по
@@ -23,14 +25,20 @@
 намерение (deleting): сбой между удалением и описью следующий запуск доводит, резервы не останавливаются (T266-1).
 Прежде чем удалить хоть одну копию, сверяются SHA-256 всех копий: изменившаяся копия откладывается в auto/suspect,
 в этот раз ничего не удаляется, человек предупреждён (T266-2). Перенос в suspect тоже отмечается в описи заранее
-(setting_aside): сбой посреди переноса следующий запуск доводит (T266b-4).
+(setting_aside): сбой посреди переноса следующий запуск доводит и сообщает о порче, в этот раз ничего не удаляя
+(T266b-4, T266c-4). Копия описи другого размера — тоже изменившаяся: откладывается, а не останавливает резервы
+(T269c-4); пропавшая копия — ошибка описи. Незаконченный файл .incomplete-* после обрыва: второе имя той же копии
+убирается, другой остаётся (решает человек), учитывается в пределе и показывается (T266c-3).
 
 Защита от вытеснения испорченными (3.4). Сводка копии: число строк основных таблиц и время последней записи. Если
 по сравнению с прежней копией что-то уменьшилось или время откатилось, копия подозрительная: она кладётся в
 auto/suspect, ничего не удаляется, человек предупреждён. Уменьшение законно только после восстановления: база —
-другой файл, другой набор установок и содержимое строк основных таблиц (COUNT_TABLES) совпадает с одной из копий описи
-по отпечатку (T266-9, T266b-3); отложенные подозрительные копии доказательством не служат (T266b-2). Таблицы вне
-COUNT_TABLES (установки, корни, гипотезы, процессы) в отпечаток не входят: восстановление их меняет. Повреждённые копии
+другой файл, другой набор установок и содержимое строк всех таблиц, кроме тех, что восстановление обязано менять
+(RESTORE_TABLES: установки, корни, привязки файлов, очереди записи документов), совпадает с одной из копий описи по
+отпечатку (T266-9, T266b-3, T266c-1). Отпечаток считается по снимку после пометки неактивным, поэтому прерванные
+процессы в копии и в восстановленной базе выглядят одинаково. Отложенные подозрительные копии доказательством не
+служат (T266b-2). Совпадение отпечатка — признак восстановления известного состояния, а не доказательство целостности
+исключённых таблиц. Повреждённые копии
 правок в базе (validate_copy) не мешают резерву (решение владельца 23.11.2026), но последняя копия без них не
 удаляется — ни прореживанием, ни заменой копией того же дня (она остаётся под вторым именем .replaced-*), а человек
 предупреждён (T266-13, T266b-1). Запись с датой из будущего (сбитые часы) не прячет изменения: копия
@@ -99,6 +107,10 @@ FAILURES = {
     "error": "неожиданный сбой авторезерва",
 }
 FUTURE_MARGIN = timedelta(hours=1)                # запись позже «сейчас» больше чем на это — часы были сбиты
+# Таблицы, которые восстановление (rebind_restored_copy) обязано менять: в отпечаток не входят (T266c-1)
+RESTORE_TABLES = ("installations", "allowed_roots", "file_locations", "conspect_file_locations", "document_outbox",
+                  "conspect_outbox")
+INCOMPLETE_RE = re.compile(r"^state-\d{4}-\d{2}-\d{2}\.sqlite3\.incomplete-[0-9a-f]{32}$")
 
 
 class ManifestError(storage.StorageError):
@@ -154,14 +166,16 @@ def last_write(db, *, skip=()):
 
 
 def content_digest(db):
-    """Отпечаток содержимого строк основных таблиц (COUNT_TABLES), не зависящий от порядка строк в файле: сумма SHA-256
-    строк по модулю 2**256 для каждой таблицы, затем SHA-256 итогов (T266b-3). Пути и содержимое не сохраняются."""
+    """Отпечаток содержимого строк всех таблиц, кроме RESTORE_TABLES и служебных sqlite_*, не зависящий от порядка строк
+    в файле: сумма SHA-256 строк по модулю 2**256 для каждой таблицы, затем SHA-256 итогов (T266b-3, T266c-1). Пути и
+    содержимое не сохраняются. Считать по снимку после finish_snapshot (пометка неактивным одинакова у копий)."""
     outer = hashlib.sha256()
-    for table in COUNT_TABLES:
-        if not _columns(db, table):
+    tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+    for table in tables:
+        if table.startswith("sqlite_") or table in RESTORE_TABLES:
             continue
         total = 0
-        for row in db.execute(f"SELECT * FROM {table}"):
+        for row in db.execute(f'SELECT * FROM "{table}"'):
             total = (total + int.from_bytes(hashlib.sha256(repr(tuple(row)).encode()).digest(), "big")) % (1 << 256)
         outer.update(f"{table}:{total:064x}\n".encode())
     return outer.hexdigest()
@@ -209,9 +223,9 @@ def file_identity(path):
 
 def restored(previous_entry, facts, identity, known=()):
     """Признак восстановления базы из резерва между копиями (T266-9): база — другой файл, набор установок другой И
-    содержимое строк основных таблиц совпадает с одной из копий описи known — те же числа строк и тот же отпечаток
-    content_digest (T266b-3): восстановили известное состояние (привязка установки rebind_restored_copy основных таблиц
-    не меняет). Одна смена установок, один новый файл, база, не совпавшая ни с одной копией (в том числе восстановленная
+    содержимое строк всех таблиц, кроме RESTORE_TABLES, совпадает с одной из копий описи known — те же числа строк и тот
+    же отпечаток content_digest (T266b-3, T266c-1): восстановили известное состояние (привязка rebind_restored_copy
+    меняет только RESTORE_TABLES). Одна смена установок, один новый файл, база, не совпавшая ни с одной копией (в том числе восстановленная
     и уже дописанная до этого шага), копия без отпечатка (снята до T266b-3) — нет: такая копия, если в ней меньше
     данных, откладывается как подозрительная."""
     before = previous_entry.get("source_file")
@@ -381,8 +395,11 @@ def _order(entry):
 
 
 def recover(folder, manifest):
-    """Довести или откатить прерванные шаги по описи (сбой процесса между шагами публикации и замены)."""
+    """Довести или откатить прерванные шаги по описи (сбой процесса между шагами публикации и замены).
+    Изменившаяся копия (доведённый перенос в suspect, другой размер) — Failure("changed") после доводки описи: в этот
+    раз ничего не удаляется, человек предупреждён (T266c-4, T269c-4)."""
     changed = False
+    spoiled = False
     for entry in list(manifest["copies"]):
         target = folder.path / entry["name"]
         if entry.get("pending"):                  # новая копия: опубликована ли
@@ -430,15 +447,57 @@ def recover(folder, manifest):
                 raise ManifestError("bad set-aside record")
             if (folder.suspect_path / moving).is_file() and not target.exists():
                 _finish_setting_aside(folder, manifest, entry)     # перенос был — довести опись
+                spoiled = True
             else:
                 entry.pop("setting_aside")        # переноса не было — копия на месте, сверка повторится
             changed = True
             continue
-        if not target.is_file() or target.stat().st_size != entry["size"]:
-            raise ManifestError("listed copy is missing or changed")
+        if not target.is_file() or _is_link(target):
+            raise ManifestError("listed copy is missing")
+        if target.stat().st_size != entry["size"]:              # T269c-4: изменилась — отложить, не останавливаться
+            _set_aside_one(folder, manifest, entry)
+            spoiled = True
     if changed:
         folder.save_manifest(manifest)
     _delete_asides(folder, manifest)
+    _drop_second_names(folder, manifest)
+    if spoiled:
+        raise Failure("changed")
+
+
+def _drop_second_names(folder, manifest):
+    """T266c-3: обрыв между публикацией и удалением временного имени. .incomplete-* — тот же файл, что копия описи
+    (жёсткая ссылка): второе имя убирается, данных это не трогает. Остальные незаконченные файлы не удаляются."""
+    try:
+        names = [item.name for item in folder.path.iterdir() if INCOMPLETE_RE.match(item.name)]
+    except OSError:
+        return
+    for name in names:
+        leftover = folder.path / name
+        for entry in manifest["copies"]:
+            target = folder.path / entry["name"]
+            try:
+                if not _is_link(leftover) and target.is_file() and os.path.samefile(leftover, target):
+                    leftover.unlink()
+                    break
+            except OSError:
+                break
+
+
+def leftovers(folder, older_than=None):
+    """Незаконченные файлы .incomplete-* в папке, которые не копия описи: [(имя, размер)]. Под замком шага — остатки
+    обрыва (свой шаг идёт только под замком); вне замка может попасть и идущий снимок — older_than (секунды) его
+    отсекает."""
+    out = []
+    try:
+        for item in folder.path.iterdir():
+            if INCOMPLETE_RE.match(item.name) and not _is_link(item):
+                st = item.stat()
+                if older_than is None or datetime.now().timestamp() - st.st_mtime > older_than:
+                    out.append((item.name, st.st_size))
+    except OSError:
+        pass
+    return out
 
 
 def _delete_asides(folder, manifest):
@@ -494,12 +553,16 @@ def _set_aside_changed(folder, manifest):
     отложенные. -> были ли такие."""
     changed = [entry for entry in manifest["copies"] if _sha256(folder.path / entry["name"]) != entry["sha256"]]
     for entry in changed:
-        folder.suspect_path.mkdir(exist_ok=True)
-        entry["setting_aside"] = f"state-{entry['workday']}-{uuid.uuid4().hex[:8]}.sqlite3"
-        folder.save_manifest(manifest)            # T266b-4: намерение — в описи до переноса
-        os.rename(folder.path / entry["name"], folder.suspect_path / entry["setting_aside"])
-        _finish_setting_aside(folder, manifest, entry)
+        _set_aside_one(folder, manifest, entry)
     return bool(changed)
+
+
+def _set_aside_one(folder, manifest, entry):
+    folder.suspect_path.mkdir(exist_ok=True)
+    entry["setting_aside"] = f"state-{entry['workday']}-{uuid.uuid4().hex[:8]}.sqlite3"
+    folder.save_manifest(manifest)                # T266b-4: намерение — в описи до переноса
+    os.rename(folder.path / entry["name"], folder.suspect_path / entry["setting_aside"])
+    _finish_setting_aside(folder, manifest, entry)
 
 
 def _finish_setting_aside(folder, manifest, entry):
@@ -518,7 +581,8 @@ def rotate(folder, manifest, limit_bytes):
     verified = False
     while True:
         copies = manifest["copies"]
-        total = sum(entry["size"] for entry in copies) + sum(e["size"] for e in manifest.get("aside_pending", []))
+        total = (sum(entry["size"] for entry in copies) + sum(e["size"] for e in manifest.get("aside_pending", [])) +
+                 sum(size for _, size in leftovers(folder)))          # T266c-3: остатки обрыва — в пределе
         if len(copies) <= MAX_COPIES and total <= limit_bytes:
             return question
         by_size = total > limit_bytes
@@ -645,7 +709,9 @@ def _decide(folder, path, now, tz):
         live = last_write(store.db)
         newest = _newest(manifest)
         future = live is not None and live > _now(now) + FUTURE_MARGIN   # T266-15: «без изменений» не верим
-        if live is None or (not future and newest is not None and newest.get("source_file") in (None, identity) and
+        deep = _days_between(status.get("content_checked_workday"), today) >= STALE_DAYS   # T266c-2
+        if live is None or (not future and not deep and newest is not None and
+                            newest.get("source_file") in (None, identity) and
                             same_state(newest.get("summary"), summary(store.db))):
             # копии нет смысла снимать; вопрос о пределе и прежняя неудача остаются до ответа или удачного шага
             _mark_checked(folder, today, success=True, now=now, keep_question=True, keep_failure=True)
@@ -666,9 +732,20 @@ def _decide(folder, path, now, tz):
             "manifest": manifest, "identity": identity}
 
 
-def _mark_checked(folder, today, *, success, now=None, question=None, keep_question=False, keep_failure=False):
+def _days_between(earlier, later):
+    """Рабочих дней между датами 'ГГГГ-ММ-ДД'; нет или не читается прежней — бесконечно много."""
+    try:
+        return (datetime.fromisoformat(later) - datetime.fromisoformat(str(earlier))).days
+    except (TypeError, ValueError):
+        return 10 ** 6
+
+
+def _mark_checked(folder, today, *, success, now=None, question=None, keep_question=False, keep_failure=False,
+                  content_checked=False):
     status = folder.load_status()
     status["checked_workday"] = today
+    if content_checked:                           # T266c-2: снимок сверен по отпечатку
+        status["content_checked_workday"] = today
     if success:
         status["last_success"] = {"at": _now(now).isoformat(), "workday": today}
         if not keep_failure or (status.get("last_failure") or {}).get("kind") == "unverified":
@@ -714,10 +791,13 @@ def _finish(folder, plan, config, now, tz):
             _mark_checked(folder, today, success=False, now=now, keep_question=True)
             folder.record_failure("suspect", now)
             return {"state": "suspect"}
+        known_content = (previous or {}).get("summary", {}).get("content")
         if not future and previous is not None and previous.get("source_file") in (None, plan.get("identity")) and \
-                same_state(previous.get("summary"), facts):
-            storage._remove_unpublished(staged)   # пока шла проверка, ничего нового: свой временный файл
-            _mark_checked(folder, today, success=True, now=now, keep_question=True, keep_failure=True)
+                same_state(previous.get("summary"), facts) and known_content in (None, facts["content"]):
+            # ничего нового (с отпечатком — и по содержимому; у копии без него — по сводке): свой временный файл
+            storage._remove_unpublished(staged)
+            _mark_checked(folder, today, success=True, now=now, keep_question=True, keep_failure=True,
+                          content_checked=known_content is not None)
             return {"state": "unchanged"}
         if after_restore:                         # новая копия, прежние не заменяются (их состояние другое)
             entry["order_at"] = entry["taken_at"]
@@ -733,7 +813,8 @@ def _finish(folder, plan, config, now, tz):
             _publish(folder, manifest, staged, entry)
             outcome = "added"
         question = rotate(folder, manifest, _limit_bytes(config))
-        _mark_checked(folder, today, success=True, now=now, question=_question_view(question, manifest, config))
+        _mark_checked(folder, today, success=True, now=now, question=_question_view(question, manifest, config),
+                      content_checked=True)
         _note_copy_facts(folder, entry, manifest, future)
         if manifest.get("aside_pending"):         # прежняя копия так и не удалилась: неудача видна, пока лежит
             folder.record_failure("delete", now)
@@ -892,6 +973,11 @@ def status_view(path=None):
         lines.append(f"В базе есть запись с датой из будущего ({str(status['future_write'])[:16].replace('T', ' ')} "
                      "UTC) — видимо, часы компьютера были сбиты. Пока эта дата не наступит, автоматическая копия "
                      "снимается каждый новый рабочий день и называется днём снятия.")
+    left = leftovers(folder, older_than=3600)    # свежий может быть идущим снимком другого процесса
+    if left:
+        lines.append(f"В папке автоматических резервов остались незаконченные файлы после обрыва ({len(left)}, "
+                     f"{sum(size for _, size in left) / 2 ** 20:.0f} МБ; имя оканчивается на .incomplete-…). Это не "
+                     "резервы; программа их не удаляет и учитывает в пределе. Удалите их вручную или попросите помощи.")
     question = status.get("question")
     if question:
         if question["kind"] == "small_limit":

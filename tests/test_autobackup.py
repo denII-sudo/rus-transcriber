@@ -206,7 +206,11 @@ class RotationTests(unittest.TestCase):
         with mock.patch("os.rename", rename_then_crash), self.assertRaises(Crash):
             copies.step(10, 9 * copies.size)
         manifest = copies.folder.load_manifest()                        # опись с диска, как при новом запуске
-        autobackup.recover(copies.folder, manifest)
+        with self.assertRaises(autobackup.Failure) as failed:          # T266c-4: порча не теряется
+            autobackup.recover(copies.folder, manifest)
+        self.assertEqual(failed.exception.kind, "changed")
+        manifest = copies.folder.load_manifest()
+        autobackup.recover(copies.folder, manifest)                     # опись доведена: дальше как обычно
         self.assertEqual([e["step"] for e in manifest["copies"]], list(range(2, 11)), "ничего не удалено")
         self.assertEqual([e["reason"] for e in manifest["suspect"]], ["changed"])
         aside = copies.folder.suspect_path / manifest["suspect"][0]["name"]
@@ -235,6 +239,25 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(len(manifest["copies"]), 10)
         self.assertTrue(oldest.is_file())
         self.assertFalse(any("setting_aside" in e for e in manifest["copies"]))
+
+    def test_copy_of_other_size_is_set_aside_not_a_manifest_failure(self):
+        """T269c-4 (общий recover): копия описи изменила размер — она откладывается как изменившаяся, опись не
+        объявляется сломанной; пропавшая копия — по-прежнему ошибка описи."""
+        copies = FakeCopies(self)
+        for number in range(1, 4):
+            copies.step(number, 9 * copies.size)
+        first = copies.folder.path / copies.manifest["copies"][0]["name"]
+        first.write_bytes(first.read_bytes() + b"tail")
+        manifest = copies.folder.load_manifest()
+        with self.assertRaises(autobackup.Failure) as failed:
+            autobackup.recover(copies.folder, manifest)
+        self.assertEqual(failed.exception.kind, "changed")
+        manifest = copies.folder.load_manifest()
+        self.assertEqual([e["step"] for e in manifest["copies"]], [2, 3])
+        self.assertEqual([e["reason"] for e in manifest["suspect"]], ["changed"])
+        (copies.folder.path / manifest["copies"][0]["name"]).unlink()
+        with self.assertRaises(autobackup.ManifestError):
+            autobackup.recover(copies.folder, copies.folder.load_manifest())
 
     def test_crash_between_deletion_and_manifest_is_completed(self):
         """T266-1: сбой после удаления вытесняемой, до записи описи — следующий запуск доводит, резервы идут."""
@@ -550,6 +573,67 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(result["state"], "suspect")
         self.assertEqual(self.names(), before)
 
+    def test_restore_needs_the_other_tables_to_match_too(self):
+        """T266c-1: семь основных таблиц совпали с известной копией (у синтетики они пусты), но в других таблицах
+        (пользователи) данные иные — не восстановление: копия подозрительная."""
+        monday = date(2030, 3, 4)
+        for day in range(3):
+            self.write(local(monday + timedelta(days=day), 10, 0))
+            self.launch(local(monday + timedelta(days=day), 12, 0))
+        before = self.names()
+        other = self.base / "other.sqlite3"
+        shutil.copyfile(self.folder.path / "state-2030-03-05.sqlite3", other)
+        store = storage.open_store(other)
+        try:
+            store.db.execute("UPDATE local_users SET display_name='чужой' WHERE display_name='u1'")
+        finally:
+            store.close()
+        self.restore(other, "10000000-0000-4000-8000-000000000007")
+        result = self.launch(local(monday + timedelta(days=3), 9, 0))
+        self.assertEqual(result["state"], "suspect")
+        self.assertEqual(self.names(), before)
+
+    def test_edit_without_new_time_is_caught_within_three_workdays(self):
+        """T266c-2: правка существующей строки без новой отметки времени и без смены числа строк — до снимка не
+        видна, но не дольше STALE_DAYS рабочих дней: тогда снимок и сверка по отпечатку."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.assertEqual(self.launch(local(monday, 12, 0))["state"], "added")
+        self.sql(("UPDATE local_users SET display_name='правка' WHERE display_name='u1'", ()))
+        states = [self.launch(local(monday + timedelta(days=day), 12, 0))["state"]
+                  for day in range(1, autobackup.STALE_DAYS + 1)]
+        self.assertIn("replaced", states, states)
+        self.assertEqual(states[-1], "replaced", "через STALE_DAYS рабочих дней — снимок")
+        self.assertEqual(self.launch(local(monday + timedelta(days=autobackup.STALE_DAYS + 1), 12, 0))["state"],
+                         "unchanged")
+        self.assertEqual(self.launch(local(monday + timedelta(days=2 * autobackup.STALE_DAYS + 1), 12, 0))["state"],
+                         "unchanged", "снимок сверки без изменений не сохраняется")
+
+    def test_leftover_second_name_is_removed_and_other_leftovers_are_shown(self):
+        """T266c-3: обрыв между публикацией и удалением временного имени — второе имя той же копии убирается;
+        незаконченный файл, который не копия описи, остаётся, учитывается в пределе и показывается человеку."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        copy = self.folder.path / self.names()[0]
+        second = self.folder.path / f"{copy.name}.incomplete-{'a' * 32}"
+        os.link(copy, second)
+        stray = self.folder.path / f"state-2030-03-05.sqlite3.incomplete-{'b' * 32}"
+        stray.write_bytes(b"x" * 5000)
+        os.utime(stray, (stray.stat().st_atime - 7200, stray.stat().st_mtime - 7200))    # остался давно
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 12, 0))["state"], "added")
+        self.assertFalse(second.exists(), "второе имя той же копии убрано")
+        self.assertTrue(copy.exists())
+        self.assertTrue(stray.exists(), "чужой незаконченный файл не удаляется")
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("незаконченн" in line for line in lines), lines)
+        manifest = self.folder.load_manifest()
+        limit = sum(entry["size"] for entry in manifest["copies"]) + 5000
+        self.assertIsNone(autobackup.rotate(self.folder, manifest, limit))
+        self.assertEqual(autobackup.rotate(self.folder, manifest, limit - 1), {"kind": "small_limit"},
+                         "остаток считается в пределе")
+
     def test_clean_copy_of_the_same_day_is_not_replaced_by_a_damaged_one(self):
         """T266b-1: единственная копия без повреждённых правок — за этот же рабочий день; новая копия дня с
         повреждёнными правками её не вытесняет: чистая остаётся на диске и в описи."""
@@ -798,7 +882,7 @@ class DailyTests(unittest.TestCase):
                     "thin_pointer": 1, "thin_done": True}
         deleted = []
         folder = mock.Mock(delete_copy=lambda name, size, sha: deleted.append(name))
-        with mock.patch.object(autobackup, "_set_aside_changed", return_value=False):    # файлов нет: без сверки
+        with mock.patch.object(autobackup, "_set_aside_changed", return_value=False),                 mock.patch.object(autobackup, "leftovers", return_value=[]):     # файлов нет: без сверки и остатков
             self.assertEqual(autobackup.rotate(folder, manifest, 10 ** 9), {"kind": "count"})
         self.assertEqual(len(deleted), 1)
         view = autobackup._question_view({"kind": "count"}, manifest, self.config)
