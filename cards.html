@@ -751,7 +751,7 @@ audio{width:100%;height:36px}
   }
   async function send(it, a, stateEl) {
     // T280c-1: примечание набрано к прежней редакции вопроса — сначала предупреждение (кроме «Пропустить»: оно примечание не отправляет)
-    if (a.kind !== "skip" && humanNote(it, stateEl) && staleDraftBlocks(it, stateEl.parentElement, stateEl, STALE_NOTE_TEXT)) return;
+    if (a.kind !== "skip" && humanNote(it, stateEl) && staleBlocks(stateEl.parentElement, stateEl, ["note"])) return;
     stateEl.textContent = "Сохраняю…";
     editing.delete(it.id);
     const base = answers[it.id] ? {ts: answers[it.id].ts} : null;       // метка ответа до запроса: по ней видно, что записалось
@@ -856,55 +856,73 @@ audio{width:100%;height:36px}
   // Черновик — набранное в поле своего ответа и в примечании — хранится отдельно от элемента карточки (T280-1…4):
   // он не пропадает, пока поля на карточке нет (она стала неприменимой), и не переходит к другому месту после пересборки
   // пакета (ключ — id и версия пакета). Новая редакция того же места черновик получает: «ваш текст остался в поле» (К-17).
-  const drafts = new Map();           // id → {ver: версия пакета, free?: текст ответа, note?: примечание}
+  // T280e-1: у каждого поля своя редакция, к которой оно набрано ({v: текст, rev}); она меняется только у поля, которое
+  // человек видел и подтвердил (набрал заново или отправил вторым нажатием), и больше ни у какого другого.
+  const drafts = new Map();           // id → {ver: версия пакета, free?: {v, rev}, note?: {v, rev}}
   const DRAFT_FIELDS = {free: ".free input", note: ".human-note"};
-  // тронуто человеком: было ввод (dataset.touched), «Записать» с тем же текстом или значение отличается от подставленного страницей
+  // тронуто человеком: был ввод (dataset.touched), «Записать» с тем же текстом или значение отличается от подставленного страницей
   const touchedField = (f) => (f.dataset || {}).touched === "1" || f.value !== ((f.dataset || {}).prefill || "");
+  // редакция поля: число; undefined — неизвестна (черновик прежней версии страницы); не поставлена — поле набрано на этой карточке
+  const fieldRev = (f, rev) => {
+    const r = (f.dataset || {}).rev;
+    return r === undefined ? rev : r === "" ? undefined : Number(r);
+  };
+  // старый вид черновика (текст строкой, одна редакция на оба поля) — к виду {v, rev}
+  const draftField = (d, key) => d[key] === undefined ? undefined : typeof d[key] === "string" ? {v: d[key], rev: d.rev} : d[key];
   function harvest(id, ver, el, rev) {       // el — прежний элемент карточки: забрать из его полей то, что набрал человек
     let d = drafts.get(id);
     if (d && d.ver !== ver) d = null;
-    // T280c-1: редакция, к которой писался текст; пока человек не подтвердил перенос (staleDraft = "1"), это прежняя редакция
-    // («1» — предупреждено, «2» — первое нажатие сделано; пока ответ не отправлен вторым нажатием, редакция черновика прежняя: T280d-2)
-    const unconfirmed = el && el.dataset && (el.dataset.staleDraft === "1" || el.dataset.staleDraft === "2");
-    const draftRev = unconfirmed ? (el.dataset.draftRev === "" ? undefined : Number(el.dataset.draftRev)) : rev;
     for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
       const f = el && el.querySelector(sel);
-      if (!f) continue;                 // поля на карточке нет — прежний черновик остаётся
-      if (touchedField(f)) { d = d || {ver}; d[key] = f.value; d.rev = draftRev; }
+      if (!f) continue;                 // поля на карточке нет — его черновик и редакция остаются как были
+      if (touchedField(f)) { d = d || {ver}; d[key] = {v: f.value, rev: fieldRev(f, rev)}; }
       else if (d) delete d[key];
     }
     if (d && (d.free !== undefined || d.note !== undefined)) drafts.set(id, d); else drafts.delete(id);
   }
   // T280c-1: черновик набран к другой редакции вопроса (карточка обновилась в фоне — возврат на вкладку, повторное чтение):
-  // на карточке предупреждение, и первое «Записать» (или ответ с примечанием) только его повторяет — отправляет второе нажатие
+  // на карточке предупреждение, и первое нажатие, которое отправило бы такое поле, только повторяет его; отправляет второе
   const STALE_DRAFT_TEXT = "Вопрос обновлён, пока вы набирали: текст в поле написан к прежней редакции вопроса. Прочитайте новый вопрос, проверьте текст и нажмите «Записать» ещё раз";
-  const STALE_NOTE_TEXT = "Вопрос обновлён, пока вы набирали: примечание написано к прежней редакции вопроса. Прочитайте новый вопрос, проверьте примечание и нажмите на ответ ещё раз";
-  function staleDraftBlocks(it, cardEl, stateEl, text) {
-    if (!cardEl || !cardEl.dataset) return false;
-    const flag = cardEl.dataset.staleDraft;
-    if (flag === "1") {
-      cardEl.dataset.staleDraft = "2";          // первое нажатие: предупреждение повторено; редакция черновика прежняя до отправки
-      stateEl.textContent = text;
+  const STALE_NOTE_TEXT = "Вопрос обновлён, пока вы набирали: примечание написано к прежней редакции вопроса. Прочитайте новый вопрос, проверьте примечание и повторите отправку";
+  const STALE_BOTH_TEXT = "Вопрос обновлён, пока вы набирали: текст в поле и примечание написаны к прежней редакции вопроса. Прочитайте новый вопрос, проверьте их и нажмите «Записать» ещё раз";
+  const staleText = (keys) => keys.length > 1 ? STALE_BOTH_TEXT : keys[0] === "note" ? STALE_NOTE_TEXT : STALE_DRAFT_TEXT;
+  // поле с текстом, набранным к другой (или неизвестной) редакции, чем показанная на карточке
+  function staleField(cardEl, f) {
+    if (!f || !f.value || !f.value.trim() || !f.dataset || f.dataset.rev === undefined) return false;
+    return f.dataset.rev === "" || Number(f.dataset.rev) !== Number(cardEl.dataset.rev);
+  }
+  // Отправка собирается взять поля keys («free» — своё слово, «note» — примечание). Если среди них есть устаревшие и их ещё
+  // не предупреждали — предупреждение вместо отправки (поля помечаются, что первое нажатие сделано); при отправке вторым
+  // нажатием отправленные поля становятся набранными к нынешней редакции. Поля, которые отправка не берёт, не меняются.
+  function staleBlocks(cardEl, stateEl, keys) {
+    if (!cardEl || !cardEl.dataset || !cardEl.querySelector) return false;
+    const fields = keys.map((k) => [k, cardEl.querySelector(DRAFT_FIELDS[k])]).filter(([, f]) => f);
+    const fresh = fields.filter(([, f]) => staleField(cardEl, f) && f.dataset.armed !== "1");
+    if (fresh.length) {
+      for (const [, f] of fields) if (staleField(cardEl, f)) f.dataset.armed = "1";
+      stateEl.textContent = staleText(fields.filter(([, f]) => staleField(cardEl, f)).map(([k]) => k));
       return true;
     }
-    if (flag === "2") cardEl.dataset.staleDraft = "3";      // второе нажатие: ответ уходит, черновик теперь к нынешней редакции
+    for (const [, f] of fields) if (f.dataset && f.dataset.rev !== undefined && f.value) { f.dataset.rev = cardEl.dataset.rev; delete f.dataset.armed; }
     return false;
   }
   function applyDraft(id, el, it) {
     const d = drafts.get(id);
     if (!d || d.ver !== man.version) return;
+    const stale = [];
     for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
-      const f = el.querySelector(sel);
-      if (f && d[key] !== undefined) {      // T280b-2: тронутым помечается и совпавший с подставленным текстом
-        if (f.value !== d[key]) f.value = d[key];
-        if (f.dataset) f.dataset.touched = "1";
+      const f = el.querySelector(sel), df = draftField(d, key);
+      if (!f || !df) continue;
+      if (f.value !== df.v) f.value = df.v;      // T280b-2: тронутым помечается и совпавший с подставленным текстом
+      if (f.dataset) {
+        f.dataset.touched = "1";
+        // T280d-1: у черновика без редакции (сохранён прежней версией страницы) редакция неизвестна — тоже предупреждение
+        f.dataset.rev = df.rev === undefined ? "" : String(df.rev);
+        if (staleField(el, f)) stale.push(key);
       }
     }
-    // T280d-1: у черновика без редакции (сохранён прежней версией страницы) редакция неизвестна — тоже предупреждение
-    if ((d.rev === undefined || d.rev !== revOf(it)) && el.dataset) {
-      el.dataset.staleDraft = "1"; el.dataset.draftRev = d.rev === undefined ? "" : String(d.rev);
-      const st = el.querySelector(".state"); if (st) st.textContent = STALE_DRAFT_TEXT;
-    }
+    const st = stale.length && el.querySelector(".state");
+    if (st) st.textContent = staleText(stale);
   }
   function cardFor(it) {
     const sig = cardSig(it), hit = cardCache.get(it.id);
@@ -1123,7 +1141,7 @@ audio{width:100%;height:36px}
     const ok = document.createElement("button"); ok.className = "btn"; ok.type = "submit"; ok.textContent = "Записать";
     if (a && kindOf(a) === "free" && editing.has(it.id)) inp.value = a.text || "";   // «Изменить ответ» — с прежним текстом
     inp.dataset.prefill = inp.value;           // T277c-3: что подставила сама страница; набранное человеком — всё, что отличается
-    inp.addEventListener("input", () => { inp.dataset.touched = "1"; });
+    inp.addEventListener("input", () => { inp.dataset.touched = "1"; inp.dataset.rev = c.dataset.rev; delete inp.dataset.armed; });
     free.append(inp, ok);
     if (gap) { const h = document.createElement("div"); h.className = "sub gap-hint"; h.textContent = GAP_HINT; free.append(h); }
     if (LOCAL && api.preview) {
@@ -1137,14 +1155,14 @@ audio{width:100%;height:36px}
     // T280-4: «Записать» с тем же подставленным текстом — тоже его ответ: после пересборки он остаётся в поле
     free.onsubmit = (e) => {
       e.preventDefault();
-      if (!inp.value.trim() || staleDraftBlocks(it, c, state, STALE_DRAFT_TEXT)) return;
+      if (!inp.value.trim() || staleBlocks(c, state, ["free", "note"])) return;
       inp.dataset.touched = "1"; send(it, {text: inp.value.trim()}, state);
     };
     c.append(free);
     if (it.seen_fp) {
       const noteRow = document.createElement("div"); noteRow.className = "free";
       const note = document.createElement("input"); note.className = "human-note"; note.id = `note-${it.id}`;
-      note.addEventListener("input", () => { note.dataset.touched = "1"; });
+      note.addEventListener("input", () => { note.dataset.touched = "1"; note.dataset.rev = c.dataset.rev; delete note.dataset.armed; });
       note.placeholder = "Примечание (необязательно): записывается в историю места, когда ответ применён; в стенограмму не попадает";
       noteRow.append(note); c.append(noteRow);
     }

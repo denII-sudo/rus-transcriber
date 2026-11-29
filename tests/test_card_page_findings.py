@@ -172,7 +172,7 @@ def page(body, host="127.0.0.1"):
     head = script.split("  // ответы этой версии вопросов")[0]
     # сообщения «неизвестно» (К29-3): send вызывает lostDrop, lostAdd, lostText и др.; блок идёт до cloudApi
     lost = "  const LOST = " + script.split("  const LOST = ", 1)[1].split("  async function cloudApi()")[0]
-    # предупреждение о черновике к прежней редакции (№280): send вызывает staleDraftBlocks
+    # предупреждение о черновике к прежней редакции (№280): send вызывает staleBlocks
     stale = "  const STALE_DRAFT_TEXT" + script.split("  const STALE_DRAFT_TEXT", 1)[1].split("  function applyDraft(")[0]
     send = "  async function send(" + script.split("  async function send(", 1)[1].split("  // Отказ «вопрос обновлён»")[0]
     voice = "  function speak(it)" + script.split("  function speak(it)", 1)[1].split("  // примечание человека")[0]

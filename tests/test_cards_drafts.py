@@ -247,7 +247,7 @@ class Drafts(unittest.TestCase):
           const first = cardFor(it);
           if (freeOf(first).value !== "текст") throw Error("поле: " + freeOf(first).value);
           persistState();                                                  // сохранение состояния: harvest по полям карточки
-          if (!drafts.get("c1") || drafts.get("c1").free !== "текст") throw Error("черновик удалён сохранением состояния");
+          if (!drafts.get("c1") || drafts.get("c1").free.v !== "текст") throw Error("черновик удалён сохранением состояния");
           answers = {c1: free("чужой", "t2")};                              // подставленный ответ изменился в другой вкладке
           const second = cardFor(it);
           if (second === first) throw Error("карточка не пересобрана");
@@ -287,7 +287,7 @@ class Drafts(unittest.TestCase):
           // перестройка после подтверждения предупреждения не повторяет
           answers = {c1: {id: "c1", version: "v1", kind: "free", text: "для первой редакции", ts: "t3", source: "local"}};
           const third = cardFor(revised);
-          if (third.dataset.staleDraft) throw Error("предупреждение повторено после подтверждения");
+          if (third.querySelector(".state").textContent.includes("прежней редакции")) throw Error("предупреждение повторено после подтверждения");
           // примечание к прежней редакции: ответ вариантом блокируется один раз, «Пропустить» — нет
           posted.length = 0; reset();
           const n1 = cardFor(it); type(noteOf(n1), "заметка");
@@ -370,6 +370,86 @@ class Drafts(unittest.TestCase):
           const again = cardFor(revised);
           if (freeOf(again).value !== "набрано к первой") throw Error("черновик потерян: " + freeOf(again).value);
           if (again.querySelector(".state").textContent.includes("прежней редакции")) throw Error("предупреждение после подтверждённой отправки");
+        ''')
+
+    def test_each_field_keeps_its_own_revision(self):
+        """T280e-1: у своего ответа и примечания своя редакция. Примечание набрано к редакции 1; на редакции 2 поля примечания нет,
+        человек отправляет свой ответ (два нажатия) — примечанию это не подтверждение: когда поле вернётся, оно снова с предупреждением."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          api = localApi();
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it); type(freeOf(first), "свой ответ"); type(noteOf(first), "заметка к первой");
+          const noNote = {...it, rev: 2, seen_fp: undefined}; man.items = [noNote];       // на редакции 2 примечания нет
+          const second = cardFor(noNote);
+          if (noteOf(second)) throw Error("поле примечания есть");
+          submit(formOf(second)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length) throw Error("свой ответ к прежней редакции ушёл с первого нажатия");
+          submit(formOf(second)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length !== 1 || posted[0].text !== "свой ответ" || "human_note" in posted[0]) throw Error("второе нажатие: " + JSON.stringify(posted));
+          // поле примечания вернулось (редакция 2, с поправкой): невидимое прежде примечание не считается подтверждённым
+          posted.length = 0;
+          const withNote = {...it, rev: 2}; man.items = [withNote];
+          answers = {c1: {id: "c1", version: "v1", option: 1, ts: "t9", source: "local"}};      // карточка пересобирается
+          const third = cardFor(withNote);
+          if (noteOf(third).value !== "заметка к первой") throw Error("примечание не вернулось: " + noteOf(third).value);
+          await send(withNote, {option: 0}, third.querySelector(".state"));
+          if (posted.length) throw Error("примечание к прежней редакции ушло с первого нажатия");
+          await send(withNote, {option: 0}, third.querySelector(".state"));
+          if (posted.length !== 1 || posted[0].human_note !== "заметка к первой") throw Error("второе нажатие: " + JSON.stringify(posted));
+        ''')
+
+    def test_draft_paths_matrix(self):
+        """Все пути черновика (T280e-1, четвёртый круг): поля (свой ответ, примечание, оба) × что сделано со страницей (фоновое
+        обновление редакции, перезагрузка, то и другое) × что отправляется («Записать» берёт оба поля, ответ вариантом — только
+        примечание) × нажатия. Отправка, берущая устаревшее поле, с первого нажатия не уходит и уходит со второго; поле, которое
+        отправка не берёт, остаётся устаревшим и предупреждает позже."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          api = localApi();
+          const wait = () => new Promise((done) => setTimeout(done, 3));
+          for (const typed of [["free"], ["note"], ["free", "note"]])
+          for (const how of ["refresh", "reload", "both"])
+          for (const action of ["submit", "option"]) {
+            const label = typed.join("+") + " / " + how + " / " + action;
+            const it = item(); man.items = [it]; reset(); posted.length = 0;
+            const first = cardFor(it);
+            if (typed.includes("free")) type(freeOf(first), "свой");
+            if (typed.includes("note")) type(noteOf(first), "заметка");
+            const revised = {...it, rev: 2}; man.items = [revised];
+            if (how !== "refresh") { persistState(); cardCache.clear(); drafts.clear(); restoreState(); }
+            let c = cardFor(revised);                                   // редакция выросла (или страница открыта заново на ней)
+            const press = async () => {
+              if (action === "submit") { if (!freeOf(c).value) freeOf(c).value = "ответ"; submit(formOf(c)); }
+              else await send(revised, {option: 0}, c.querySelector(".state"));
+              await wait();
+            };
+            const mustWarn = action === "submit" ? typed.length > 0 : typed.includes("note");
+            await press();
+            if (mustWarn && posted.length) throw Error(label + ": устаревшее ушло с первого нажатия");
+            if (!mustWarn && posted.length !== 1) throw Error(label + ": нечего предупреждать, а не отправлено: " + posted.length);
+            if (mustWarn) { await press(); if (posted.length !== 1) throw Error(label + ": второе нажатие: " + posted.length); }
+            // поле, которое отправка не взяла, остаётся устаревшим
+            if (action === "option" && typed.includes("free")) {
+              posted.length = 0; const before = c;
+              if (cardFor(revised) !== before) c = cardFor(revised);
+              submit(formOf(c)); await wait();
+              if (posted.length) throw Error(label + ": нетронутый свой ответ стал подтверждённым");
+            }
+          }
         ''')
 
     def test_page_wiring(self):
