@@ -106,37 +106,62 @@ class ListeningTests(unittest.TestCase):
                                 "local", trusted_actor="human")
         return man
 
-    def test_silence_on_a_place_without_words_is_refused_today(self):
-        """U2A2-1 (находка У-2а-2; план — ops `research/2026-11-29-u2a2-silence-plan.md`): карточка места без слов
-        (`asr_problem`, пусто, без `missed`) собрана без word_ids; в базе «Применить» сверяет её по времени
-        (`review_pack.answer_revision_conflicts`, `select_by_time`), слов нет ни тогда, ни сейчас, но `None` читается
-        как «слова изменились». Файловый режим «тишину» вносил. Тест фиксирует нынешний отказ точно: исход, текст
-        причины и то, что в записи ничего не изменилось. Когда отказ уберут (U2A2-1), он станет красным — тогда его
-        заменяет `test_silence_on_a_place_without_words_applies_and_reverts`."""
+    def test_silence_on_a_place_without_words_applies_and_reverts(self):
+        """U2A2-1: карточка места без слов (`asr_problem`, пусто, без `missed`) собрана без word_ids; в базе «Применить»
+        сверяет её по времени (`review_pack.answer_revision_conflicts`, `select_by_time`). Слов не было и нет — это не
+        «слова изменились»: ответ «здесь тишина» вносится и снимается (в файловом режиме так и было)."""
         man = self._answer_option(1)
         self.assertNotIn("word_ids", man["items"][0])
-        before = (transcript.load(self.jp), review_pack.answers_state(self.jp).get("applied_answers"))
+        with patch.object(transcript, "_refresh_conspects", return_value=None):
+            report = core.apply_answers_files(self.jp, self.md)
+            self.assertNotIn("revision_conflicts", report)
+            self.assertEqual(transcript.load(self.jp)["review"][0]["listening"]["result"], "silence")
+            self._check_applied_then_reverted()
+
+    def test_silence_is_still_refused_when_words_appeared_after_the_card_was_built(self):
+        """Место было пустым при сборке карточки, потом в нём появились слова: «слова изменились», тишина не вносится."""
+        self._answer_option(1)
+        self._change_words([{"speaker": "S", "start": 0.1, "end": 0.2, "text": "да",
+                             "words": [{"w": "да", "s": 0.1, "e": 0.2}]}])
+        self._assert_refused_untouched("source_conflict")
+
+    def test_card_without_word_ids_is_still_refused_when_its_words_changed_or_vanished(self):
+        """Карточка без word_ids (прежний вид) собрана, когда слова в месте были; потом их изменили или убрали:
+        по-прежнему отказ «слова изменились» (пустой снимок не равен снимку со словами)."""
+        for name, words in (("изменены", [{"w": "нет", "s": 0.1, "e": 0.2}]), ("убраны", None)):
+            with self.subTest(words=name):
+                self.setUp()                      # новая запись и карточка для каждого случая
+                self.data["segments"] = [{"speaker": "S", "start": 0.1, "end": 0.2, "text": "да",
+                                          "words": [{"w": "да", "s": 0.1, "e": 0.2}]}]
+                DB.put(self.jp, self.data)
+                self._answer_option(0)
+                man = review_pack.manifest(self.jp)
+                for it in man["items"]:
+                    it.pop("word_ids", None)           # прежний вид карточки: слова ищутся по времени
+                DB.set_manifest(self.jp, man)
+                self._change_words([] if words is None else [
+                    {"speaker": "S", "start": 0.1, "end": 0.2, "text": words[0]["w"], "words": words}])
+                self._assert_refused_untouched("source_conflict")   # исход другой, причина та же: слова изменились
+
+    def _change_words(self, segments):
+        """Слова записи меняются после сборки карточки и ответа: пакет с ответом остаётся тем же (как после правки
+        человека вне карточек), версия стенограммы — новая."""
+        state = review_pack.answers_state(self.jp)
+        self.data["segments"] = segments
+        DB.put(self.jp, self.data)
+        DB.restore_pack(self.jp, state)
+
+    def _assert_refused_untouched(self, outcome="apply_conflict"):
+        before = (transcript.load(self.jp)["segments"], review_pack.answers_state(self.jp).get("applied_answers"))
         with patch.object(transcript, "_refresh_conspects", return_value=None):
             report = core.apply_answers_files(self.jp, self.md)
         self.assertEqual([r["id"] for r in report["revision_conflicts"]], ["r1"])
         self.assertEqual(report["revision_conflicts"][0]["why"],
                          "слова этого места изменились после того, как собрали карточку")
-        row = next(r for r in report["outcomes"] if r["id"] == "r1")
-        self.assertEqual(row["outcome"], "apply_conflict")
-        item = transcript.load(self.jp)["review"][0]
-        self.assertNotIn("listening", item)
-        self.assertNotEqual(item.get("status"), "resolved")
-        self.assertEqual(review_pack.answers_state(self.jp).get("applied_answers"), before[1])   # ничего не внесено
-        self.assertEqual(transcript.load(self.jp)["segments"], before[0]["segments"])
-
-    @unittest.skip("U2A2-1: в базе «Применить» отказывает «тишине» на месте без слов; снять вместе с исправлением "
-                   "review_pack.select_by_time (см. test_silence_on_a_place_without_words_is_refused_today)")
-    def test_silence_on_a_place_without_words_applies_and_reverts(self):
-        self._answer_option(1)
-        with patch.object(transcript, "_refresh_conspects", return_value=None):
-            core.apply_answers_files(self.jp, self.md)
-            self.assertEqual(transcript.load(self.jp)["review"][0]["listening"]["result"], "silence")
-            self._check_applied_then_reverted()
+        self.assertEqual(next(r for r in report["outcomes"] if r["id"] == "r1")["outcome"], outcome)
+        self.assertNotIn("listening", transcript.load(self.jp)["review"][0])
+        self.assertEqual((transcript.load(self.jp)["segments"],
+                          review_pack.answers_state(self.jp).get("applied_answers")), before)
 
     def test_card_answer_applies_and_can_be_reverted(self):
         """Применение и отмена ответа карточки интервала со словами: «слова верны» (вариант 0) вносится как
