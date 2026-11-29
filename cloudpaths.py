@@ -35,6 +35,16 @@ CLOUD, NETWORK, LOCAL, UNKNOWN = "cloud", "network", "local", "unknown"
 _REPARSE_POINT = 0x400
 _CLOUD_FLAGS = 0x40000 | 0x80000 | 0x100000 | 0x400000   # RECALL_ON_OPEN, PINNED, UNPINNED, RECALL_ON_DATA_ACCESS
 _DRIVE_REMOTE = 4
+_NOT_FOUND = (2, 3, 123, 267)           # FILE/PATH_NOT_FOUND, INVALID_NAME, DIRECTORY: записи нет
+_CF_NOT_UNDER_SYNC_ROOT = 0x80070186    # HRESULT ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT: «не облако» (проверено на Windows 11)
+
+
+class _Partial(OSError):
+    """Часть источника не прочиталась: найденное — в found, итог проверки неполный (T272-1)."""
+
+    def __init__(self, found):
+        super().__init__("partial")
+        self.found = found
 
 # Имя клиента по фрагменту имени провайдера в реестре или имени папки (в нижнем регистре)
 _CLIENTS = (("onedrive", "OneDrive"), ("yandex", "Яндекс Диск"), ("яндекс", "Яндекс Диск"), ("dropbox", "Dropbox"),
@@ -70,7 +80,8 @@ def _under(path, root):
     a = _norm(path)
     raw = ntpath.expandvars(str(root))                          # в реестре бывает %USERPROFILE%\…
     candidates = {_norm(raw)}
-    if not _is_remote_text(raw):                                # корень за ссылкой (junction) — сравнить и с целью (T268-4)
+    # корень за ссылкой (junction) — сравнить и с целью (T268-4); сетевой корень не разрешать: без обращения к сети (T272-3)
+    if _network_before_resolve(raw) is None:
         try:
             candidates.add(_norm(Path(raw).resolve()))
         except (OSError, RuntimeError, ValueError):
@@ -108,7 +119,10 @@ def _find_entry(path):
     data = _WFD()
     handle = k32.FindFirstFileW(text, ctypes.byref(data))
     if handle is None or handle == wintypes.HANDLE(-1).value:
-        return None
+        code = ctypes.get_last_error()
+        if code in _NOT_FOUND:
+            return None
+        raise OSError(code, "FindFirstFileW")         # отказ в доступе и прочее — признак не проверен (T272-1)
     k32.FindClose(handle)
     tag = data.dwReserved0 if data.dwFileAttributes & _REPARSE_POINT else 0
     return data.dwFileAttributes, tag
@@ -133,20 +147,27 @@ def _cf_sync_root(directory):
     fn.argtypes = (wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
     buf = ctypes.create_string_buffer(4096)
     returned = wintypes.DWORD(0)
-    return fn(str(directory), 0, buf, len(buf), ctypes.byref(returned)) == 0
+    hr = fn(str(directory), 0, buf, len(buf), ctypes.byref(returned)) & 0xFFFFFFFF
+    if hr == 0:
+        return True
+    if hr == _CF_NOT_UNDER_SYNC_ROOT:
+        return False
+    raise OSError(hr, "CfGetSyncRootInfoByPath")      # иной сбой — признак не проверен (T272-1)
 
 
 def _reg_values(hive, key, value):
+    """Строковое значение или None, если ключа или значения нет. Иная ошибка (доступ) — исключение (T272-1)."""
     import winreg
     try:
         with winreg.OpenKey(hive, key) as k:
             found, _ = winreg.QueryValueEx(k, value)
-    except OSError:
+    except FileNotFoundError:
         return None
     return found if isinstance(found, str) and found else None
 
 
 def _reg_subkeys(hive, key):
+    """Имена подключей; ключа нет — []. Иная ошибка открытия — исключение (T272-1)."""
     import winreg
     out = []
     try:
@@ -155,10 +176,10 @@ def _reg_subkeys(hive, key):
             while True:
                 try:
                     out.append(winreg.EnumKey(k, i))
-                except OSError:
+                except OSError:                     # ERROR_NO_MORE_ITEMS — конец перечня
                     break
                 i += 1
-    except OSError:
+    except FileNotFoundError:
         pass
     return out
 
@@ -167,7 +188,7 @@ def _sync_roots():
     """[(клиент, путь)] корней синхронизации из SyncRootManager; клиент — по имени ключа до первого «!»."""
     import winreg
     base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"
-    out = []
+    out, failed = [], False
     for name in _reg_subkeys(winreg.HKEY_LOCAL_MACHINE, base):
         provider = name.split("!")[0]
         try:
@@ -181,25 +202,39 @@ def _sync_roots():
                     j += 1
                     if isinstance(val, str) and val:
                         out.append((_client_name(provider, "облако"), val))
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError:
+            failed = True
+    if failed:
+        raise _Partial(out)
     return out
 
 
 def _client_folders():
     """[(клиент, путь)] известных папок клиентов: среда и реестр OneDrive, реестр Яндекс Диска, info.json Dropbox."""
     import winreg
-    out = []
+    out, failed = [], False
     for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
         if os.environ.get(var, "").strip():
             out.append(("OneDrive", os.environ[var].strip()))
     accounts = r"Software\Microsoft\OneDrive\Accounts"
-    for name in _reg_subkeys(winreg.HKEY_CURRENT_USER, accounts):
-        folder = _reg_values(winreg.HKEY_CURRENT_USER, accounts + "\\" + name, "UserFolder")
+    try:
+        names = _reg_subkeys(winreg.HKEY_CURRENT_USER, accounts)
+    except OSError:
+        names, failed = [], True
+    for name in names:
+        try:
+            folder = _reg_values(winreg.HKEY_CURRENT_USER, accounts + "\\" + name, "UserFolder")
+        except OSError:
+            folder, failed = None, True
         if folder:
             out.append(("OneDrive", folder))
     for key in (r"Software\Yandex\Yandex.Disk.2", r"Software\Yandex\Yandex.Disk"):
-        folder = _reg_values(winreg.HKEY_CURRENT_USER, key, "RootFolder")
+        try:
+            folder = _reg_values(winreg.HKEY_CURRENT_USER, key, "RootFolder")
+        except OSError:
+            folder, failed = None, True
         if folder:
             out.append(("Яндекс Диск", folder))
     # от домашней папки: в Claude Desktop из Microsoft Store %APPDATA% подменяется (см. paths.py); и по переменным —
@@ -213,12 +248,17 @@ def _client_folders():
         seen.add(_norm(base))
         try:
             info = json.loads((base / "Dropbox" / "info.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):                   # файл есть, но не прочитан — признак неполный (T272-1)
+            failed = True
             continue
         if isinstance(info, dict):
             for account in info.values():
                 if isinstance(account, dict) and isinstance(account.get("path"), str) and account["path"]:
                     out.append(("Dropbox", account["path"]))
+    if failed:
+        raise _Partial(out)
     return out
 
 
@@ -281,8 +321,8 @@ def _classify_windows(path):
     for source, basis in ((_sync_roots, "sync_root"), (_client_folders, "client_folder")):
         try:
             roots = source()
-        except OSError:
-            roots = []
+        except OSError as ex:
+            roots = list(getattr(ex, "found", []))          # _Partial: найденное до сбоя проверяется
             incomplete = True
         for client, root in roots:
             if _under(path, root):

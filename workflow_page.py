@@ -325,8 +325,14 @@ def make_server(port):
                     destination = str(body.get("destination", "")).strip()
                     if not destination or len(destination) > 300:
                         return self._send(400, {"error": "укажите путь к новому файлу резерва"})
-                    if u == "api/backup/check":     # БД-8а, T268-1: предупреждение об облаке — до создания копии
-                        return self._send(200, {"warning": core.backup_destination_warning(destination)})
+                    # БД-8а, T268-1, T272-2: предупреждение об облаке или сети — до создания копии, и проверка здесь,
+                    # а не только на странице: без признака согласия резерв в облако не создаётся
+                    check = core.backup_destination_check(destination)
+                    if u == "api/backup/check":
+                        return self._send(200, check)
+                    if check["warning"] and body.get("accept_warning") is not True:
+                        return self._send(409, {"error": "резерв не создан: место требует подтверждения человека",
+                                                **check})
                     return self._send(200, core.backup_store(destination))
                 if u == "api/abandon/prepare":
                     return self._send(200, core.workflow_abandon_snapshot(str(body.get("request_id", ""))))
