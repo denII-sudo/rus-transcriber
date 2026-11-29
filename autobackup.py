@@ -44,6 +44,10 @@ auto/suspect, ничего не удаляется, человек предуп�
 предупреждён (T266-13, T266b-1). Запись с датой из будущего (сбитые часы) не прячет изменения: копия
 снимается каждый новый рабочий день и называется днём снятия (T266-15).
 
+Подозрительная копия с тем же отпечатком и файлом базы, что у последней отложенной, второй раз не сохраняется
+(O-4): та же база день за днём не копится в suspect. Отложенные копии не удаляются и в предел не входят: предел для
+них — решение владельца.
+
 Чтение базы для решения и снимка — живым читателем (mode=ro, БД-2): основной файл и -wal не меняются (T266-14).
 
 Неудачи (3.1) — в auto/status.json (вид и время, без путей и содержимого); полоса экрана и self_check держат их до
@@ -787,7 +791,11 @@ def _finish(folder, plan, config, now, tz):
         after_restore = previous is not None and restored(previous, facts, plan.get("identity"),
                                                           _known_summaries(manifest))
         if previous is not None and suspicious(previous.get("summary", {}), facts, after_restore=after_restore):
-            _keep_suspect(folder, manifest, staged, entry)
+            last = manifest["suspect"][-1] if manifest["suspect"] else {}
+            if last.get("source_file") == entry["source_file"] and                     (last.get("summary") or {}).get("content") == facts["content"]:
+                storage._remove_unpublished(staged)    # O-4: та же подозрительная база — второй копии не нужно
+            else:
+                _keep_suspect(folder, manifest, staged, entry)
             _mark_checked(folder, today, success=False, now=now, keep_question=True)
             folder.record_failure("suspect", now)
             return {"state": "suspect"}

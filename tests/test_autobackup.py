@@ -551,6 +551,11 @@ class DailyTests(unittest.TestCase):
             result = self.launch(local(monday + timedelta(days=4), 9, 0))       # база та же, без изменений
         self.assertEqual(result["state"], "suspect")
         self.assertEqual(self.names(), before)
+        self.assertEqual(len(self.manifest()["suspect"]), 1, "O-4: та же база второй раз в suspect не копится")
+        self.assertEqual(len(list(self.folder.suspect_path.iterdir())), 1)
+        self.write(local(monday + timedelta(days=5), 8, 0))                   # база изменилась — новая отложенная
+        self.assertEqual(self.launch(local(monday + timedelta(days=5), 9, 0))["state"], "suspect")
+        self.assertEqual(len(self.manifest()["suspect"]), 2)
 
     def test_same_counts_and_time_with_other_data_is_not_a_restore(self):
         """T266b-3: другая база с теми же числами строк и временем последней записи, что у известной копии, но с
