@@ -92,6 +92,7 @@ class LegacyClipsHTTP(unittest.TestCase):
         temp.mkdir()
         cls.db_patch = mock.patch.object(paths, "STATE_DB", data / "state.sqlite3")
         cls.db_patch.start()
+        cls.addClassCleanup(cls.db_patch.stop)              # снимется и при сбое подготовки ниже
         jp = new_pack(root, manifest)
         env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp),
                    PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
@@ -112,7 +113,6 @@ class LegacyClipsHTTP(unittest.TestCase):
             time.sleep(0.1)
         cls.proc.terminate()
         cls.proc.wait(timeout=10)
-        cls.db_patch.stop()
         cls.tmp.cleanup()
         raise RuntimeError("тестовая страница не запустилась")
 
@@ -120,7 +120,6 @@ class LegacyClipsHTTP(unittest.TestCase):
     def tearDownClass(cls):
         cls.proc.terminate()
         cls.proc.wait(timeout=10)
-        cls.db_patch.stop()
         cls.tmp.cleanup()
 
     def get(self, path, headers=None):

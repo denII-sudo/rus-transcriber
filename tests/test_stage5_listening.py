@@ -97,27 +97,68 @@ class ListeningTests(unittest.TestCase):
         self.assertEqual(decisions, [])
         self.assertIn("source_conflict", report)
 
-    # Находка У-2а-2 (поведение в базе отличается от файлового режима, рабочий код здесь не правится): карточка места
-    # без слов («asr_problem», пусто, без «missed») собирается без word_ids; в базе «Применить» сверяет такое место
-    # по времени (`review_pack.answer_revision_conflicts`, `select_by_time`) и при пустом месте отказывает «слова
-    # изменились». Файловый режим вносил «здесь тишина». Тест остаётся как ожидание нужного поведения: как только
-    # отказ уберут, он пройдёт и `expectedFailure` придётся снять.
-    @unittest.expectedFailure
-    def test_card_answer_applies_and_can_be_reverted(self):
+    def _answer_option(self, option):
+        """Собрать карточку места, ответить вариантом `option`; -> manifest."""
         with patch.object(review_pack, "cut_clip", return_value=0):
             review_pack.build(self.jp, [{"id": "r1", "options": [{"label": "OK", "decision": {}}]}])
         man = review_pack.manifest(self.jp)
-        review_pack.add_answers(self.jp, [{"id": "r1", "version": man["version"], "option": 1, "played": True}],
+        review_pack.add_answers(self.jp, [{"id": "r1", "version": man["version"], "option": option, "played": True}],
                                 "local", trusted_actor="human")
+        return man
+
+    def test_silence_on_a_place_without_words_is_refused_today(self):
+        """U2A2-1 (находка У-2а-2; план — ops `research/2026-11-29-u2a2-silence-plan.md`): карточка места без слов
+        (`asr_problem`, пусто, без `missed`) собрана без word_ids; в базе «Применить» сверяет её по времени
+        (`review_pack.answer_revision_conflicts`, `select_by_time`), слов нет ни тогда, ни сейчас, но `None` читается
+        как «слова изменились». Файловый режим «тишину» вносил. Тест фиксирует нынешний отказ точно: исход, текст
+        причины и то, что в записи ничего не изменилось. Когда отказ уберут (U2A2-1), он станет красным — тогда его
+        заменяет `test_silence_on_a_place_without_words_applies_and_reverts`."""
+        man = self._answer_option(1)
+        self.assertNotIn("word_ids", man["items"][0])
+        before = (transcript.load(self.jp), review_pack.answers_state(self.jp).get("applied_answers"))
+        with patch.object(transcript, "_refresh_conspects", return_value=None):
+            report = core.apply_answers_files(self.jp, self.md)
+        self.assertEqual([r["id"] for r in report["revision_conflicts"]], ["r1"])
+        self.assertEqual(report["revision_conflicts"][0]["why"],
+                         "слова этого места изменились после того, как собрали карточку")
+        row = next(r for r in report["outcomes"] if r["id"] == "r1")
+        self.assertEqual(row["outcome"], "apply_conflict")
+        item = transcript.load(self.jp)["review"][0]
+        self.assertNotIn("listening", item)
+        self.assertNotEqual(item.get("status"), "resolved")
+        self.assertEqual(review_pack.answers_state(self.jp).get("applied_answers"), before[1])   # ничего не внесено
+        self.assertEqual(transcript.load(self.jp)["segments"], before[0]["segments"])
+
+    @unittest.skip("U2A2-1: в базе «Применить» отказывает «тишине» на месте без слов; снять вместе с исправлением "
+                   "review_pack.select_by_time (см. test_silence_on_a_place_without_words_is_refused_today)")
+    def test_silence_on_a_place_without_words_applies_and_reverts(self):
+        self._answer_option(1)
         with patch.object(transcript, "_refresh_conspects", return_value=None):
             core.apply_answers_files(self.jp, self.md)
             self.assertEqual(transcript.load(self.jp)["review"][0]["listening"]["result"], "silence")
-            stored = review_pack.answers_state(self.jp)
-            self.assertEqual(stored["application_events"][-1]["diagnostic_id"], "missed-0001")
-            self.assertEqual(stored["application_events"][-1]["action"], "applied")
-            review_pack.add_answers(self.jp, [{"id": "r1", "version": man["version"], "kind": "revert"}],
-                                    "local", trusted_actor="human")
+            self._check_applied_then_reverted()
+
+    def test_card_answer_applies_and_can_be_reverted(self):
+        """Применение и отмена ответа карточки интервала со словами: «слова верны» (вариант 0) вносится как
+        прослушанное «words», событие применения называет диагностику, отмена возвращает место открытым."""
+        self.data["segments"] = [{"speaker": "S", "start": 0.1, "end": 0.2, "text": "да",
+                                  "words": [{"w": "да", "s": 0.1, "e": 0.2}]}]
+        DB.put(self.jp, self.data)
+        man = self._answer_option(0)
+        self.assertEqual(man["items"][0]["options"][0]["decision"], {"listened": "words"})
+        with patch.object(transcript, "_refresh_conspects", return_value=None):
             core.apply_answers_files(self.jp, self.md)
+            self.assertEqual(transcript.load(self.jp)["review"][0]["listening"]["result"], "words")
+            self._check_applied_then_reverted()
+
+    def _check_applied_then_reverted(self):
+        man = review_pack.manifest(self.jp)
+        stored = review_pack.answers_state(self.jp)
+        self.assertEqual(stored["application_events"][-1]["diagnostic_id"], "missed-0001")
+        self.assertEqual(stored["application_events"][-1]["action"], "applied")
+        review_pack.add_answers(self.jp, [{"id": "r1", "version": man["version"], "kind": "revert"}],
+                                "local", trusted_actor="human")
+        core.apply_answers_files(self.jp, self.md)
         item = transcript.load(self.jp)["review"][0]
         self.assertEqual(item["status"], "open")
         self.assertNotIn("listening", item)

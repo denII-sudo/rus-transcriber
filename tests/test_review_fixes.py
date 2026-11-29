@@ -28,7 +28,9 @@ NAMES = ["Анна", "Борис"]
 
 
 def setUpModule():
-    """База модуля — одна, во временной папке: `Case` кладёт записи в неё (paths.STATE_DB подменён на время модуля)."""
+    """База модуля — одна на все тесты, во временной папке (`paths.STATE_DB` подменён до `tearDownModule`).
+    Записи тестов не пересекаются: у каждой `Case` своя папка с аудио, свой `recording_id` и пути. Отдельная база
+    на каждый `Case` проверена и отвергнута: модуль идёт 43 с вместо 17 с (создание базы на каждый из ~60 тестов)."""
     global _DB_PATCH
     _DB_PATCH = mock.patch.object(DB.paths, "STATE_DB", Path(_TMP) / "module-db.sqlite3")
     _DB_PATCH.start()
@@ -38,10 +40,17 @@ def tearDownModule():
     _DB_PATCH.stop()
 
 
+# Поля документа в базе, которые законно меняются при подготовке пакета и при «Применить»: счётчики версий и
+# состояние пакета карточек (ответы, события применения, снимки отмены, вопросы).
+VERSION_FIELDS = ("source_revision", "review_revision", "document_revision")
+PACK_STATE_FIELDS = ("answers", "applications", "conflicts", "question_version", "questions", "rejected", "undo")
+
+
 def body(data):
-    """Содержимое стенограммы без счётчиков версий и состояния пакета: в базе их меняют и подготовка теста, и
-    «Применить»; сравнивается то, что человек видит."""
-    return {k: data.get(k) for k in ("segments", "review", "edits", "speakers", "vocab_suggestions")}
+    """Весь документ записи без `VERSION_FIELDS` и `PACK_STATE_FIELDS`: сравнивается всё, что человек видит
+    (реплики, места, правки, словарь, говорящие, качество…), кроме перечисленного."""
+    skip = set(VERSION_FIELDS) | set(PACK_STATE_FIELDS)
+    return {k: v for k, v in data.items() if k not in skip}
 
 
 def W(text, t0, step=0.3, dur=0.25):
@@ -60,7 +69,7 @@ def item(rid, t1, t2, spk, text="", reasons=("asr",)):
 
 
 class Case:
-    """Стенограмма во временной папке + применение свободных ответов как в apply_free."""
+    """Запись в базе модуля (во временной папке) + применение свободных ответов как в apply_free."""
 
     def __init__(self, segments, review):
         self.d = Path(tempfile.mkdtemp(dir=_TMP))
@@ -632,12 +641,14 @@ class AnswerIntegrity(unittest.TestCase):
         DB.set_pack(c.json, {"version": "v1", "items": [dict(T.load(c.json)["review"][0], options=[])]})
         before_json, before_md = c.json.read_bytes(), c.md.read_bytes()
         state_before = P.answers_state(c.json)
+        doc_before = T.load(c.json)                                   # запись в базе, со счётчиками версий
         result = P.apply_free(c.json, c.md, {"r1": {"text": "Анна: и он у нас"}}, dry_run=True)
         self.assertEqual(result["successful_ids"], ["r1"])
         self.assertTrue(result["cards"][0]["was_now"])
         self.assertEqual(c.json.read_bytes(), before_json)
         self.assertEqual(c.md.read_bytes(), before_md)
-        self.assertEqual(P.answers_state(c.json), state_before)       # предпросмотр ничего не сохраняет
+        self.assertEqual(P.answers_state(c.json), state_before)       # предпросмотр ничего не сохраняет:
+        self.assertEqual(T.load(c.json), doc_before)                  # ни содержимое записи, ни ревизии в базе
 
     def _overlap_free_case(self, with_ids=True):
         import review_pack as P
@@ -789,10 +800,12 @@ class AnswerIntegrity(unittest.TestCase):
         altered["segments"][0]["words"][0]["word_id"] = altered["segments"][1]["words"][0]["word_id"]
         # В базе одинаковые ID слов невозможны: сохранение даёт дубликатам новые ID. Защита нужна для документа,
         # прочитанного с повторами (повреждённый файл рядом с аудио), поэтому он подставляется при чтении.
+        before = (T.load(c.json), P.answers_state(c.json), c.json.read_bytes(), c.md.read_bytes())
         with mock.patch.object(T, "load", return_value=altered):
             result = P.apply_free(c.json, c.md, {"r2": {"text": "новое"}}, dry_run=True)
         self.assertEqual(result["successful_ids"], [])
         self.assertTrue(result["left_to_human"])
+        self.assertEqual((T.load(c.json), P.answers_state(c.json), c.json.read_bytes(), c.md.read_bytes()), before)
 
     def test_moved_target_does_not_apply_to_old_time(self):
         c, P, original = self._overlap_free_case()

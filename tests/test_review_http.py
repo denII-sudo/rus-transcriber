@@ -1,5 +1,6 @@
 """HTTP-защита локальных карточек на синтетическом пакете, без моделей и реальных данных."""
 import atexit
+import copy
 import http.client
 import json
 import os
@@ -40,6 +41,7 @@ class ReviewHTTP(unittest.TestCase):
         # Запись и пакет карточек — в базе той папки данных, с которой стартует страница (У-2а-2).
         cls.db_patch = mock.patch.object(paths, "STATE_DB", data / "state.sqlite3")
         cls.db_patch.start()                                # на время класса: тест читает ту же базу, что страница
+        cls.addClassCleanup(cls.db_patch.stop)              # снимется и при сбое подготовки ниже
         cls.jp, cls.md, _ = DB.new_record(None, {
             "duration": "00:00:01", "speakers": ["Участник"],
             "segments": [{"speaker": "Участник", "label": "Участник", "start": 0.0, "end": 0.2,
@@ -80,7 +82,6 @@ class ReviewHTTP(unittest.TestCase):
             time.sleep(0.1)
         cls.proc.terminate()
         cls.proc.wait(timeout=10)
-        cls.db_patch.stop()
         cls.tmp.cleanup()
         raise RuntimeError("тестовая страница не запустилась")
 
@@ -88,7 +89,6 @@ class ReviewHTTP(unittest.TestCase):
     def tearDownClass(cls):
         cls.proc.terminate()
         cls.proc.wait(timeout=10)
-        cls.db_patch.stop()
         cls.tmp.cleanup()
 
     def request(self, path="", method="GET", body=None, headers=None, absolute=False):
@@ -320,7 +320,7 @@ class ReviewHTTP(unittest.TestCase):
         try:
             reviews = [{"id": rid, "t": 0.0, "t1": 0.0, "t2": 0.0, "speaker": "Участник",
                         "text": "да", "status": "open", "reasons": []} for rid in ("r1", "r2")]
-            doc = dict(saved_doc, review=reviews, edits=[])
+            doc = dict(copy.deepcopy(saved_doc), review=reviews, edits=[])
             doc["segments"][0]["words"][0]["word_id"] = "w1"
             DB.put(jp, doc)
             DB.set_pack(jp, {"version": "v1", "items": [

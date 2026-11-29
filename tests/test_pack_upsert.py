@@ -435,6 +435,7 @@ class ReviewPageTests(unittest.TestCase):
         # Запись и пакет — в базе той папки данных, с которой стартует страница (У-2а-2).
         cls.db_patch = mock.patch.object(settings.paths, "STATE_DB", data / "state.sqlite3")
         cls.db_patch.start()
+        cls.addClassCleanup(cls.db_patch.stop)              # снимется и при сбое подготовки ниже
         review = [{"id": "r1", "t": 0.0, "t1": 0.0, "t2": 0.0, "speaker": None, "text": "да", "status": "open",
                    "reasons": ["asr"]},
                   {"id": "r2", "t": 1.0, "t1": 1.0, "t2": 1.0, "speaker": None, "text": "нет", "status": "open",
@@ -477,7 +478,6 @@ class ReviewPageTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.proc.terminate()
         cls.proc.wait(timeout=10)
-        cls.db_patch.stop()
         cls.tmp.cleanup()
 
     def request(self, path, method="GET", body=None, ctype="application/json"):
