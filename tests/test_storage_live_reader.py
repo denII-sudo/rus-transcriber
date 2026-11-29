@@ -270,6 +270,27 @@ class LiveReaderExperiments(unittest.TestCase):
         finally:
             reader.close()
 
+    def test_immutable_snapshot_touches_nothing_and_says_journal_ignored(self):
+        """open_immutable_snapshot (источник Лаборатории): ни на закрытой базе, ни при открытом писателе рядом ничего
+        не создаётся и не меняется; непустой -wal не читается, и это сказано признаком journal_ignored."""
+        store = storage.open_immutable_snapshot(self.path)
+        try:
+            self.assertEqual((users(store), store.journal_ignored), (1, False))
+            self.assertEqual(store.db.execute("PRAGMA query_only").fetchone()[0], 1)
+        finally:
+            store.close()
+        self.assertEqual(names(self.base), ["state.sqlite3"])
+        writer = add_users(self.path, 3, keep_open=True)
+        self.addCleanup(writer.close)
+        before = digest_set(self.base)
+        self.assertIn("state.sqlite3-shm", before)
+        store = storage.open_immutable_snapshot(self.path)
+        try:
+            self.assertEqual((users(store), store.journal_ignored), (1, True))     # журнал не учтён — и это сказано
+        finally:
+            store.close()
+        self.assertEqual(digest_set(self.base), before)                          # -wal и -shm не тронуты
+
     def test_snapshot_reader_leaves_no_traces(self):
         store = storage.open_snapshot_readonly(self.path)
         try:

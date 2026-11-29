@@ -790,6 +790,30 @@ def open_snapshot_readonly(path):
     return open_store_readonly(path, snapshot=True)
 
 
+def open_immutable_snapshot(path):
+    """Открыть базу только неизменяемой (immutable=1), что бы ни лежало рядом: ни -wal, ни -shm не создаются, не
+    меняются и не переносятся, основной файл не меняется. Для источника, который нельзя трогать даже служебными
+    файлами (копия базы в песочницу Лаборатории): open_snapshot_readonly при -wal/-shm рядом открывает обычным
+    mode=ro, а оно меняет или создаёт -shm.
+
+    Цена: содержимое -wal не читается. У возвращённого Store признак journal_ignored — True, если непустой -wal
+    был рядом до открытия или после проверки схемы: тогда подтверждённое в журнале не учтено, и чтение могло быть
+    несогласованным (вызывающий проверяет копию или берёт другой путь). Схема проверяется штатно; запись запрещена
+    (query_only)."""
+    resolved = check_local_path(path).resolve()
+    wal = Path(str(resolved) + "-wal")
+
+    def journal():
+        try:
+            return wal.stat().st_size > 0
+        except FileNotFoundError:
+            return False
+    before = journal()
+    store = _readonly_store(_connect(resolved, "ro&immutable=1"))
+    store.journal_ignored = before or journal()
+    return store
+
+
 def _readonly_store(db):
     try:
         _check_schema(db)
