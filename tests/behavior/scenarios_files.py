@@ -121,8 +121,13 @@ def _conspect_view(g, world, recording):
     """Свёртка, как её видит человек: разделы с цитатами, учёт цитат, найденные и ненайденные, файл `.md`."""
     payload, md = world.conspect_files(recording)
     g.line(f"ревизия свёртки: {world.revision(recording)}; цитат без проверки: {payload['unlinked_count']}")
+    current = world.store.get_current(recording)["transcript"]["payload"]
+    by_id = {w["word_id"]: w["w"] for seg in current["segments"] for w in seg["words"] if w.get("word_id")}
     for n, section in enumerate(payload["evidence"], 1):
-        g.line(f"раздел {n} (опора: {len(section['evidence'])} слов): {section['text']}")
+        # опора раздела — сами слова стенограммы по ID (связка «свёртка → стенограмма»), а не их число
+        support = " ".join(by_id.get(i, "<нет в стенограмме>") for i in section["evidence"])
+        g.line(f"раздел {n}: {section['text']}")
+        g.line(f"   опора ({len(section['evidence'])} слов): {support}")
     for qid in sorted(payload["quotes"]):
         q = payload["quotes"][qid]
         g.line(f"цитата {qid} найдена: «{q['author']}» — {q.get('base_speaker')}")
@@ -174,6 +179,7 @@ def s15(ctx):
     import json
     import test_ch0a_sections_rules as ch0
     import test_quote_repair as Q
+    import llm_provider
     import workflow
     import model_tasks
     import ch0_samples as samples
@@ -187,11 +193,18 @@ def s15(ctx):
         request, recording = world.ready()
         problem = workflow.quote_repair_problem(world.store, workflow.get(world.store, request))
         g.line(f"3 ненайденных из 5: {problem or 'исправление доступно'}")
-        try:
-            workflow.repair_quotes(world.store, request, via="mcp", allow_cloud_model=False)
-            g.line("без согласия: вызов не отказал")
-        except Exception as ex:                                                  # CoreError/ValueError: текст важен
-            g.line(f"без согласия человека: отказ — {ex}")
+        # клиент облака — заглушка, которая роняет сценарий при создании: сломанная защита даёт красный тест, не сеть
+        cloud = mock.Mock(side_effect=AssertionError("облако вызвано без согласия человека"))
+        with mock.patch.object(llm_provider, "OpenCodeTextClient", cloud):
+            try:
+                workflow.repair_quotes(world.store, request, via="mcp", allow_cloud_model=False)
+                g.line("без согласия: вызов не отказал")
+            except AssertionError:
+                raise
+            except Exception as ex:                                              # CoreError/ValueError: текст важен
+                g.line(f"без согласия человека: отказ — {ex}")
+        assert not cloud.called, "облако вызвано без согласия человека"
+        g.line("клиент облака создан: нет")
         g.line(f"запусков исправления записано: {len(world.runs(request))}")
     finally:
         world.doCleanups()
