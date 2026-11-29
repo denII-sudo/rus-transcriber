@@ -157,7 +157,7 @@ PLAN_WAITING = ("saved", "pending_new", "revert_pending", "skipped")
 # T257-2: ответ не вписался прошлым «Применить», но следующее «Применить» попробует снова (он в decisions или
 # free_answers) — в списке он тоже нужен; отрицание и подсказка стенограмму не меняют и строки не получают
 PLAN_RETRY = ("blocked_preflight", "apply_conflict", "source_conflict", "not_found", "not_applied",
-              "listen_mismatch", "pause_refused", "undo_conflict")
+              "listen_mismatch", "pause_refused", "undo_conflict", "not_heard")
 CONTEXT_WORDS = 3
 
 
@@ -177,6 +177,12 @@ def _context(data, item, center):
 
 
 def _words(data, place):
+    """Слова места текстом; у пропуска — слова паузы (transcript.place_words), а не word_ids пакета."""
+    import transcript as T
+    if T.is_gap_place(place or {}):
+        found = T.place_words(data, place)
+        by_id = {w.get("word_id"): w for seg in data.get("segments") or [] for w in seg.get("words") or []}
+        return " ".join(by_id[i].get("w", "") for i in (found[0] if found else []) if i in by_id)
     return " ".join(w.get("w", "") for w in P._place_words(data, place))
 
 
@@ -217,6 +223,7 @@ def apply_plan(json_path, markdown):
     refused.update({aid: P.OUTCOME_REASONS["not_heard"] for aid in drep.get("not_heard") or []})
     refused.update({u.get("id"): u.get("why") or P.OUTCOME_REASONS["undo_conflict"]
                     for u in drep.get("undo_conflicts") or [] if u.get("id")})
+    retry |= set(refused)                   # T257c-1: повторный отказ — в списке с причиной, а не пропадает
 
     def listed(aid):
         state = (states.get(aid) or {}).get("state")
@@ -285,6 +292,9 @@ def apply_plan(json_path, markdown):
                 continue
             one = (dry.get("cards") or [{}])[0]
             was_now = one.get("was_now") or ""
+            if not was_now and aid in (dry.get("confirm_as_is") or []):
+                # T257c-2: ответ совпал со словами места — они остаются, место закрывается «как есть»
+                was_now = f"{_words(data, place)} → {_words(view, spot)}"
             center = was_now.split(" → ", 1)[1] if " → " in was_now else free[aid].get("text", "")
             rows.append({**row, "group": "change", "was_now": was_now, "warnings": one.get("warnings") or [],
                          "context": _context(view, spot, center)})

@@ -2004,7 +2004,12 @@ def _apply_free_locked(json_path, md_path, free, dry_run=False):
                "relabel": 0, "replace": 0, "insert": 0}
     items = {r["id"]: r for r in data.get("review") or []}
     confirmed, confirm_refusals = [], {}
-    if not dry_run:
+    if dry_run:
+        # T257c-2: ответ совпал со словами паузы — «Применить» закроет открытое место тем же путём, что «как есть»;
+        # без записи этот шаг не выполняется, отказ вложенного «как есть» не предсказывается
+        confirmed = [r["id"] for r in reports if r.get("confirm_as_is") and r["id"] not in blocked
+                     and r["id"] in items and T.place_unresolved(items[r["id"]])]
+    else:
         # ответ совпал со словами, уже стоящими в паузе: открытое место закрывается тем же путём, что «как есть»
         now_places = {r["id"]: r for r in T.load(json_path).get("review") or []}
         still_open = {rid for rid, r in now_places.items() if T.place_unresolved(r)}
@@ -2056,6 +2061,7 @@ def _apply_free_locked(json_path, md_path, free, dry_run=False):
                        **({"warnings": r["warnings"], "warnings_done": r.get("warnings_done") or r["warnings"]}
                           if r.get("warnings") else {})} for r in reports],
             "closed_via": closed, "conflicts": conflicts, "left_to_human": human, "hints": sorted(hint_ids),
+            **({"confirm_as_is": confirmed} if dry_run else {}),
             "successful_ids": [r["id"] for r in reports if (r["id"] in rep["cards"] or r["id"] in confirmed)
                                and r["id"] not in rep["failed"] and r["id"] not in conflict_ids
                                and not r.get("human")

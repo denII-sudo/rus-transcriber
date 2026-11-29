@@ -1031,7 +1031,8 @@ audio{width:100%;height:36px}
   async function refreshPlanNow() {
     if (!LOCAL || !api || !api.plan) return true;
     clearTimeout(planTimer);
-    try { answers = await api.load(); } catch (e) { $("plan-list").hidden = true; return false; }
+    // T257c-3: сбой чтения ответов — номер растёт, поздний ответ прежнего запроса списка отбрасывается
+    try { answers = await api.load(); } catch (e) { planSeq++; $("plan-list").hidden = true; return false; }
     return await showPlan();
   }
   async function showPlan() {
@@ -1075,7 +1076,7 @@ audio{width:100%;height:36px}
     // T257b-2: список не посчитался — подтверждение говорит, что списка нет
     const planned = typeof refreshPlanNow === "function" ? await refreshPlanNow() : true;
     if (!confirm((planned ? "Применить" : "Не удалось посчитать, что изменится: списка перед «Применить» нет. Всё равно применить") +
-                 " сохранённые ответы к стенограмме? Ответ, который внести не получится, останется на карточке с причиной и следующим шагом.")) return;
+                 " сохранённые ответы к стенограмме? Ответ, который внести не получится, останется на карточке с причиной и следующим шагом; если слова места изменились, карточка обновится, ответ перейдёт в её историю — ответьте на неё заново.")) return;
     const box = $("apply-report"); box.hidden = false; box.textContent = "Применяю…"; $("apply").disabled = true;
     try { const rep = await api.apply(); const lines = reportLines(rep, man.items);
       box.style.whiteSpace = "pre-line";

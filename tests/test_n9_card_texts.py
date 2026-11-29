@@ -492,6 +492,56 @@ class T257bPageTests(unittest.TestCase):
                         CARDS.index("if (!confirm((planned ?", apply_at))
         self.assertIn("Не удалось посчитать, что изменится: списка перед «Применить» нет.", CARDS)
 
+    def test_old_plan_is_dropped_after_failed_answers_reload(self):
+        """T257c-3: старый запрос списка идёт; перед «Применить» ответы не прочитались — поздний старый список не
+        показывается."""
+        self.run_js(r'''
+          let release;
+          api = {plan: () => new Promise(r => { release = r; }), load: async () => { throw Error("сеть"); }};
+          const old = showPlan();
+          if (await refreshPlanNow() !== false) throw Error("сбой чтения не замечен");
+          release({rows: [{id: "r1", group: "keep", kind: "kept"}]});
+          if (await old !== false) throw Error("старый список принят");
+          if (!box.hidden) throw Error("старый список показан");
+        ''')
+
+    def test_confirm_names_card_refresh(self):
+        """T257c-4: подтверждение говорит, что при изменившихся словах места ответ уходит в историю обновлённой
+        карточки."""
+        apply_at = CARDS.index('$("apply").onclick')
+        confirm = CARDS[CARDS.index("if (!confirm((planned ?", apply_at):CARDS.index(")) return;", apply_at)]
+        self.assertIn("если слова места изменились, карточка обновится, ответ перейдёт в её историю — ответьте на неё "
+                      "заново", confirm)
+
+
+class T257cPlanTests(six.Case):
+    def test_listen_button_after_not_heard_is_in_plan(self):
+        """T257c-1: после отказа not_heard повторное «Применить» пробует тот же ответ — список его показывает:
+        пока место не прослушано — «Не впишется» с причиной, после прослушивания — «Изменится»."""
+        with files("sqlite") as (jp, md, version):
+            item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1")
+            self.save(jp, version, option=[o["label"] for o in item["options"]].index(six.SILENCE), played=False)
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "not_heard")
+            row = plan_rows(jp, md).get("r1") or {}
+            self.assertEqual((row.get("group"), row.get("why")), ("blocked", review_pack.OUTCOME_REASONS["not_heard"]))
+            review_pack.add_interaction_event(jp, "r1", version, "place_heard", "sessionABCD1234")
+            self.assertEqual((plan_rows(jp, md).get("r1") or {}).get("group"), "change")
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "applied")
+
+    def test_replacement_matching_restored_words_closes_place(self):
+        """T257c-2: «слова верны» внесено; свой ответ «Анна: ага» совпал со словами паузы — «Применить» закроет
+        место «как есть», и список показывает «Изменится», а не «Не впишется»."""
+        with files("sqlite", six.result(inside=True)) as (jp, md, version):
+            self.save(jp, version, option=0)
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "applied")
+            self.save(jp, version, text="Анна: ага")
+            self.assertEqual(review_pack.decisions(jp)[1]["replace"], ["r1"])
+            row = plan_rows(jp, md)["r1"]
+            self.assertEqual((row["group"], row["was_now"]), ("change", "ага → ага"))
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "applied")
+            self.assertEqual(self.texts(jp).count("ага"), 1)
+            self.assertFalse(transcript.place_unresolved(self.place_of(jp, "r1")))
+
 
 if __name__ == "__main__":
     unittest.main()
