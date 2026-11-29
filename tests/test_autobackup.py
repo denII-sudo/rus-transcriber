@@ -146,6 +146,87 @@ class RotationTests(unittest.TestCase):
         with self.assertRaises(autobackup.ManifestError):
             copies.folder.delete_copy(entry["name"], entry["size"], "0" * 64)
         self.assertTrue((copies.folder.path / entry["name"]).exists())
+        # T266-18: ссылка под именем копии — отказ, сам файл и цель ссылки целы
+        target = copies.base / "outside.sqlite3"
+        target.write_bytes(b"x" * entry["size"])
+        link = copies.folder.path / "state-2031-01-01.sqlite3"
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError):
+            link = None                                    # Windows без права на ссылки: проверка отметки ниже
+        if link is not None:
+            with self.assertRaises(autobackup.ManifestError):
+                copies.folder.delete_copy(link.name, entry["size"], autobackup._sha256(target))
+            self.assertTrue(link.is_symlink() and target.exists())
+        with mock.patch.object(autobackup, "_is_link", side_effect=lambda p: Path(p).name == entry["name"]), \
+                self.assertRaises(autobackup.ManifestError):
+            copies.folder.delete_copy(entry["name"], entry["size"], entry["sha256"])     # reparse point — отказ
+        self.assertTrue((copies.folder.path / entry["name"]).exists())
+
+    def test_changed_copy_is_set_aside_before_any_deletion(self):
+        """T266-2: защищённая копия испорчена без смены размера — до удаления исправной она отложена, ничего не
+        удалено; следующее прореживание идёт по исправным."""
+        copies = FakeCopies(self)
+        for number in range(1, 10):
+            copies.step(number, 9 * copies.size)
+        oldest = copies.folder.path / copies.manifest["copies"][0]["name"]
+        body = bytearray(oldest.read_bytes())
+        body[100:110] = b"\x00" * 10
+        oldest.write_bytes(bytes(body))
+        with self.assertRaises(autobackup.Failure) as failed:
+            copies.step(10, 9 * copies.size)
+        self.assertEqual(failed.exception.kind, "changed")
+        self.assertEqual([e["step"] for e in copies.manifest["copies"]], list(range(2, 11)), "ничего не удалено")
+        self.assertEqual(len(copies.manifest["suspect"]), 1)
+        self.assertEqual(copies.manifest["suspect"][0]["reason"], "changed")
+        self.assertTrue((copies.folder.suspect_path / copies.manifest["suspect"][0]["name"]).is_file())
+        copies.step(11, 9 * copies.size)
+        self.assertEqual(len(copies.manifest["copies"]), 9)
+        self.assertEqual(copies.manifest["copies"][0]["step"], 2)
+
+    def test_crash_between_deletion_and_manifest_is_completed(self):
+        """T266-1: сбой после удаления вытесняемой, до записи описи — следующий запуск доводит, резервы идут."""
+        copies = FakeCopies(self)
+        for number in range(1, 10):
+            copies.step(number, 9 * copies.size)
+
+        class Crash(BaseException):
+            pass
+        real = autobackup.Folder.delete_copy
+
+        def delete_then_crash(folder, *args):
+            real(folder, *args)
+            raise Crash
+        with mock.patch.object(autobackup.Folder, "delete_copy", delete_then_crash), self.assertRaises(Crash):
+            copies.step(10, 9 * copies.size)
+        manifest = copies.folder.load_manifest()                        # опись с диска, как при новом запуске
+        autobackup.recover(copies.folder, manifest)
+        self.assertEqual([e["step"] for e in manifest["copies"]], [1, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertFalse(any("deleting" in e for e in manifest["copies"]))
+
+    def test_crash_before_deletion_keeps_the_copy_and_the_pass(self):
+        copies = FakeCopies(self)
+        for number in range(1, 10):
+            copies.step(number, 9 * copies.size)
+        pointer = copies.manifest["thin_pointer"]
+
+        class Crash(BaseException):
+            pass
+        with mock.patch.object(autobackup.Folder, "delete_copy", side_effect=Crash), self.assertRaises(Crash):
+            copies.step(10, 9 * copies.size)
+        manifest = copies.folder.load_manifest()
+        autobackup.recover(copies.folder, manifest)
+        self.assertEqual(len(manifest["copies"]), 10, "копия на месте")
+        self.assertEqual(manifest["thin_pointer"], pointer, "проход — как до удаления")
+        self.assertFalse(any("deleting" in e for e in manifest["copies"]))
+
+    def test_last_copy_without_damaged_edits_is_protected(self):
+        """T266-13: в базе появились повреждённые правки — последняя копия без них не вытесняется."""
+        copies = [{"name": f"c{i}"} for i in range(8)]
+        for entry in copies[4:]:
+            entry["damaged_copies"] = 1
+        self.assertIn(3, autobackup._protected(copies))
+        self.assertEqual(autobackup._protected([{"name": f"c{i}"} for i in range(8)]), {0, 5, 6, 7})
 
 
 class DailyTests(unittest.TestCase):
@@ -325,29 +406,120 @@ class DailyTests(unittest.TestCase):
             result = self.launch(local(monday + timedelta(days=1), 9, 0))
         self.assertEqual(result["state"], "suspect")
 
+    def restore(self, source, installation="10000000-0000-4000-8000-000000000002"):
+        """Восстановление, как rebind_restored_copy: копия под именем базы, замок снят, новая активная установка."""
+        restored = self.base / "restored.sqlite3"
+        shutil.copyfile(source, restored)
+        store = storage.open_store(restored)
+        try:
+            user = store.db.execute("SELECT current_user_id FROM installations").fetchone()[0]
+            store.db.execute("UPDATE installations SET active=0")
+            store.db.execute("INSERT INTO installations VALUES (?, ?, 1)", (installation, user))
+            store.db.execute("UPDATE restore_guard SET locked=0 WHERE id=1")
+        finally:
+            store.close()
+        os.replace(restored, self.main)
+
     def test_restored_base_is_not_suspect(self):
-        """T266-9: восстановление — другой файл под тем же именем и другой набор установок: уменьшение законно."""
+        """T266-9: восстановили автоматическую копию (данных меньше, чем в самой свежей) — уменьшение законно."""
         monday = date(2030, 3, 4)
         with self.counted_users():
             self.write(local(monday, 10, 0))
-            self.write(local(monday, 11, 0))
             self.launch(local(monday, 12, 0))
-            restored = self.base / "restored.sqlite3"
-            shutil.copyfile(self.main, restored)
-            store = storage.open_store(restored)
-            try:
-                user = store.db.execute("SELECT current_user_id FROM installations").fetchone()[0]
-                store.db.execute("DELETE FROM local_users WHERE display_name='u2'")
-                store.db.execute("UPDATE installations SET active=0")
-                store.db.execute("INSERT INTO installations VALUES (?, ?, 1)",
-                                 ("10000000-0000-4000-8000-000000000002", user))
-            finally:
-                store.close()
-            os.replace(restored, self.main)
-            self.write(local(monday + timedelta(days=1), 8, 0))
-            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+            self.write(local(monday + timedelta(days=1), 10, 0))
+            self.launch(local(monday + timedelta(days=1), 12, 0))
+            self.restore(self.folder.path / "state-2030-03-04.sqlite3")
+            result = self.launch(local(monday + timedelta(days=2), 9, 0))
         self.assertEqual(result["state"], "added")
         self.assertFalse(self.manifest()["suspect"])
+
+    def test_foreign_base_with_lost_rows_is_suspect(self):
+        """T266-9: другой файл и новая установка, но данные не совпадают ни с одной копией (строки потеряны) —
+        не восстановление: копия подозрительная, ничего не удалено."""
+        monday = date(2030, 3, 4)
+        with self.counted_users():
+            for day in range(3):
+                self.write(local(monday + timedelta(days=day), 10, 0))
+                self.launch(local(monday + timedelta(days=day), 12, 0))
+            before = self.names()
+            other = self.base / "other.sqlite3"
+            shutil.copyfile(self.main, other)
+            store = storage.open_store(other)
+            try:
+                store.db.execute("DELETE FROM local_users WHERE display_name IN ('u1', 'u2', 'u3')")
+            finally:
+                store.close()
+            self.restore(other, "10000000-0000-4000-8000-000000000009")
+            self.write(local(monday + timedelta(days=3), 8, 0))
+            result = self.launch(local(monday + timedelta(days=3), 9, 0))
+        self.assertEqual(result["state"], "suspect")
+        self.assertEqual(self.names(), before)
+
+    def test_daily_step_does_not_write_into_the_base(self):
+        """T266-14: база с непустым -wal без соединений (после обрыва) — шаг запуска журнал не вносит: основной файл
+        и -wal побайтно прежние."""
+        import sqlite3
+        source = self.base / "src.sqlite3"
+        storage.initialize(source, initial_display_name="Тест").close()
+        db = sqlite3.connect(source)
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        stamp = "2030-03-04T07:00:00+00:00"
+        db.execute("INSERT INTO local_users VALUES ('00000000-0000-4000-8000-000000000099', 'w', ?, ?)",
+                   (stamp, stamp))
+        db.commit()
+        os.remove(self.main)
+        shutil.copyfile(source, self.main)
+        shutil.copyfile(str(source) + "-wal", str(self.main) + "-wal")
+        db.close()
+        wal = Path(str(self.main) + "-wal")
+        main_before, wal_before = self.main.read_bytes(), wal.read_bytes()
+        self.assertGreater(len(wal_before), 0)
+        self.assertEqual(self.launch(local(date(2030, 3, 4), 12, 0))["state"], "added")
+        self.assertEqual(self.main.read_bytes(), main_before)
+        self.assertEqual(wal.read_bytes(), wal_before)
+        copy = storage.open_snapshot_readonly(self.folder.path / "state-2030-03-04.sqlite3")
+        try:
+            self.assertEqual(copy.db.execute("SELECT count(*) FROM local_users WHERE display_name='w'").fetchone()[0],
+                             1, "запись из -wal — в копии")
+        finally:
+            copy.close()
+
+    def test_future_time_does_not_hide_changes(self):
+        """T266-15: запись с датой из будущего — копии каждый рабочий день по дню снятия, человек предупреждён."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday + timedelta(days=30), 10, 0))          # часы были сбиты вперёд
+        self.assertEqual(self.launch(local(monday, 12, 0))["state"], "added")
+        self.assertEqual(self.names(), ["state-2030-03-04.sqlite3"])
+        self.write(local(monday, 13, 0))                                 # изменение «раньше» максимума
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 9, 0))["state"], "added")
+        self.assertEqual(self.names(), ["state-2030-03-04.sqlite3", "state-2030-03-05.sqlite3"])
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("из будущего" in line for line in lines), lines)
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 15, 0))["state"], "done_today")
+
+    def test_no_copy_at_all_is_reported(self):
+        """T266-16: база менялась, а копий нет ни одной (каждый запуск — «busy») — самопроверка говорит об этом."""
+        monday = date(2030, 3, 4)
+        busy = {"ok": None, "reason": "busy", "messages": [], "seconds": 0.0}
+        with mock.patch.object(dbguard, "quick_check", return_value=busy):
+            for day in range(0, 9, 3):
+                self.write(local(monday + timedelta(days=day), 10, 0))
+                self.assertEqual(self.launch(local(monday + timedelta(days=day), 12, 0))["state"], "busy")
+        report = autobackup.self_check_report(now=local(monday + timedelta(days=10), 12, 0), tz=TZ)
+        self.assertTrue(any("нет ни одного" in line for line in report["lines"]), report["lines"])
+        fresh = autobackup.self_check_report(now=local(monday + timedelta(days=6), 12, 0), tz=TZ)
+        self.assertFalse(any("нет ни одного" in line for line in fresh["lines"]), "запись сегодня — ещё не повод")
+
+    def test_failure_that_cannot_be_recorded_goes_to_the_log(self):
+        """T266-3: состояние не записалось (диск полон) — неудача видна хотя бы в журнале."""
+        import contextlib
+        import io
+        self.folder.prepare()
+        err = io.StringIO()
+        with mock.patch.object(autobackup.Folder, "save_status", side_effect=OSError(28, "no space")), \
+                contextlib.redirect_stderr(err):
+            self.folder.record_failure("publish")
+        self.assertIn("publish", err.getvalue())
 
     def test_unchanged_keeps_question_and_failure(self):
         """T266-11 и T264-6: запуск без изменений не снимает вопрос о пределе и прежнюю неудачу."""
@@ -453,7 +625,8 @@ class DailyTests(unittest.TestCase):
                     "thin_pointer": 1, "thin_done": True}
         deleted = []
         folder = mock.Mock(delete_copy=lambda name, size, sha: deleted.append(name))
-        self.assertEqual(autobackup.rotate(folder, manifest, 10 ** 9), {"kind": "count"})
+        with mock.patch.object(autobackup, "_set_aside_changed", return_value=False):    # файлов нет: без сверки
+            self.assertEqual(autobackup.rotate(folder, manifest, 10 ** 9), {"kind": "count"})
         self.assertEqual(len(deleted), 1)
         view = autobackup._question_view({"kind": "count"}, manifest, self.config)
         self.folder.prepare()
