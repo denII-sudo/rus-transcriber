@@ -211,6 +211,15 @@ class MoveDataPowerShellGuardTests(unittest.TestCase):
         return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               env=self.env, cwd=str(self.tmp), timeout=120)
 
+    def run_script_utf8(self, *extra):
+        """Как run_script, но консоль 5.1 переведена в UTF-8: причину отказа можно проверить по русскому тексту."""
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        command = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; & " + quote(self.script)
+                   + " -Src " + quote(self.src) + " -Dest " + quote(self.dest) + "".join(" " + e for e in extra))
+        return subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                               "-Command", command], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=self.env, cwd=str(self.tmp), timeout=120)
+
     def tree(self):
         return sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*")
                       if "home" not in p.relative_to(self.tmp).parts)
@@ -291,6 +300,33 @@ class MoveDataPowerShellGuardTests(unittest.TestCase):
         self.assertEqual(self.tree(), before)
         self.assertFalse((self.src / "inside").exists())
         self.assertFalse((self.src / "note.txt.moved").exists())
+        # T274b-4: отказ именно из-за вложенности через ссылку, а не из-за другой ошибки
+        result = self.run_script_utf8("-DryRun")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("вложены друг в друга", result.stdout + result.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_destination_behind_a_link_with_unavailable_target_is_refused_with_reason(self):
+        """T274b-4: junction в пути назначения ведёт в несуществующую папку — отказ с её именем, а не «обычный путь»."""
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        gone = self.tmp / "gone"
+        gone.mkdir()
+        link = self.tmp / "broken-link"
+        if not make_folder_link(link, gone):
+            self.skipTest("ссылку или junction создать не удалось")
+        self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))     # сама ссылка, до уборки папки
+        gone.rmdir()                                      # цель исчезла: Test-Path по ссылке даёт «нет такого пути»
+        self.dest = link / "inside"
+        before = self.tree()
+        for extra in ((), ("-DryRun",)):
+            result = self.run_script_utf8(*extra)
+            out = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, extra)
+            self.assertIn("недоступный путь", out, extra)
+            self.assertIn("broken-link", out, extra)
+            self.assertEqual(self.tree(), before)
+        self.assertFalse(gone.exists())
+        self.assertEqual((self.src / "note.txt").read_text(encoding="utf-8"), "x")
 
     def test_database_header_and_destination_are_checked(self):
         con = sqlite3.connect(self.src / "copy.bin")

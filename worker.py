@@ -13,6 +13,7 @@ worker берёт его из базы сам, как программа в мо
 Нужна переменная окружения HF_TOKEN и ffmpeg в PATH.
 """
 import argparse
+import contextlib
 import json
 import math
 import re
@@ -1466,8 +1467,11 @@ class _ProfileBackupFailed(Exception):
     """Резерв профиля перед автозаписью не сохранён; профиль не записывается."""
 
 
-def prepare_group_voice_profile(group, src, embedder, names, quality, enroll=True):
-    """Подготовить профиль и безопасно выполнить разрешённое автоматическое пополнение."""
+def prepare_group_voice_profile(group, src, embedder, names, quality, enroll=True, write_guard=None):
+    """Подготовить профиль и безопасно выполнить разрешённое автоматическое пополнение.
+
+    `write_guard` — фабрика контекста, внутри которого пишется профиль (резерв и файл): проверка, что запрос
+    процесса ещё ждёт этот запуск (T274b-1). Отказ внутри неё прерывает пополнение до записи."""
     import voices
     ppath = voices.profile_path(group)
     with settings.group_voice_lock(group):
@@ -1495,13 +1499,14 @@ def prepare_group_voice_profile(group, src, embedder, names, quality, enroll=Tru
                                     stop_when=lambda: voices.profile_sufficiency(prof, names)["sufficient"])
 
             def save():
-                # при работе с базой (решение владельца 25.11.2026) — резерв перед автозаписью; не вышел — не пишем
-                if sqlite_mode:
-                    try:
-                        voices.backup_profile(ppath)
-                    except OSError as ex:
-                        raise _ProfileBackupFailed(str(ex)) from ex
-                voices.save_profile(ppath, prof)
+                with (write_guard() if write_guard else contextlib.nullcontext()):
+                    # при работе с базой (решение владельца 25.11.2026) — резерв перед автозаписью; не вышел — не пишем
+                    if sqlite_mode:
+                        try:
+                            voices.backup_profile(ppath)
+                        except OSError as ex:
+                            raise _ProfileBackupFailed(str(ex)) from ex
+                    voices.save_profile(ppath, prof)
 
             try:
                 learned, quality["voice_auto_learn"] = voices.auto_learn_group(prof, group, names, run_learn, save)
@@ -1808,7 +1813,8 @@ def main():
                 else:
                     group = vgroup or "default"
                     ppath, prof, learned = prepare_group_voice_profile(
-                        group, src, emb, all_names, quality, enroll=not getattr(a, "no_enroll", False))
+                        group, src, emb, all_names, quality, enroll=not getattr(a, "no_enroll", False),
+                        write_guard=lambda: _workflow_write_guard(st, sqlite_target, src))
                 quality["learned_from"] = learned     # уже записанное на диск: фиксируем, даже если ниже будет сбой
                 st.set(stage="голоса: проверка реплик", progress=33)
                 work = [dict(t) for t in turns]       # рабочие копии: turns меняются только при применении
@@ -1871,6 +1877,8 @@ def main():
                 turns, label_name, label_of, refs, voice_ctx = work, new_label_name, new_label_of, new_refs, new_ctx
                 quality["speaker_fixes"].extend(new_fixes)
                 quality.update(report)
+            except _WorkflowRefused:
+                raise                                  # запрос заменён или отменён: дальше worker не идёт
             except Exception as ex:
                 quality["voices_error"] = f"{type(ex).__name__}: {ex}"[:300]
                 print(f"[voices] проверка голосов отключена: {ex}\n{traceback.format_exc()}", file=sys.stderr, flush=True)
@@ -2037,17 +2045,37 @@ def main():
         sys.exit(1)
 
 
+class _WorkflowRefused(RuntimeError):
+    """Запрос отменён или заменён («Запустить снова»): worker останавливается, блок голосов эту ошибку не глушит."""
+
+
 def _require_workflow_allows(status, sqlite_target, src):
     """Запрос отменён или заменён — worker останавливается до записи профиля голосов (чтение, без записи)."""
+    with _workflow_write_guard(status, sqlite_target, src):
+        pass
+
+
+@contextlib.contextmanager
+def _workflow_write_guard(status, sqlite_target, src):
+    """T274b-1: запрос ещё ждёт этот запуск — и остаётся таким, пока внутри блока пишется профиль голосов.
+
+    Проверка и запись идут под одной пишущей транзакцией базы (BEGIN IMMEDIATE): отказ от запуска
+    (`workflow.abandon`, в том числе из «Запустить снова») ждёт её конца, поэтому не может проскочить между
+    проверкой и записью. Порядок замков — как везде: сначала замок группы голосов, потом база."""
     request_id = getattr(status, "data", {}).get("workflow_request_id")
     if not request_id or not sqlite_target:
+        yield
         return
     import recordings
     import workflow
     store = recordings.open_store()
     try:
         with store._transaction():
-            workflow.check_worker_result_allowed(store, request_id, sqlite_target["context"], src)
+            try:
+                workflow.check_worker_result_allowed(store, request_id, sqlite_target["context"], src)
+            except RuntimeError as ex:
+                raise _WorkflowRefused(str(ex)) from ex
+            yield
     finally:
         store.close()
 

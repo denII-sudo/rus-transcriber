@@ -213,6 +213,18 @@ def abandon(store, snapshot, reason=None):
             "note": "Старый worker не сможет сохранить результат; процесс отдельно не останавливался."}
 
 
+def set_abandon_reason(store, request_id, reason):
+    """Исправить объяснение уже отменённого шага ASR (например: замена «Запустить снова» не создана)."""
+    with store._transaction():
+        for row in store.db.execute(
+                "SELECT s.step_id, s.result_json FROM workflow_steps s JOIN workflow_runs r USING(run_id) "
+                "WHERE r.request_id=? AND r.kind='asr' AND s.state='abandoned'", (request_id,)).fetchall():
+            data = storage._loads(row["result_json"]) or {}
+            data["reason"] = reason
+            store.db.execute("UPDATE workflow_steps SET result_json=?, updated_at=? WHERE step_id=?",
+                             (storage._json(data), storage._now(), row["step_id"]))
+
+
 def claim_start(store, request_id):
     """Один раз зарезервировать job ID до запуска процесса; повтор не запускает worker."""
     storage._uuid(request_id)

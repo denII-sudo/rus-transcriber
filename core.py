@@ -414,19 +414,7 @@ def start_workflow(audio_path, policy=None):
     галочка (enroll_profile). Ответ может содержать "warnings": например, группы с таким именем ещё нет."""
     import recordings
     import workflow
-    if settings.recording_backend() != "sqlite":
-        raise CoreError("Для сохранённого процесса требуется явно выбранный SQLite backend")
-    import product_policy
-    import paths
-    warnings = []
-    hints = product_policy.resolve(policy).get("speaker_hints")
-    if hints and hints["group"]:
-        if paths.safe_group(hints["group"]) != hints["group"]:
-            raise CoreError("Имя группы может содержать только буквы, цифры, «-» и «_» (без пробелов): "
-                            "голоса не включены, ничего не запущено.")
-        if hints["group"] not in paths.list_groups():
-            warnings.append(f"Группы «{hints['group']}» ещё нет: при обработке она будет создана"
-                            + (" и её профиль начнёт пополняться." if hints["enroll_profile"] else "."))
+    warnings = _workflow_start_preflight(audio_path, policy)
     store = recordings.open_store()
     try:
         request_id = workflow.create(store, audio_path, policy)
@@ -747,6 +735,27 @@ def workflow_abandon(snapshot):
         store.close()
 
 
+def _workflow_start_preflight(audio_path, policy):
+    """Проверки `start_workflow` до создания запроса, без записи (наличие файла проверяет `workflow.create`).
+    -> предупреждения для ответа.
+
+    Отдельно — чтобы «Запустить снова» прошло их до отмены прежнего запроса (T274b-2)."""
+    if settings.recording_backend() != "sqlite":
+        raise CoreError("Для сохранённого процесса требуется явно выбранный SQLite backend")
+    import product_policy
+    import paths
+    warnings = []
+    hints = product_policy.resolve(policy).get("speaker_hints")
+    if hints and hints["group"]:
+        if paths.safe_group(hints["group"]) != hints["group"]:
+            raise CoreError("Имя группы может содержать только буквы, цифры, «-» и «_» (без пробелов): "
+                            "голоса не включены, ничего не запущено.")
+        if hints["group"] not in paths.list_groups():
+            warnings.append(f"Группы «{hints['group']}» ещё нет: при обработке она будет создана"
+                            + (" и её профиль начнёт пополняться." if hints["enroll_profile"] else "."))
+    return warnings
+
+
 def workflow_launch_again(request_id, allow_cloud_model):
     """«Запустить снова» для запроса, чей запуск не подтвердился (БД-10), одной серверной операцией.
 
@@ -771,6 +780,10 @@ def workflow_launch_again(request_id, allow_cloud_model):
             raise CoreError("Прежний запрос не разрешал отправку в облако: разрешение само не появляется.")
         policy["allow_cloud_model"] = allow_cloud_model
         source = request["source"]
+        # T274b-2: всё, чем новый запуск может отказать до создания запроса, — до отмены прежнего
+        _workflow_start_preflight(source, policy)
+        if not Path(source).expanduser().is_file():     # тот же отказ, что у workflow.create, но до отмены
+            raise CoreError("Файл записи не найден: прежний запрос не отменён, новый не создан.")
         snapshot = workflow.abandon_snapshot(store, request["request_id"])
         if snapshot["state"] != "interrupted":
             raise storage.Conflict("состояние запроса изменилось")
@@ -779,9 +792,27 @@ def workflow_launch_again(request_id, allow_cloud_model):
             "запросом с теми же настройками."))
     finally:
         store.close()
-    result = start_workflow(source, policy)
+    try:
+        result = start_workflow(source, policy)
+    except Exception as ex:
+        # Прежний запрос уже отменён, и вернуть его нельзя: его worker мог ожить. История говорит правду.
+        _workflow_note_replacement_failed(request["request_id"], ex)
+        raise CoreError("Прежний запрос отменён, но новый не создан: "
+                        f"{type(ex).__name__}: {ex}. Запустите обработку записи заново.") from ex
     result["replaced_request_id"] = request["request_id"]
     return result
+
+
+def _workflow_note_replacement_failed(request_id, error):
+    import recordings
+    import workflow
+    store = recordings.open_store()
+    try:
+        workflow.set_abandon_reason(store, request_id, (
+            "Запуск не подтвердился. Человек нажал «Запустить снова»: этот запрос отменён, но новый запрос "
+            f"создать не удалось ({type(error).__name__}: {str(error)[:200]})."))
+    finally:
+        store.close()
 
 
 # ---------- экран: перенесён в core_screen.py (имена прежние, переотдача — в конце файла) ----------

@@ -228,7 +228,14 @@ async function launchLocked(action) {
 async function startAgain(rid, cloud, gen) {
   if (gen !== detailGen) return;
   const d = await post("api/launch/again", {request_id: rid, allow_cloud_model: cloud});
-  openRequest(d.request_id); loadRequests();
+  loadRequests();
+  if (gen !== detailGen) {                  // T274b-3: пока ждали ответ, человек открыл другую запись — не уводим его
+    const what = d.state === "interrupted" ? "сохранён, но запуск не подтвердился" : "запущен";
+    say(`Новый запрос ${d.request_id} ${what}; прежний ${rid} отменён. Он есть в списке запросов, открытая запись не переключена.`,
+        d.state === "interrupted");
+    return;
+  }
+  openRequest(d.request_id);
   if (d.state === "interrupted") {
     say(`Новый запрос ${d.request_id} сохранён, но запуск не подтвердился: ${d.note || ""} Можно запустить снова или отменить. Прежний запрос отменён.`, true);
   } else {

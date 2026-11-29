@@ -424,6 +424,7 @@ class WorkflowTests(unittest.TestCase):
         target = {"root_id": root_id, "paths": paths, "context": request["context"]}
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
+                mock.patch("settings.recording_backend", return_value="sqlite"), \
                 mock.patch.object(core, "start_workflow", return_value={"request_id": "new", "job_id": "j"}) as start:
             done = core.workflow_launch_again(request_id, False)
             self.assertEqual(done["replaced_request_id"], request_id)
@@ -438,6 +439,134 @@ class WorkflowTests(unittest.TestCase):
             "SELECT s.result_json FROM workflow_steps s JOIN workflow_runs r USING(run_id) "
             "WHERE r.request_id=? AND r.kind='asr'", (request_id,))]
         self.assertTrue(any(reason and "Запустить снова" in reason for reason in reasons), reasons)
+
+    def interrupted_request_for_worker(self):
+        request_id = workflow.create(self.store, self.source)
+        workflow.claim_start(self.store, request_id)
+        workflow.mark_launch_interrupted(self.store, request_id)
+        status = mock.Mock()
+        status.data = {"workflow_request_id": request_id}
+        target = {"root_id": "r", "paths": {}, "context": workflow.get(self.store, request_id)["context"]}
+        return request_id, status, target
+
+    def run_auto_learn(self, status, target, during_learn=None):
+        """Автопополнение профиля группы прежним worker (синтетика): learn подменён, запись профиля — тоже."""
+        import paths
+        import settings
+        import voices
+        groups = self.root / "groups"
+
+        def learn(prof, *args, **kwargs):
+            if during_learn:
+                during_learn()                       # человек действует, пока worker пересчитывает голоса
+            return ["earlier.transcript.json"]
+
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
+                mock.patch.object(paths, "GROUPS", groups), \
+                mock.patch.object(settings, "recording_backend", return_value="sqlite"), \
+                mock.patch.object(voices, "learn", side_effect=learn), \
+                mock.patch.object(voices, "backup_profile") as backup, \
+                mock.patch.object(voices, "save_profile") as save:
+            try:
+                worker.prepare_group_voice_profile(
+                    "synthetic-group", self.source, object(), ["Анна"], {},
+                    write_guard=lambda: worker._workflow_write_guard(status, target, self.source))
+                refused = None
+            except worker._WorkflowRefused as ex:
+                refused = ex
+        return refused, backup, save
+
+    def test_launch_again_during_voice_learning_blocks_profile_write(self):
+        """T274b-1: прежний worker прошёл раннюю проверку, а «Запустить снова» нажали во время пересчёта голосов —
+        резерв и файл профиля не пишутся, worker останавливается."""
+        request_id, status, target = self.interrupted_request_for_worker()
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)):
+            worker._require_workflow_allows(status, target, self.source)      # ранняя проверка пройдена
+
+        def press_launch_again():
+            with mock.patch.object(core, "_workflow_start_preflight", return_value=[]), \
+                    mock.patch.object(core, "start_workflow", return_value={"request_id": "new", "job_id": "j"}):
+                core.workflow_launch_again(request_id, False)
+
+        refused, backup, save = self.run_auto_learn(status, target, during_learn=press_launch_again)
+        self.assertIsInstance(refused, RuntimeError)
+        backup.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(workflow.get(self.store, request_id)["state"], "failed")
+
+    def test_live_request_still_lets_worker_write_profile(self):
+        _request_id, status, target = self.interrupted_request_for_worker()
+        refused, backup, save = self.run_auto_learn(status, target)
+        self.assertIsNone(refused)
+        backup.assert_called_once()
+        save.assert_called_once()
+
+    def test_profile_write_guard_holds_off_abandon_until_write_ends(self):
+        """T274b-1: проверка и запись — под одной пишущей транзакцией; отказ не проскакивает между ними."""
+        request_id, status, target = self.interrupted_request_for_worker()
+        dbpath = self.root / "state.sqlite3"
+        other = storage.open_store(dbpath)
+        self.addCleanup(other.close)
+        other.db.execute("PRAGMA busy_timeout=50")
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)):
+            with worker._workflow_write_guard(status, target, self.source):
+                snapshot = workflow.abandon_snapshot(other, request_id)
+                with self.assertRaises(storage.Busy):
+                    workflow.abandon(other, snapshot)
+            workflow.abandon(other, workflow.abandon_snapshot(other, request_id))       # после записи — проходит
+            with self.assertRaises(worker._WorkflowRefused):
+                with worker._workflow_write_guard(status, target, self.source):
+                    self.fail("после отказа блок записи не выполняется")
+
+    def test_worker_main_passes_the_guard_to_profile_auto_learning(self):
+        import inspect
+        source = inspect.getsource(worker.main)
+        self.assertIn("write_guard=lambda: _workflow_write_guard(st, sqlite_target, src)", source)
+        self.assertIn("except _WorkflowRefused:", source)
+
+    def test_launch_again_does_not_cancel_old_request_when_new_one_is_refused_up_front(self):
+        """T274b-2: новый запуск отказал бы до создания запроса (например, имя группы) — прежний не отменяется."""
+        request_id, _status, _target = self.interrupted_request_for_worker()
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
+                mock.patch.object(core, "_workflow_start_preflight",
+                                  side_effect=core.CoreError("Имя группы может содержать только буквы")), \
+                mock.patch.object(core, "start_workflow") as start:
+            with self.assertRaises(core.CoreError):
+                core.workflow_launch_again(request_id, False)
+            start.assert_not_called()
+        after = workflow.get(self.store, request_id)
+        self.assertEqual(after["state"], "interrupted")
+        self.assertTrue(after["launch_note"])
+
+    def test_launch_again_records_truthfully_when_new_request_fails_after_cancel(self):
+        """T274b-2: сбой создания нового запроса уже после отмены — в истории не «заменён», а «новый не создан»."""
+        request_id, _status, _target = self.interrupted_request_for_worker()
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
+                mock.patch.object(core, "_workflow_start_preflight", return_value=[]), \
+                mock.patch.object(core, "start_workflow", side_effect=storage.StorageError("synthetic failure")):
+            with self.assertRaises(core.CoreError) as caught:
+                core.workflow_launch_again(request_id, False)
+        self.assertIn("новый не создан", str(caught.exception))
+        self.assertEqual(workflow.get(self.store, request_id)["state"], "failed")
+        reasons = [storage._loads(row["result_json"]).get("reason") for row in self.store.db.execute(
+            "SELECT s.result_json FROM workflow_steps s JOIN workflow_runs r USING(run_id) "
+            "WHERE r.request_id=? AND r.kind='asr'", (request_id,))]
+        self.assertTrue(reasons and all("создать не удалось" in reason for reason in reasons), reasons)
+        self.assertFalse(any("заменён новым" in reason for reason in reasons), reasons)
+
+    def test_launch_again_preflight_uses_the_same_checks_as_start(self):
+        with mock.patch("settings.recording_backend", return_value="sqlite"):
+            with self.assertRaises(core.CoreError):
+                core._workflow_start_preflight(self.source, {"speaker_hints": {"group": "плохое имя",
+                                                                               "enroll_profile": True}})
+            self.assertEqual(core._workflow_start_preflight(self.source, {}), [])
+        with mock.patch("settings.recording_backend", return_value="files"):
+            with self.assertRaises(core.CoreError):
+                core._workflow_start_preflight(self.source, {})
 
     def test_abandon_cannot_discard_already_committed_recording(self):
         request = workflow.create(self.store, self.source)

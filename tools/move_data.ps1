@@ -102,15 +102,27 @@ function Get-RealPath($path) {
         $changed = $false
         $cur = $p
         while ($cur) {
-            if (Test-Path -LiteralPath $cur) {
-                $item = Get-Item -LiteralPath $cur -Force
-                if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $item.Target) {
-                    $t = ([string]@($item.Target)[0]) -replace '^\\\?\?\\', ''
-                    if (-not [System.IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path $cur -Parent) $t }
-                    $p = ([System.IO.Path]::GetFullPath($t)).TrimEnd('\') + $p.Substring($cur.Length)
-                    $changed = $true
-                    break
+            # Атрибуты самой записи, без перехода по ссылке: так видна и ссылка с недоступной целью, которую
+            # Test-Path считает несуществующей (T274b-4).
+            $attrs = $null
+            try { $attrs = [System.IO.File]::GetAttributes($cur) }
+            catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { $attrs = $null }
+            catch { throw "Отказ: не удалось проверить путь $cur ($($_.Exception.Message)). Ничего не изменено." }
+            if (($null -ne $attrs) -and ($attrs -band [System.IO.FileAttributes]::ReparsePoint)) {
+                # Точка повторной обработки (junction, ссылка и др.) — только с читаемой и доступной целью;
+                # иначе настоящее расположение неизвестно, и вложенность проверить нельзя.
+                $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+                $t = if ($item -and $item.Target) { ([string]@($item.Target)[0]) -replace '^\\\?\?\\', '' } else { "" }
+                if (-not $t) {
+                    throw "Отказ: $cur — ссылка, junction или иная точка повторной обработки, куда она ведёт, прочитать не удалось. Ничего не изменено."
                 }
+                if (-not [System.IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path $cur -Parent) $t }
+                if (-not (Test-Path -LiteralPath $t)) {
+                    throw "Отказ: $cur — ссылка или junction на недоступный путь $t. Ничего не изменено."
+                }
+                $p = ([System.IO.Path]::GetFullPath($t)).TrimEnd('\') + $p.Substring($cur.Length)
+                $changed = $true
+                break
             }
             $parent = Split-Path $cur -Parent
             if (-not $parent -or $parent -eq $cur) { break }

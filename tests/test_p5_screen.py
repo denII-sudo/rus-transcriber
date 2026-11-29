@@ -728,7 +728,7 @@ class P5ScreenHTTPTests(unittest.TestCase):
         esc = [line for line in html.splitlines() if line.startswith("const esc = ")][0]
         code = html[html.index("function renderStatus(s)"):html.index("async function showVerify()")]
         program = esc + chr(10) + """
-        let log = [], messages = [], fresh = null, reloaded = 0, onCall = null, nextReply = null;
+        let log = [], messages = [], fresh = null, reloaded = 0, onCall = null, nextReply = null, onPost = null, opened = [];
         const els = {};
         const $ = id => els[id] || (els[id] = {innerHTML: "", onclick: null, disabled: false});
         const document = {querySelectorAll: () => [$("launch-again"), $("launch-cancel")]};
@@ -736,24 +736,26 @@ class P5ScreenHTTPTests(unittest.TestCase):
         const call = async path => { if (onCall) onCall(); return fresh; };
         const post = async (path, body) => {
           log.push({path, body, again_disabled: $("launch-again").disabled});
+          if (onPost) onPost();
           await new Promise(resolve => setTimeout(resolve, 5));
           return nextReply || {request_id: "new"};
         };
         const say = (text, bad) => { messages.push({text, bad: !!bad}); };
-        const openRequest = () => {}; const loadRequests = () => {}; const loadStatus = () => { reloaded++; };
+        const openRequest = id => { opened.push(id); }; const loadRequests = () => {}; const loadStatus = () => { reloaded++; };
         """ + code + """
         const policy = (cloud) => ({require_conspect: true, allow_cloud_model: cloud});
         const status = (p, extra) => ({state: "interrupted", source: "C:/a.wav", recording_id: null,
                                        launch_note: "заметка", policy: p, ...extra});
         async function scenario(current, act, setup) {
           log = []; messages = []; reloaded = 0; launchBusy = false; onCall = null; nextReply = null;
+          onPost = null; opened = [];
           requestId = "r1"; detailGen = 1;
           Object.keys(els).forEach(key => delete els[key]);
           fresh = current;
           if (setup) setup();
           bindLaunchBox(current);
           await act();
-          return {posts: log.filter(item => item.path !== "api/status"), reloaded, messages,
+          return {posts: log.filter(item => item.path !== "api/status"), reloaded, messages, opened,
                   confirm: $("launch-confirm").innerHTML, again_disabled: $("launch-again").disabled};
         }
         const open = () => $("launch-again").onclick();
@@ -777,6 +779,9 @@ class P5ScreenHTTPTests(unittest.TestCase):
           out.unknown = await scenario(status(policy(false)), open, () => {
             nextReply = {request_id: "new", state: "interrupted", note: "Исход запуска неизвестен."}; });
           out.started = await scenario(status(policy(false)), open);
+          // T274b-3: другую запись открыли, пока ждали ответ на «Запустить снова» — экран не уводится на новый запрос
+          out.during = await scenario(status(policy(false)), open, () => {
+            onPost = () => { requestId = "B"; detailGen = 2; }; });
           console.log(JSON.stringify(out));
         })();
         """
@@ -805,6 +810,12 @@ class P5ScreenHTTPTests(unittest.TestCase):
         shown = [m for m in out["unknown"]["messages"] if "не подтвердился" in m["text"]]
         self.assertTrue(shown and shown[0]["bad"] and "Исход запуска неизвестен" in shown[0]["text"])
         self.assertTrue(all(not m["bad"] for m in out["started"]["messages"]))
+        self.assertEqual(out["started"]["opened"], ["new"])
+        # T274b-3: ответ пришёл после открытия другой записи — запрос создан (одна отправка), экран не переключён,
+        # человек узнаёт о новом запросе из сообщения
+        self.assertEqual([item["path"] for item in out["during"]["posts"]], ["api/launch/again"])
+        self.assertEqual(out["during"]["opened"], [])
+        self.assertTrue(any("new" in m["text"] and "не переключена" in m["text"] for m in out["during"]["messages"]))
 
     def interrupted_request_with(self, policy):
         source = self.base / "synthetic.wav"
@@ -830,7 +841,8 @@ class P5ScreenHTTPTests(unittest.TestCase):
         started = {"request_id": "new", "job_id": "j"}
         for bad in ("yes", None, 1):
             self.assertEqual(self.post("api/launch/again", {"request_id": request, "allow_cloud_model": bad})[0], 400)
-        with mock.patch.object(core, "start_workflow", return_value=dict(started)) as start:
+        with mock.patch.object(core, "start_workflow", return_value=dict(started)) as start, \
+                mock.patch.object(settings, "recording_backend", return_value="sqlite"):
             status, done = self.post("api/launch/again", {"request_id": request, "allow_cloud_model": False})
             self.assertEqual(status, 200)
             self.assertEqual((done["request_id"], done["replaced_request_id"]), ("new", request))
