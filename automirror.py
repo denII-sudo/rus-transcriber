@@ -248,9 +248,14 @@ def run(folder, config, now=None, tz=None):
         if all(bases) and bases[0] != bases[1]:   # M-1: там копии прежней базы — из ротации, как в auto по ответу
             autobackup.retire_copies(mirror, theirs)
             newest = None
+        if autobackup.set_aside_resized(mirror, theirs):   # T294-8: копия другого размера — после сверки баз
+            changed = True
+            newest = autobackup._newest(theirs)
         # T294-1: прежние .replaced-* и вторые имена — только после сверки базы; store_id .replaced-* без поля — по той
-        # же копии в auto (файлы баз на другом диске не открываются)
-        autobackup.finish_deletions(mirror, theirs, bases[1], base_of=lambda entry: _base_of(folder, manifest, entry))
+        # же копии в auto (файлы баз на другом диске не открываются); нашлась порча — в этот проход не удаляются
+        if not changed:
+            autobackup.finish_deletions(mirror, theirs, bases[1],
+                                        base_of=lambda entry: _base_of(folder, manifest, entry))
         # T294-10: неподтверждённый перенос (и остановка удалений) — на экран сразу, не только после удачного шага
         _save(folder, {"previous": _unconfirmed(theirs)})
         place = hashlib.sha256(_real(root).encode("utf-8")).hexdigest()[:16]     # без пути (T269c-3)

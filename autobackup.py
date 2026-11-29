@@ -674,8 +674,9 @@ def previous_line(folder, manifest):
 def recover(folder, manifest, now=None):
     """Довести или откатить прерванные шаги по описи (сбой процесса между шагами публикации и замены).
     Изменившаяся копия (доведённый перенос в suspect, другой размер) — Failure("changed") после доводки описи: в этот
-    раз ничего не удаляется, человек предупреждён (T266c-4, T269c-4). T294-1: сам recover файлов не удаляет —
-    прежние .replaced-* и вторые имена удаляет finish_deletions, после чтения базы и сверки store_id."""
+    раз ничего не удаляется, человек предупреждён (T266c-4, T269c-4). T294-1, T294-8: сам recover файлов не удаляет
+    и в suspect не переносит — прежние .replaced-* и вторые имена удаляет finish_deletions, копию другого размера
+    откладывает set_aside_resized, оба после чтения базы и сверки store_id."""
     changed = False
     spoiled = False
     _move_retired(folder, manifest)               # до всего: под именем прежней копии может появиться новая
@@ -743,9 +744,7 @@ def recover(folder, manifest, now=None):
             continue
         if not target.is_file() or _is_link(target):
             raise ManifestError("listed copy is not a regular file")
-        if target.stat().st_size != entry["size"]:              # T269c-4: изменилась — отложить, не останавливаться
-            _set_aside_one(folder, manifest, entry)
-            spoiled = True
+        # T269c-4: копию другого размера откладывает set_aside_resized — после чтения базы и сверки store_id (T294-8)
     changed = _return_missing(folder, manifest) or changed
     changed = _confirm_retired(folder, manifest) or changed
     for entry in list(manifest["suspect"]):     # O-4: сбой между удалением промежуточной отложенной и описью
@@ -893,6 +892,21 @@ def _set_aside_changed(folder, manifest):
     for entry in changed:
         _set_aside_one(folder, manifest, entry)
     return bool(changed)
+
+
+def set_aside_resized(folder, manifest):
+    """T269c-4, T294-8: копии описи другого размера — в suspect (как изменившиеся, T266-2), только после чтения базы и
+    сверки store_id (это делает вызывающий). Ссылки и не файлы здесь не встречаются: их останавливает recover.
+    -> были ли такие (тогда в этот раз ничего не удаляется)."""
+    resized = []
+    for entry in manifest["copies"]:
+        target = folder.path / entry["name"]
+        if not entry.get("pending") and target.is_file() and not _is_link(target) and \
+                target.stat().st_size != entry["size"]:
+            resized.append(entry)
+    for entry in resized:
+        _set_aside_one(folder, manifest, entry)
+    return bool(resized)
 
 
 def _set_aside_one(folder, manifest, entry):
@@ -1096,6 +1110,8 @@ def _decide(folder, path, now, tz, config):
             folder.save_status(status)
         if other:
             raise Failure("other_base")
+        if set_aside_resized(folder, manifest):   # T294-8: после сверки базы; в этот раз ничего не удаляется
+            raise Failure("changed")
         finish_deletions(folder, manifest, current)   # T294-1 — после чтения базы и сверки store_id
         _retry_rotation(folder, manifest, config)  # K-1 — после чтения базы и сверки store_id (X-1, X-2)
         future = live is not None and live > _now(now) + FUTURE_MARGIN   # T266-15: «без изменений» не верим

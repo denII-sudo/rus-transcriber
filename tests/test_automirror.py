@@ -558,6 +558,29 @@ class MirrorTests(unittest.TestCase):
                          "копия другой базы цела, в своей подпапке")
         self.assertEqual([c["sha256"] for c in theirs["copies"]], [self.auto_manifest()["copies"][0]["sha256"]])
 
+    def test_copy_of_other_size_on_the_other_disk_waits_for_the_base_check(self):
+        """T294-8: на другом диске копия другого размера, а база исходной автокопии неизвестна — файл не переносится в
+        suspect (unknown_base, всё на месте); база известна — откладывается, как прежде (T269c-4)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        copy = self.mirror / self.mirror_manifest()["copies"][0]["name"]
+        body = copy.read_bytes() + b"tail"
+        copy.write_bytes(body)
+        manifest = self.auto_manifest()
+        del manifest["copies"][0]["summary"]["store_id"]
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with mock.patch.object(storage, "open_snapshot_readonly", side_effect=OSError("не читается")):
+            result = self.launch(local(monday, 13, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "unknown_base"), result)
+        self.assertEqual(copy.read_bytes(), body)
+        self.assertFalse((self.mirror / "suspect").exists() and list((self.mirror / "suspect").iterdir()))
+        result = self.launch(local(monday, 14, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "changed"), result)
+        suspect = self.mirror_manifest()["suspect"]
+        self.assertEqual([entry["reason"] for entry in suspect], ["changed"])
+        self.assertEqual((self.mirror / "suspect" / suspect[0]["name"]).read_bytes(), body)
+
     def test_unconfirmed_move_on_the_other_disk_is_shown_even_if_copying_then_fails(self):
         """T294-10: на другом диске перенос копии прежней базы не подтвердился, а затем не хватило места — человек
         видит и неудачу, и то, что удаления там остановлены."""

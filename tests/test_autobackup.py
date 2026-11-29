@@ -306,17 +306,18 @@ class RotationTests(unittest.TestCase):
         self.assertFalse(any("setting_aside" in e for e in manifest["copies"]))
 
     def test_copy_of_other_size_is_set_aside_not_a_manifest_failure(self):
-        """T269c-4 (общий recover): копия описи изменила размер — она откладывается как изменившаяся, опись не
-        объявляется сломанной."""
+        """T269c-4: копия описи изменила размер — она откладывается как изменившаяся, опись не объявляется сломанной.
+        T294-8: recover (до чтения базы) её не переносит — это делает set_aside_resized после сверки."""
         copies = FakeCopies(self)
         for number in range(1, 4):
             copies.step(number, 9 * copies.size)
         first = copies.folder.path / copies.manifest["copies"][0]["name"]
         first.write_bytes(first.read_bytes() + b"tail")
         manifest = copies.folder.load_manifest()
-        with self.assertRaises(autobackup.Failure) as failed:
-            autobackup.recover(copies.folder, manifest)
-        self.assertEqual(failed.exception.kind, "changed")
+        autobackup.recover(copies.folder, manifest)
+        self.assertTrue(first.is_file(), "до сверки базы не перенесена")
+        self.assertEqual(manifest["suspect"], [])
+        self.assertTrue(autobackup.set_aside_resized(copies.folder, manifest))
         manifest = copies.folder.load_manifest()
         self.assertEqual([e["step"] for e in manifest["copies"]], [2, 3])
         self.assertEqual([e["reason"] for e in manifest["suspect"]], ["changed"])
@@ -502,6 +503,37 @@ class DailyTests(unittest.TestCase):
         self.assertFalse([p for p in self.folder.path.iterdir() if ".replaced-" in p.name])
         self.assertEqual(self.names(), ["state-2030-03-04.sqlite3"])
         self.assertNotIn("replacing", self.manifest()["copies"][0])
+
+    def test_copy_of_other_size_is_not_set_aside_before_the_base_is_checked(self):
+        """T294-8: копия другого размера, а база пересоздана — до сверки store_id файл не переносится в suspect (под
+        именем копии может лежать чужой файл): вопрос о другой базе, файл на месте; та же база — отложена, как
+        прежде (T269c-4), и в этот раз ничего не удаляется."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        target = self.folder.path / "state-2030-03-04.sqlite3"
+        body = target.read_bytes() + b"tail"
+        target.write_bytes(body)
+        saved = self.base / "saved"
+        saved.mkdir()
+        for item in self.base.glob("state.sqlite3*"):
+            shutil.copy2(item, saved / item.name)
+        self.recreate_base()
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        result = self.launch(local(monday + timedelta(days=1), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "other_base"))
+        self.assertEqual(target.read_bytes(), body, "файл на месте")
+        self.assertFalse(self.folder.suspect_path.exists() and list(self.folder.suspect_path.iterdir()))
+        for suffix in ("", "-wal", "-shm"):                             # прежнюю базу вернули
+            Path(str(self.main) + suffix).unlink(missing_ok=True)
+        for item in saved.iterdir():
+            shutil.copy2(item, self.base / item.name)
+        dbguard._forget_all()
+        result = self.launch(local(monday + timedelta(days=1), 13, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "changed"))
+        suspect = self.manifest()["suspect"]
+        self.assertEqual([entry["reason"] for entry in suspect], ["changed"])
+        self.assertEqual((self.folder.suspect_path / suspect[0]["name"]).read_bytes(), body)
 
     def test_link_in_place_of_the_previous_copy_is_not_moved_back(self):
         """T294-9: после обрыва замены на месте .replaced-* ссылка (содержимое как у копии) — она не возвращается под
@@ -713,6 +745,32 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.names(), before, "чистые копии не тронуты")
         for entry in suspect:
             self.assertEqual(autobackup._sha256(self.folder.suspect_path / entry["name"]), entry["sha256"])
+
+    def test_pruning_never_deletes_a_copy_set_aside_as_changed(self):
+        """Условие Архитектора к T294-8: копия, отложенная как изменившаяся (файл не совпал с описью — мог быть чужим),
+        прореживанием отложенных не удаляется, даже если она между первой и последней подозрительной."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        manifest = self.folder.load_manifest()
+        clean = manifest["copies"][0]
+        self.folder.suspect_path.mkdir(exist_ok=True)
+        entries = []
+        for number, reason in enumerate((None, "changed", None), start=1):
+            name = f"state-2030-03-0{4 + number}-{number:08x}.sqlite3"
+            target = self.folder.suspect_path / name
+            target.write_bytes(f"копия {number}".encode())
+            entry = {"name": name, "size": target.stat().st_size, "sha256": autobackup._sha256(target),
+                     "taken_at": (datetime.fromisoformat(clean["taken_at"]) + timedelta(hours=number)).isoformat(),
+                     "summary": {"counts": {}, "last_write": None}}
+            if reason:
+                entry["reason"] = reason
+            entries.append(entry)
+        manifest["suspect"] = list(entries)
+        names = [entry["name"] for entry in entries]
+        autobackup._prune_suspects(self.folder, manifest)
+        self.assertEqual([entry["name"] for entry in manifest["suspect"]], names)
+        self.assertTrue(all((self.folder.suspect_path / name).is_file() for name in names))
 
     def test_crash_while_deleting_middle_suspect_is_resolved(self):
         """O-4: сбой между удалением промежуточной отложенной копии и описью — следующий запуск доводит опись;
