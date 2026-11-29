@@ -517,9 +517,16 @@ def start_workflow(audio_path, policy=None, cloud_answer=None):
             workflow.mark_launch_interrupted(store, request_id)
             raise CloudQuestion({**ex.question, "closed_request_id": request_id}) from None
         except Exception:
-            workflow.mark_launch_interrupted(store, request_id)
-            return {"request_id": request_id, "job_id": job_id, "state": "interrupted",
-                    "note": "Исход запуска неизвестен; автоматический повтор отключён."}
+            if workflow.mark_launch_interrupted(store, request_id):
+                return {"request_id": request_id, "job_id": job_id, "state": "interrupted",
+                        "note": "Исход запуска неизвестен; автоматический повтор отключён."}
+            # T274e-1: пометки нет (запрос уже отменён или сдвинулся) — отвечаем его настоящим состоянием
+            try:
+                state = workflow.get(store, request_id)["state"]
+            except Exception:
+                state = "unknown"
+            return {"request_id": request_id, "job_id": job_id, "state": state,
+                    "note": f"Исход запуска неизвестен; состояние запроса сейчас — «{state}». Обновите экран."}
         out = {"request_id": request_id, "job_id": job_id}
         if warnings:
             out["warnings"] = warnings

@@ -245,14 +245,17 @@ async function startAgain(rid, cloud, gen) {
   const d = await post("api/launch/again", {request_id: rid, allow_cloud_model: cloud});
   loadRequests();
   if (gen !== detailGen) {                  // T274b-3: пока ждали ответ, человек открыл другую запись — не уводим его
-    const what = d.state === "interrupted" ? "сохранён, но запуск не подтвердился" : "запущен";
+    const what = d.state === "interrupted" ? "сохранён, но запуск не подтвердился"
+      : d.state ? `не запущен (${d.note || d.state})` : "запущен";
     say(`Новый запрос ${d.request_id} ${what}; прежний ${rid} отменён. Он есть в списке запросов, открытая запись не переключена.`,
-        d.state === "interrupted");
+        !!d.state);
     return;
   }
   openRequest(d.request_id);
   if (d.state === "interrupted") {
     say(`Новый запрос ${d.request_id} сохранён, но запуск не подтвердился: ${d.note || ""} Можно запустить снова или отменить. Прежний запрос отменён.`, true);
+  } else if (d.state) {                       // T274e-1: запуск не подтвердился, а запрос уже отменён или сдвинулся
+    say(`Новый запрос ${d.request_id} не запущен: ${d.note || d.state} Прежний запрос отменён.`, true);
   } else {
     say(`Запрос запущен заново: ${d.request_id}. Прежний запрос отменён.`);
   }

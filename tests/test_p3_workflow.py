@@ -671,6 +671,25 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(workflow.mark_launch_interrupted(self.store, request["request_id"]))
         self.assertEqual(workflow.get(self.store, request["request_id"])["state"], "failed")
 
+    def test_failed_launch_after_cancel_answers_with_the_real_state(self):
+        """T274e-1: запуск worker сорвался, а человек к этому времени отменил запрос — ответ «failed», не
+        «interrupted»: экран не покажет «запуск не подтвердился» и кнопки повтора у отменённого."""
+        def cancel_then_fail(*args, **kwargs):
+            request_id = kwargs["workflow_request_id"]
+            workflow.abandon(self.store, workflow.abandon_snapshot(self.store, request_id))
+            raise OSError("synthetic launch failure")
+
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
+                mock.patch("settings.recording_backend", return_value="sqlite"), \
+                mock.patch.object(core, "start_transcription", side_effect=cancel_then_fail):
+            result = core.start_workflow(self.source, {})
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("«failed»", result["note"])
+        request = workflow.get(self.store, result["request_id"])
+        self.assertEqual(request["state"], "failed")
+        self.assertIsNone(request["launch_note"])
+
     def test_launch_again_failed_history_fix_does_not_hide_the_message(self):
         """T274c-2: и запись исправленной причины не удалась — человек всё равно видит понятный отказ."""
         request_id, _status, _target = self.interrupted_request_for_worker()

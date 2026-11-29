@@ -779,6 +779,9 @@ class P5ScreenHTTPTests(unittest.TestCase):
           out.unknown = await scenario(status(policy(false)), open, () => {
             nextReply = {request_id: "new", state: "interrupted", note: "Исход запуска неизвестен."}; });
           out.started = await scenario(status(policy(false)), open);
+          // T274e-1: новый запуск не подтвердился, а запрос уже отменён — предупреждение без «запустить снова»
+          out.cancelled = await scenario(status(policy(false)), open, () => {
+            nextReply = {request_id: "new", state: "failed", note: "Исход запуска неизвестен; состояние «failed»."}; });
           // T274b-3: другую запись открыли, пока ждали ответ на «Запустить снова» — экран не уводится на новый запрос
           out.during = await scenario(status(policy(false)), open, () => {
             onPost = () => { requestId = "B"; detailGen = 2; }; });
@@ -811,6 +814,11 @@ class P5ScreenHTTPTests(unittest.TestCase):
         self.assertTrue(shown and shown[0]["bad"] and "Исход запуска неизвестен" in shown[0]["text"])
         self.assertTrue(all(not m["bad"] for m in out["started"]["messages"]))
         self.assertEqual(out["started"]["opened"], ["new"])
+        cancelled = out["cancelled"]["messages"]
+        self.assertTrue(cancelled and all(m["bad"] for m in cancelled), cancelled)
+        self.assertTrue(any("«failed»" in m["text"] for m in cancelled), cancelled)
+        self.assertFalse(any("запустить снова" in m["text"].lower() or "запущен заново" in m["text"]
+                             for m in cancelled), cancelled)
         # T274b-3: ответ пришёл после открытия другой записи — запрос создан (одна отправка), экран не переключён,
         # человек узнаёт о новом запросе из сообщения
         self.assertEqual([item["path"] for item in out["during"]["posts"]], ["api/launch/again"])
