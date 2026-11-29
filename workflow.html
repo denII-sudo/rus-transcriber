@@ -1040,11 +1040,33 @@ async function watchBackup(taskId) {
     $("backup-report").innerHTML = `<p class="bad">${esc(ex.message)}</p>`;
   }
 }
+async function createBackup(destination, accepted) {
+  // БД-7: резерв в фоне, страница спрашивает ход; согласие на место с предупреждением — только нажатием человека
+  const t = await post("api/backup/start", {destination, accept_warning: accepted === true});
+  $("backup").disabled = true;
+  setTimeout(() => watchBackup(t.task_id), 0);
+}
 $("backup").onclick = async () => {
   try {
-    const t = await post("api/backup/start", {destination: $("backup-dest").value});
-    $("backup").disabled = true;
-    setTimeout(() => watchBackup(t.task_id), 0);
+    const destination = $("backup-dest").value;
+    // БД-8а: предупреждение об облаке или сети — до создания копии; без нажатия человека резерв не создаётся
+    const check = await post("api/backup/check", {destination});
+    const warning = check.warning || [];
+    if (warning.length) {
+      const report = $("backup-report");
+      report.replaceChildren(node("p", "Резерв ещё не создан: проверьте место.", "warn"));
+      warning.forEach(line => report.append(node("p", line, "warn")));
+      if (check.blocked) return;          // сетевой диск: резерв там не создаётся, «всё равно» не предлагаем
+      const go = node("button", "Создать резерв в этом месте всё равно");
+      go.onclick = async () => {
+        go.disabled = true;
+        try { await createBackup(destination, true); }
+        catch (ex) { report.innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
+      };
+      report.append(go);
+      return;
+    }
+    await createBackup(destination);
   } catch (ex) { $("backup-report").innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
 };
 // Состояние базы (БД-4): полоса держится, пока проблема не решена; текст — от программы, без путей.
