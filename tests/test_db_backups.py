@@ -1,5 +1,9 @@
 import unittest
+import hashlib
+import json
+import tempfile
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 import db_backups
 
@@ -57,6 +61,49 @@ class WorkdayTests(unittest.TestCase):
         after = datetime(2026, 11, 29, 4, 0, 0).astimezone()
         self.assertEqual(db_backups.workday(before), date(2026, 11, 28))
         self.assertEqual(db_backups.workday(after), date(2026, 11, 29))
+
+
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+        self.name = "state-2026-11-29-" + "a" * 32 + ".sqlite3"
+        (self.folder / self.name).write_bytes(b"synthetic")
+        self.item = {"step": 1, "name": self.name, "size": 9,
+                     "sha256": hashlib.sha256(b"synthetic").hexdigest()}
+        self.save([self.item])
+
+    def save(self, entries):
+        (self.folder / "manifest.json").write_text(
+            json.dumps({"version": 1, "entries": entries}), encoding="utf-8")
+
+    def test_valid_inventory_is_read(self):
+        self.assertEqual(db_backups.read_inventory(self.folder)["entries"], [self.item])
+
+    def test_bad_size_or_hash_prevents_deletion(self):
+        for changed in ({"size": 8}, {"sha256": "0" * 64}):
+            with self.subTest(changed=changed):
+                self.save([{**self.item, **changed}])
+                with self.assertRaises(db_backups.BackupInventoryError):
+                    db_backups.read_inventory(self.folder)
+                self.assertEqual((self.folder / self.name).read_bytes(), b"synthetic")
+
+    def test_foreign_or_duplicate_names_rejected(self):
+        for entries in ([{**self.item, "name": "../outside.sqlite3"}],
+                        [self.item, self.item]):
+            with self.subTest(entries=entries):
+                self.save(entries)
+                with self.assertRaises(db_backups.BackupInventoryError):
+                    db_backups.read_inventory(self.folder)
+
+    def test_missing_backup_or_broken_manifest_rejected(self):
+        (self.folder / self.name).unlink()
+        with self.assertRaises(db_backups.BackupInventoryError):
+            db_backups.read_inventory(self.folder)
+        (self.folder / "manifest.json").write_text("{", encoding="utf-8")
+        with self.assertRaises(db_backups.BackupInventoryError):
+            db_backups.read_inventory(self.folder)
 
 
 if __name__ == "__main__":

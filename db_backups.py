@@ -3,7 +3,79 @@
 Эти функции не создают и не удаляют файлы: вызывающий обязан отдельно проверить опись,
 целостность копий и удерживать межпроцессный замок на весь период работы с ними.
 """
+import hashlib
+import json
+import re
+import stat
 from datetime import datetime, timedelta
+from pathlib import Path
+
+
+_BACKUP_NAME = re.compile(r"state-\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.sqlite3\Z")
+
+
+class BackupInventoryError(ValueError):
+    """Опись и файлы нельзя безопасно сопоставить: удаление запрещено."""
+
+
+def _regular_file(path):
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise BackupInventoryError("файл описи отсутствует или недоступен") from exc
+    # Windows junction/symlink и другие reparse points не являются допустимыми резервами.
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise BackupInventoryError("файл описи является ссылкой или не обычный файл")
+    return info
+
+
+def read_inventory(directory):
+    """Прочитать и сверить опись с файлами; при любом сомнении запрещает удаление.
+
+    Это только предварительная проверка. Она не заменяет блокировку, проверку нового
+    снимка и повторную проверку идентичности файла непосредственно перед удалением.
+    """
+    directory = Path(directory)
+    folder = directory.lstat()
+    if not stat.S_ISDIR(folder.st_mode) or getattr(folder, "st_file_attributes", 0) & 0x400:
+        raise BackupInventoryError("папка описи является ссылкой или не каталог")
+    manifest = directory / "manifest.json"
+    _regular_file(manifest)
+    try:
+        contents = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(contents, dict) or contents.get("version") != 1:
+            raise ValueError("unknown inventory version")
+        entries = contents["entries"]
+        if not isinstance(entries, list):
+            raise ValueError("invalid entries")
+        numbers, names = [], set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("invalid entry")
+            number, name = entry["step"], entry["name"]
+            size, digest = entry["size"], entry["sha256"]
+            if (type(number) is not int or number < 1 or not isinstance(name, str)
+                    or not _BACKUP_NAME.fullmatch(name) or name in names
+                    or type(size) is not int or size < 0 or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise ValueError("invalid inventory entry")
+            names.add(name)
+            numbers.append(number)
+            path = directory / name
+            info = _regular_file(path)
+            if info.st_size != size:
+                raise ValueError("backup size mismatch")
+            hasher = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    hasher.update(block)
+            if hasher.hexdigest() != digest:
+                raise ValueError("backup hash mismatch")
+        if numbers != sorted(set(numbers)):
+            raise ValueError("invalid backup order")
+        return contents
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise BackupInventoryError("опись не совпадает с резервами; ничего не удалено") from exc
 
 
 def workday(moment):
