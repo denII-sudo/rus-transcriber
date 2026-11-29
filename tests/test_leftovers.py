@@ -101,6 +101,19 @@ class FindLeftovers(unittest.TestCase):
         self.assertEqual(report["bytes"], sum(item["size"] for item in report["items"]))
         self.assertIn(str(self.data / "db-backups"), report["checked"])
 
+    def test_automatic_backup_folders_are_checked(self):
+        """S267-2: обрыв автоматического резерва оставляет `.incomplete-*` в db-backups/auto (и может в auto/suspect);
+        промежуточное `.replaced-*` доводит сам резерв — его не показываем. Глубже не смотрим."""
+        auto = self.data / "db-backups" / "auto"
+        found_names = [touch(auto / f"state-2026-11-29.sqlite3.incomplete-{uuid.uuid4().hex}").name,
+                       touch(auto / "suspect" / f"state-2026-11-29.sqlite3.incomplete-{uuid.uuid4().hex}").name]
+        touch(auto / f"state-2026-11-28.sqlite3.replaced-{uuid.uuid4().hex}")
+        touch(auto / "suspect" / "deeper" / f"state.sqlite3.incomplete-{uuid.uuid4().hex}")
+        report = leftovers.find(self.db)
+        self.assertEqual(sorted(self.found(report)), sorted(found_names))
+        self.assertIn(str(auto), report["checked"])
+        self.assertIn(str(auto / "suspect"), report["checked"])
+
     def test_nothing_is_opened_changed_or_removed(self):
         touch(self.data / f"state.sqlite3.incomplete-{self.hex}", b"SQLite format 3\x00" + b"\x00" * 100)
         touch(self.root / f".rt-{self.hex}.tmp")
@@ -142,14 +155,30 @@ class FindLeftovers(unittest.TestCase):
         self.assertEqual(report["skipped"][0]["path"], str(link_root))
 
     def test_missing_folders_and_entry_limit(self):
-        report = leftovers.find(self.db, [self.base / "нет такой"])
-        self.assertEqual((report["count"], report["skipped"]), (0, []))
+        report = leftovers.find(self.db, [self.base / "нет такой"])          # db-backups тоже нет: это не пропуск
+        self.assertEqual(report["count"], 0)
+        # T267-4: недоступный корень документов — пропуск, а не «ничего не найдено»
+        self.assertEqual(report["skipped"], [{"path": str(self.base / "нет такой"), "reason": "not found"}])
         for _ in range(5):
             touch(self.root / f".rt-{uuid.uuid4().hex}.tmp")
         with mock.patch.object(leftovers, "MAX_ENTRIES", 3):
             report = leftovers.find(self.db, [self.root])
         self.assertTrue(report["truncated"])
         self.assertLessEqual(report["count"], 3)
+
+    def test_unreadable_entry_is_reported_not_hidden(self):
+        """T267-4: ошибка сведений каталога (нет доступа) — в skipped, поиск помечен неполным."""
+        hidden = touch(self.root / "закрытая" / f".rt-{self.hex}.tmp")
+        real = os.lstat
+
+        def denied(path, *args, **kwargs):
+            if Path(path) == hidden.parent:
+                raise PermissionError(13, "synthetic", str(path))
+            return real(path, *args, **kwargs)
+        with mock.patch.object(leftovers.os, "lstat", side_effect=denied):
+            report = leftovers.find(self.db, [self.root])
+        self.assertEqual(report["count"], 0)
+        self.assertEqual(report["skipped"], [{"path": str(hidden.parent), "reason": "PermissionError"}])
 
 
 class LeftoversReport(unittest.TestCase):
@@ -210,6 +239,8 @@ class LeftoversReport(unittest.TestCase):
         self.assertEqual(body["count"], 2)
         html = (Path(workflow_page.__file__).with_name("workflow.html")).read_text(encoding="utf-8")
         self.assertIn('call("api/leftovers")', html)
+        # T267-4: блок не скрывает неполный поиск — пропуски, лимит и пометка о базе проверяются до выхода
+        self.assertIn("if (!d.count && !d.truncated && !skipped.length && !d.note) return;", html)
 
 
 if __name__ == "__main__":

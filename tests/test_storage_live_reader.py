@@ -89,19 +89,73 @@ class LiveReaderExperiments(unittest.TestCase):
                 reader.db.execute("UPDATE restore_guard SET locked=1 WHERE id=1")
         finally:
             reader.close()
-
-    def test_live_reader_traces_are_removed_by_next_writer(self):
-        # цена mode=ro (опыт Г): на закрытой базе остаются -wal (0 байт) и -shm; основной файл не меняется
-        before = self.path.read_bytes()
-        storage.open_store_readonly(self.path).close()
-        self.assertEqual(self.path.read_bytes(), before)
-        left = names(self.base)
-        self.assertTrue(set(left) <= {"state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"}, left)
-        wal = self.base / "state.sqlite3-wal"
-        if wal.exists():
-            self.assertEqual(wal.stat().st_size, 0)
-        storage.open_store(self.path).close()                  # следующее закрытие соединения на запись
+        db = storage._connect_live_readonly(self.path)          # и без Store (validate_copy(live=True)) — запрет записи
+        try:
+            self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("INSERT INTO local_users VALUES ('x', 'x', 't', 't')")
+        finally:
+            db.close()
         self.assertEqual(names(self.base), ["state.sqlite3"])
+
+    def test_live_reader_closing_last_leaves_no_traces(self):
+        # пока читатель открыт, рядом -wal и -shm; закрываясь последним, он убирает их, основной файл не меняется
+        before = self.path.read_bytes()
+        reader = storage.open_store_readonly(self.path)
+        try:
+            self.assertEqual(users(reader), 1)
+        finally:
+            reader.close()
+        self.assertEqual(names(self.base), ["state.sqlite3"])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_live_reader_closing_last_moves_journal_into_file(self):
+        """S267-1: писатель закрылся, пока читатель открыт, — журнал не перенесён. Читатель mode=ro перенести его не
+        мог: подтверждённое оставалось только в -wal, и байтовая копия одного state.sqlite3 его теряла."""
+        reader = storage.open_store_readonly(self.path)
+        try:
+            add_users(self.path, 3)
+            wal = self.base / "state.sqlite3-wal"
+            self.assertGreater(wal.stat().st_size, 0)          # подтверждённое пока только в журнале
+            self.assertEqual(users(reader), 4)
+        finally:
+            reader.close()
+        self.assertEqual(names(self.base), ["state.sqlite3"])
+        copy = self.base / "copy" / "state.sqlite3"
+        copy.parent.mkdir()
+        copy.write_bytes(self.path.read_bytes())               # байтовая копия одного основного файла
+        store = storage.open_snapshot_readonly(copy)
+        try:
+            self.assertEqual(users(store), 4)
+        finally:
+            store.close()
+
+    def test_keep_journal_reader_does_not_move_journal(self):
+        """keep_journal=True (проверка подозрительного файла) и непустой -wal при открытии — mode=ro: журнал не
+        переносится, байты основного файла и -wal прежние."""
+        writer = add_users(self.path, 3, keep_open=True)
+        try:
+            reader = storage._connect_live_readonly(self.path)          # -wal непустой: чужой журнал не трогаем
+            self.addCleanup(reader.close)
+            reader.execute("SELECT count(*) FROM local_users").fetchone()   # соединение SQLite открывает файл лениво
+        finally:
+            writer.close()                                              # писатель не последний: журнал остался
+        wal = self.base / "state.sqlite3-wal"
+        before = (self.path.read_bytes(), wal.read_bytes())
+        self.assertGreater(len(before[1]), 0)
+        try:
+            self.assertEqual(reader.execute("SELECT count(*) FROM local_users").fetchone()[0], 4)
+        finally:
+            reader.close()
+        self.assertEqual((self.path.read_bytes(), wal.read_bytes()), before)
+        storage.open_store(self.path).close()
+        self.assertEqual(names(self.base), ["state.sqlite3"])
+        db = storage._connect_live_readonly(self.path, keep_journal=True)
+        try:
+            self.assertEqual(db.execute("SELECT count(*) FROM local_users").fetchone()[0], 4)
+        finally:
+            db.close()
+        self.assertIn("state.sqlite3-shm", names(self.base))               # mode=ro: следы остаются, как прежде
 
     def test_snapshot_reader_leaves_no_traces(self):
         store = storage.open_snapshot_readonly(self.path)
@@ -246,11 +300,72 @@ class LiveReaderUpperLevel(unittest.TestCase):
         self.assertEqual(info["recordings"], 1)
         self.assertFalse(info["restore_guard_locked"])
 
+    def second_name(self):
+        link = self.base / ("state.sqlite3.incomplete-" + uuid.uuid4().hex)
+        try:
+            os.link(self.db, link)
+        except OSError as ex:
+            self.skipTest(f"жёсткую ссылку здесь не создать: {ex}")
+        return link
+
+    def test_second_name_of_working_database_is_not_opened(self):
+        """T267-1: через второе имя SQLite не видит журнал программы (читал бы прежнее) и заводит второй журнал
+        того же файла. Просмотр «резерва» и восстановление из него — отказ, файл не открывается."""
+        link = self.second_name()
+        writer = add_users(self.db, 3, keep_open=True)       # программа пишет и держит соединение: данные в -wal
+        self.addCleanup(writer.close)
+        before = names(self.base)
+        with mock.patch.object(storage, "_connect", side_effect=AssertionError("второе имя открыто SQLite")):
+            with self.assertRaisesRegex(core.CoreError, "второе имя рабочей базы"):
+                core.inspect_backup(link)
+            with self.assertRaisesRegex(core.CoreError, "второе имя рабочей базы"):
+                core.restore_from_backup(link, self.base / "другая.sqlite3", {"root": str(self.base)}, "user")
+        self.assertEqual(names(self.base), before)
+        self.assertNotIn(link.name + "-wal", before)
+
+    def test_working_database_under_its_own_name_is_still_read(self):
+        """Рабочая база под своим именем (в Windows — в любом регистре) читается живым чтением, не отказ."""
+        writer = add_users(self.db, 3, keep_open=True)
+        self.addCleanup(writer.close)
+        given = self.db.with_name(self.db.name.upper()) if os.name == "nt" else self.db
+        self.assertEqual(len(core.inspect_backup(given)["users"]), 4)
+
+    def test_recording_view_reads_header_and_text_of_one_revision(self):
+        """T267-3: новая ревизия, сохранённая между сводкой и текстом, не даёт ответ из двух состояний."""
+        real = recordings.load_recording
+        calls = []
+
+        def write_first(store, recording_id):
+            if not calls:
+                writer = storage.open_store(self.db)
+                try:
+                    self.change_text(writer, recording_id)
+                finally:
+                    writer.close()
+            calls.append(1)
+            return real(store, recording_id)
+        with mock.patch.object(recordings, "load_recording", side_effect=write_first):
+            view = core_screen.recording_view(self.first)
+        self.assertEqual(len(calls), 2)                     # первая пара не совпала — прочитано заново
+        self.assertEqual((view["recording"]["source_revision"], view["data"]["source_revision"]), (2, 2))
+        self.assertEqual(view["recording"]["review_revision"], view["data"]["review_revision"])
+
+        def write_always(store, recording_id):
+            writer = storage.open_store(self.db)
+            try:
+                self.change_text(writer, recording_id)
+            finally:
+                writer.close()
+            return real(store, recording_id)
+        with mock.patch.object(recordings, "load_recording", side_effect=write_always):
+            with self.assertRaisesRegex(core.CoreError, "сейчас меняется"):
+                core_screen.recording_view(self.first)
+
 
 @unittest.skipUnless(os.name == "nt", "замена существующей базы при восстановлении пока только в Windows")
 class RestoreAfterLiveReader(unittest.TestCase):
-    """После БД-2 пустой -wal и -shm у закрытой базы — обычное состояние (их оставляет чтение). Восстановление
-    поверх такой базы проходит, а поздний отказ называет их точно, не как «внесённый журнал»."""
+    """Пустые -wal и -shm у закрытой базы оставляют обрыв процесса и чтение mode=ro (так читала программа до S267-1).
+    Восстановление поверх такой базы проходит, а поздний отказ называет их точно, не как «внесённый журнал»."""
 
     def setUp(self):
         import core_conflicts
@@ -270,8 +385,11 @@ class RestoreAfterLiveReader(unittest.TestCase):
         finally:
             store.close()
         add_users(self.db, 2)
-        storage.open_store_readonly(self.db).close()      # чтение оставило служебные файлы
+        reader = sqlite3.connect(self.db.resolve().as_uri() + "?mode=ro", uri=True)   # прежний читатель mode=ro
+        reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        reader.close()                                    # оставил пустой -wal и -shm
         self.assertIn("state.sqlite3-shm", names(self.base))
+        self.assertEqual((self.base / "state.sqlite3-wal").stat().st_size, 0)
 
     def restore(self):
         return core.restore_from_backup(self.backup, self.db, {self.root_id: str(self.base / "r2")}, self.user_id,
@@ -296,7 +414,7 @@ class RestoreAfterLiveReader(unittest.TestCase):
             with self.assertRaises(core.CoreError) as caught:
                 self.restore()
         message = str(caught.exception)
-        self.assertIn("убраны служебные файлы, которые оставило чтение", message)
+        self.assertIn("убраны пустые служебные файлы -wal и -shm", message)
         self.assertNotIn("журнал прежней базы (-wal) внесён", message)
         store = storage.open_store_readonly(self.db)
         try:

@@ -23,6 +23,7 @@ def workflow_list(limit=20):
 
 
 RECORDING_LIST_LIMIT = 500    # больше строк экран не показывает: говорит «показаны N из M»
+VIEW_ATTEMPTS = 3             # recording_view: столько раз читать заново, если между запросами сохранили новую ревизию
 
 # Время последнего изменения записи: наибольшее время операций текущих ревизий текста и разбора.
 _UPDATED_AT = ("MAX(COALESCE((SELECT o.created_at FROM transcript_revisions t JOIN operations o USING(operation_id) "
@@ -167,15 +168,29 @@ def recording_view(recording_id):
     store = recordings.open_store(readonly=True)    # только чтение (query_only)
     try:
         store.current_identity()
-        if recordings.recording_head(store, recording_id) is None:
-            raise core.CoreError("Такой записи в базе нет: обновите список.")
-        header = _recording_row(store, recording_id)
-        requests = [dict(row) for row in store.db.execute(
-            "SELECT request_id, state, created_at, updated_at FROM workflow_requests WHERE recording_id=? "
-            "ORDER BY updated_at DESC, request_id", (recording_id,))]
+        # Живое чтение видит чужую запись между запросами (БД-2): сводка и текст должны быть об одной паре ревизий.
+        # Сводка и запросы — в одной транзакции чтения, текст — в своей (Store.get_current); пара ревизий не совпала —
+        # между ними сохранили новую ревизию, читаем заново (T267-3).
+        for _ in range(VIEW_ATTEMPTS):
+            store.db.execute("BEGIN")
+            try:
+                if recordings.recording_head(store, recording_id) is None:
+                    raise core.CoreError("Такой записи в базе нет: обновите список.")
+                header = _recording_row(store, recording_id)
+                requests = [dict(row) for row in store.db.execute(
+                    "SELECT request_id, state, created_at, updated_at FROM workflow_requests WHERE recording_id=? "
+                    "ORDER BY updated_at DESC, request_id", (recording_id,))]
+            finally:
+                if store.db.in_transaction:
+                    store.db.execute("ROLLBACK")
+            data = recordings.load_recording(store, recording_id)
+            data["recording_ref"] = "recording:" + recording_id
+            pair = (data["source_revision"], data["review_revision"])
+            if header.get("error") or (header.get("source_revision"), header.get("review_revision")) == pair:
+                return {"recording": header, "requests": requests, "data": data}
+        raise core.CoreError("Запись сейчас меняется (сохраняется новая версия): обновите страницу.")
     finally:
         store.close()
-    return {"recording": header, "requests": requests, "data": core.read_recording_result(recording_id)}
 
 
 def recording_revisions(recording_id, kind):
