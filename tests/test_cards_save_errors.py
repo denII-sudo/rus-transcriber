@@ -105,15 +105,18 @@ class LocalSave(unittest.TestCase):
           };
           api = localApi();
           await send(man.items[0], {option: 1}, stateEl);
-          const want = "Связь с программой оборвалась — неизвестно, сохранился ли ответ. Список ответов обновлён и обновится "
-            + "ещё раз через несколько секунд: посмотрите, что показано на карточке.";
+          const want = "Связь с программой оборвалась — неизвестно, сохранился ли ответ. Список ответов обновлён и ещё несколько "
+            + "секунд будет обновляться сам: посмотрите, что показано на карточке.";
           if (reads !== 1) throw Error("список не перечитан: " + reads);
           if (shown.c1 !== want) throw Error("показано: " + shown.c1);
           if (banner[banner.length - 1] !== "Карточка c1: " + want) throw Error("нет сообщения вверху страницы: " + banner);
           if (want.includes("ответьте")) throw Error(want);
           if (stateEl.textContent.startsWith("Не сохранилось")) throw Error(stateEl.textContent);
-          await new Promise((done) => setTimeout(done, 30));
-          if (reads !== 2) throw Error("повторного перечитывания нет: " + reads);
+          // исход не выяснился: список перечитывается ещё LOST_RECHECKS раз, потом «обновите страницу»
+          await new Promise((done) => setTimeout(done, 150));
+          if (reads !== 1 + LOST_RECHECKS) throw Error("повторных чтений: " + (reads - 1) + ", ожидалось " + LOST_RECHECKS);
+          const gaveUp = "Связь с программой оборвалась — неизвестно, сохранился ли ответ. Обновите страницу и посмотрите, что показано на карточке.";
+          if (shown.c1 !== gaveUp || banner[banner.length - 1] !== "Карточка c1: " + gaveUp) throw Error("после предела попыток: " + shown.c1);
           // перечитать тоже не удалось
           global.fetch = async () => { throw new TypeError("Failed to fetch"); };
           await send(man.items[0], {option: 1}, stateEl);
@@ -235,7 +238,7 @@ class LocalSave(unittest.TestCase):
         """К29-3: у «Применить» — свои слова; обработчик кнопки различает обрыв, частичную запись и отказ."""
         self.run_page(r'''
           if (lostText(true, true) !== "Связь с программой оборвалась — неизвестно, применились ли ответы. "
-              + "Список ответов обновлён и обновится ещё раз через несколько секунд: посмотрите состояние карточек.") throw Error(lostText(true, true));
+              + "Список ответов обновлён и ещё несколько секунд будет обновляться сам: посмотрите состояние карточек.") throw Error(lostText(true, true));
           if (lostText(true, false, "Программа ответила ошибкой") !== "Программа ответила ошибкой — неизвестно, применились ли ответы. "
               + "Обновите страницу и посмотрите состояние карточек.") throw Error(lostText(true, false));
           if (partialText("Записано в базу, но файлы не обновлены.", false) !== "Записано в базу, но файлы не обновлены. Обновите страницу и посмотрите состояние карточек.")
@@ -250,8 +253,8 @@ class LocalSave(unittest.TestCase):
         self.assertIn("box.textContent = partialText(e.message, fresh)", handler)         # частичная запись — своими словами
 
     def test_failed_recheck_is_not_silent(self):
-        """T277b-4: если повторное чтение через несколько секунд не удалось, сообщение «Список обновится ещё раз» не остаётся
-        обещанием: оно становится «Обновите страницу…» и на карточке, и вверху страницы."""
+        """T277b-4: если повторные чтения не помогли (не удались, исход не выяснился), сообщение «будет обновляться сам» не остаётся
+        обещанием: после предела попыток оно становится «Обновите страницу…» и на карточке, и вверху страницы."""
         self.run_page(r'''
           LOST_RECHECK_MS = 0;
           const mode = {textContent: "", style: {}};
@@ -265,18 +268,42 @@ class LocalSave(unittest.TestCase):
           };
           api = localApi();
           await send(man.items[0], {option: 1}, stateEl);
-          if (!mode.textContent.includes("обновится ещё раз")) throw Error(mode.textContent);
-          await new Promise((done) => setTimeout(done, 30));
+          if (!mode.textContent.includes("будет обновляться сам")) throw Error(mode.textContent);
+          await new Promise((done) => setTimeout(done, 150));
           const want = "Связь с программой оборвалась — неизвестно, сохранился ли ответ. Обновите страницу и посмотрите, что показано на карточке.";
           if (shown.c1 !== want) throw Error("на карточке: " + shown.c1);
           if (mode.textContent !== "Карточка c1: " + want) throw Error("вверху страницы: " + mode.textContent);
         ''')
 
 
+    def test_recheck_stops_when_outcome_is_known(self):
+        """Повторные чтения идут, пока исход карточки не выяснится: перечитанный список подтвердил ответ — предупреждение снято,
+        чтения прекращаются (не все LOST_RECHECKS). Интервал по умолчанию — не больше секунды (слово владельца 29.11)."""
+        html = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
+        self.assertLessEqual(int(html.split("let LOST_RECHECK_MS = ", 1)[1].split(",", 1)[0]), 1000)
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0;
+          const mode = {textContent: "", style: {}};
+          document.getElementById = (id) => id === "mode-note" ? mode : null;
+          note = (text) => { mode.textContent = text; };
+          let reads = 0;
+          global.fetch = async (url) => {
+            if (url === "api/answer") throw new TypeError("Failed to fetch");
+            reads++;
+            return resp(200, {answers: reads >= 3 ? {c1: {id: "c1", version: "v1", kind: "option", option: 1, ts: "t9", source: "local"}} : {}});
+          };
+          api = localApi();
+          await send(man.items[0], {option: 1}, stateEl);
+          await new Promise((done) => setTimeout(done, 150));
+          if (reads !== 3) throw Error("чтений: " + reads);
+          if (mode.textContent !== "") throw Error("предупреждение не снято: " + mode.textContent);
+          if (shown.c1 !== "Ответ записан: список ответов с сервера его показывает") throw Error("на карточке: " + shown.c1);
+        ''')
+
     def test_recheck_keeps_text_typed_in_another_card(self):
-        """T277b-4: повторное чтение через несколько секунд после «неизвестно» перерисовывает карточки, но не стирает текст,
-        который человек уже набрал, но ещё не отправил, в другой карточке — ни когда её ответ не менялся (тот же элемент),
-        ни когда он изменился (карточка пересобрана, текст переносится). Настоящие cardFor и render, заглушки DOM."""
+        """T277b-4: повторные чтения после «неизвестно» перерисовывают карточки, но не стирают текст, который человек набирает
+        и ещё не отправил, в другой карточке — ни когда её ответ не менялся (тот же элемент), ни когда он изменился (карточка
+        пересобрана, текст переносится); символы, набранные во время самих чтений, тоже остаются. Настоящие cardFor и render."""
         html = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
         render_src = "function render() {\n" + html.split("  function render() {\n", 1)[1].split("\n  }\n", 1)[0] + "\n  }\n"
         body = r'''
@@ -307,15 +334,16 @@ class LocalSave(unittest.TestCase):
             global.fetch = async (url) => {
               if (url === "api/answer") throw new TypeError("Failed to fetch");
               reads++;
+              cards.c2.free.value += "x";                         // человек печатает, пока идёт чтение списка
               return resp(200, {answers: reads > 1 && c2Changes ? {c2: c2Answer} : {}});
             };
             api = localApi();
             await send(man.items[0], {option: 1}, stateEl);
-            await new Promise((done) => setTimeout(done, 30));
-            if (reads !== 2) throw Error(label + ": повторного чтения не было: " + reads);
+            await new Promise((done) => setTimeout(done, 150));
+            if (reads !== 1 + LOST_RECHECKS) throw Error(label + ": чтений списка: " + reads);
             const now = cards.c2;
             if (c2Changes && now === before) throw Error(label + ": карточка не перестроена");
-            if (now.free.value !== "неотправленный текст") throw Error(label + ": стёрт текст ответа: " + JSON.stringify(now.free.value));
+            if (now.free.value !== "неотправленный текст" + "x".repeat(reads)) throw Error(label + ": текст ответа: " + JSON.stringify(now.free.value));
             if (now.note.value !== "заметка") throw Error(label + ": стёрто примечание: " + JSON.stringify(now.note.value));
           }
         '''

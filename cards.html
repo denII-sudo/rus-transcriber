@@ -543,11 +543,11 @@ audio{width:100%;height:36px}
   }
   // applied: true — «Применить», false — сохранение ответа; fresh — список ответов с сервера перечитан;
   // head — «Связь с программой оборвалась» или «Программа ответила ошибкой». T277-4: «ответьте ещё раз» не советуем:
-  // перечитывание могло опередить запись, поэтому список перечитывается ещё раз (recheckLater)
+  // перечитывание могло опередить запись, поэтому список перечитывается снова, пока исход не выяснится (recheckLater)
   function lostText(applied, fresh, head) {
     const what = applied ? "применились ли ответы" : "сохранился ли ответ";
     const look = applied ? " состояние карточек" : ", что показано на карточке";
-    return `${head || LOST} — неизвестно, ${what}. ` + (fresh ? `Список ответов обновлён и обновится ещё раз через несколько секунд: посмотрите${look}.`
+    return `${head || LOST} — неизвестно, ${what}. ` + (fresh ? `Список ответов обновлён и ещё несколько секунд будет обновляться сам: посмотрите${look}.`
       : `Обновите страницу и посмотрите${look}.`);
   }
   // T277b-2: записано частично («Записано в базу, но файлы не обновлены», «Ответы сохранены, но конспекты не обновлены») —
@@ -556,7 +556,6 @@ audio{width:100%;height:36px}
     return `${String(message).replace(/[.\s]+$/, "")}. ` + (fresh ? "Список ответов обновлён: посмотрите состояние карточек."
       : "Обновите страницу и посмотрите состояние карточек.");
   }
-  let LOST_RECHECK_MS = 3000;
   // T277-1, T277b-1: «неизвестно» по каждой карточке — вверху страницы (карточка может уйти из «без ответа»). Предупреждение
   // карточки снимает только её собственный исход: удачный ответ на неё или перечитанное состояние, которое подтверждает
   // отправленное. Чужой ответ, «Применить» и ответ с отказом (rejected, stored:false) его не снимают.
@@ -587,16 +586,38 @@ audio{width:100%;height:36px}
       }
     }
   }
-  // повторное чтение через несколько секунд: первое могло опередить запись. Не вышло — не молча: тексты становятся
-  // «обновите страницу» (T277b-4); onFail — то же для сообщения «Применить»
-  function recheckLater(onFail) {
-    setTimeout(async () => {
-      try { answers = await api.load(); render(); }
-      catch (_) {
-        for (const [id, r] of lostRecords) if (r.fresh) { r.fresh = false; r.text = lostText(false, false, r.head); flash(id, r.text); }
-        lostSync(); if (onFail) onFail();
-      }
+  // Повторные чтения (слово владельца 29.11: «1 с или короче»; скорость человека непредсказуема): первое чтение могло опередить
+  // запись, поэтому список перечитывается каждую LOST_RECHECK_MS, пока исход всех карточек не выяснится, не больше
+  // LOST_RECHECKS раз. Не вышло — тексты становятся «Обновите страницу…» (T277b-4), не молча. Перерисовка по таймеру
+  // не трогает DOM, если карточки те же (render), и не стирает набранное (cardFor).
+  let LOST_RECHECK_MS = 1000, LOST_RECHECKS = 5, recheckLeft = 0, recheckRunning = false;
+  let applyLost = null;                // {box, text, head}: сообщение «неизвестно» у «Применить»
+  function refreshLost(fresh) {
+    for (const [id, r] of lostRecords) {
+      const text = lostText(false, fresh, r.head);
+      if (r.text !== text) { r.text = text; flash(id, text); }
+    }
+    if (lostRecords.size) lostSync();
+    if (applyLost) {
+      const text = lostText(true, fresh, applyLost.head);
+      if (applyLost.box.textContent === applyLost.text) applyLost.box.textContent = text;
+      applyLost.text = text;
+    }
+  }
+  function recheckLater() {
+    recheckLeft = LOST_RECHECKS;
+    if (recheckRunning) return;
+    recheckRunning = true;
+    const tick = () => setTimeout(async () => {
+      let ok = true;
+      try { answers = await api.load(); render(); } catch (_) { ok = false; }
+      if (ok) refreshLost(true);
+      recheckLeft--;
+      if (!lostRecords.size && !applyLost) { recheckRunning = false; return; }       // исход всех карточек известен
+      if (recheckLeft > 0) { tick(); return; }
+      recheckRunning = false; refreshLost(false); applyLost = null;
     }, LOST_RECHECK_MS);
+    tick();
   }
   async function cloudApi() {
     const db = await claude.use("db");
@@ -1048,8 +1069,12 @@ audio{width:100%;height:36px}
     // а если карточка пересобрана — элементу с тем же id
     const act = document.activeElement, active = act && act.id;
     const caret = act && typeof act.selectionStart === "number" ? [act.selectionStart, act.selectionEnd] : null;
-    list.replaceChildren(...(show.length ? show.map(cardFor) : [Object.assign(document.createElement("div"),
-      {className: "empty", textContent: emptyText()})]));
+    const next = show.length ? show.map(cardFor) : [Object.assign(document.createElement("div"),
+      {className: "empty", textContent: emptyText()})];
+    // те же карточки в том же порядке (перерисовка по таймеру после «неизвестно») — DOM не трогаем: фокус, курсор
+    // и набираемый текст остаются как есть
+    const cur = Array.from(list.children || []);
+    if (!(show.length && cur.length === next.length && next.every((el, i) => el === cur[i]))) list.replaceChildren(...next);
     if (cardObserver) list.querySelectorAll(".card").forEach(c => cardObserver.observe(c));
     else list.querySelectorAll(".card").forEach(c => {
       const id = c.dataset.id, key = `${id}#${c.dataset.rev}`;
@@ -1060,7 +1085,7 @@ audio{width:100%;height:36px}
       }
     });
     const back = act && list.contains(act) ? act : (active && $(active));
-    if (back) {
+    if (back && document.activeElement !== back) {
       back.focus();
       if (caret && back.setSelectionRange) { try { back.setSelectionRange(caret[0], caret[1]); } catch (_) {} }
     }
@@ -1179,7 +1204,7 @@ audio{width:100%;height:36px}
     const planned = typeof refreshPlanNow === "function" ? await refreshPlanNow() : true;
     if (!confirm((planned ? "Применить" : "Не удалось посчитать, что изменится: списка перед «Применить» нет. Всё равно применить") +
                  " сохранённые ответы к стенограмме? Ответ, который внести не получится, останется на карточке с причиной и следующим шагом; если слова места изменились, карточка может обновиться — тогда ответ останется в её истории, ответьте на неё заново.")) return;
-    const box = $("apply-report"); box.hidden = false; box.textContent = "Применяю…"; $("apply").disabled = true;
+    const box = $("apply-report"); box.hidden = false; box.textContent = "Применяю…"; $("apply").disabled = true; applyLost = null;
     try { const rep = await api.apply(); const lines = reportLines(rep, man.items);
       box.style.whiteSpace = "pre-line";
       box.textContent = (lines.length ? lines.join("\n") : "Применять нечего: новых ответов нет. Карточки, где нужно ваше действие, — в списке «без ответа».") +
@@ -1189,7 +1214,7 @@ audio{width:100%;height:36px}
         let fresh = true;
         try { answers = await api.load(); render(); } catch (_) { fresh = false; }
         const text = lostText(true, fresh, e.message); box.textContent = text;
-        recheckLater(() => { if (box.textContent === text) box.textContent = lostText(true, false, e.message); });
+        applyLost = {box, text, head: e.message}; recheckLater();
       } else if (e.partial) {          // T277b-2: записано частично — не «Не удалось применить»
         let fresh = true;
         try { answers = await api.load(); render(); } catch (_) { fresh = false; }
