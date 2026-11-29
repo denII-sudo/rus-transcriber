@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -119,6 +120,26 @@ class RemovableTests(Base):
         with self.assertRaises(ValueError):
             storage.check_local_path(self.stick / "state.sqlite3")
         storage.check_local_path(self.stick / "copy.sqlite3", allow_removable=True)
+
+    @unittest.skipUnless(WINDOWS, "тип диска проверяется только в Windows")
+    def test_backup_on_removable_drive_can_be_inspected_for_restore(self):
+        """T264-1: резерв, который программа положила на съёмный диск, читается мастером восстановления."""
+        core_conflicts.backup_store(self.stick / "copy.sqlite3")
+        with self.assertRaises(ValueError):
+            storage.open_snapshot_readonly(self.stick / "copy.sqlite3")   # общий читатель — по-прежнему не съёмный
+        info = core_conflicts.inspect_backup(self.stick / "copy.sqlite3")
+        self.assertTrue(info["restore_guard_locked"])
+        self.assertEqual(sorted(p.name for p in self.stick.iterdir()), ["copy.sqlite3"], "на носителе без следов")
+
+    def test_foreign_file_with_the_temporary_name_is_not_deleted(self):
+        """T264-6: имя временного файла на носителе занято (совпадение) — отказ, чужой файл цел."""
+        token = uuid.UUID(int=7)
+        foreign = self.stick / ("copy.sqlite3.incomplete-" + token.hex)
+        foreign.write_bytes(b"not ours")
+        with mock.patch.object(storage.uuid, "uuid4", return_value=token), self.assertRaises(FileExistsError):
+            core_conflicts.backup_store(self.stick / "copy.sqlite3")
+        self.assertEqual(foreign.read_bytes(), b"not ours")
+        self.assertFalse((self.stick / "copy.sqlite3").exists())
 
     def test_removable_destination_copies_through_local_folder(self):
         stages = []

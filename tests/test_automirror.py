@@ -108,6 +108,30 @@ class MirrorTests(unittest.TestCase):
         self.assertIn("last_success", self.mirror_status())
         self.assertEqual(self.launch(local(date(2030, 3, 4), 15, 0))["mirror"], "current")
 
+    def test_copy_after_restore_of_an_older_copy_is_mirrored(self):
+        """p: копия после восстановления не самой свежей копии — самая свежая и на другом диске, прежние целы."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        older = self.base / "older.sqlite3"
+        shutil.copyfile(self.main, older)
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        self.launch(local(monday + timedelta(days=1), 12, 0))
+        store = storage.open_store(older)
+        try:
+            user = store.db.execute("SELECT current_user_id FROM installations").fetchone()[0]
+            store.db.execute("UPDATE installations SET active=0")
+            store.db.execute("INSERT INTO installations VALUES (?, ?, 1)",
+                             ("10000000-0000-4000-8000-000000000004", user))
+        finally:
+            store.close()
+        os.replace(older, self.main)
+        result = self.launch(local(monday + timedelta(days=3), 9, 0))
+        self.assertEqual((result["state"], result["mirror"]), ("added", "added"), result)
+        names = [c["name"] for c in self.mirror_manifest()["copies"]]
+        self.assertEqual(names, ["state-2030-03-04.sqlite3", "state-2030-03-05.sqlite3", "state-2030-03-07.sqlite3"])
+        self.assertEqual(self.launch(local(monday + timedelta(days=4), 9, 0)).get("mirror"), "current")
+
     def test_same_volume_is_warned(self):
         self.write(local(date(2030, 3, 4), 10, 0))
         self.launch(local(date(2030, 3, 4), 12, 0))

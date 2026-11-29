@@ -31,6 +31,8 @@ WORDS = re.compile(r"windll|msvcrt|winreg|creationflags|taskkill|powershell|Scri
 ALLOWED = {
     # рабочий код: окно без консоли, процессы, блокировки — кандидаты на osdeps.py
     "buildinfo.py": "CREATE_NO_WINDOW у запуска git",
+    "cloudpaths.py": "БД-8а: признаки облака и сети (FindFirstFileW, GetDriveTypeW, cldapi, winreg); вне Windows — "
+                     "unknown, ветка Linux — к пилоту",
     "confirm.py": "окно подтверждения MessageBoxW, creationflags",
     "core.py": "kernel32, taskkill, creationflags при запуске задач",
     "documents.py": "msvcrt.locking",
@@ -52,6 +54,7 @@ ALLOWED = {
     "tests/run_parallel.py": "taskkill, creationflags (с условием os.name)",
     "tests/test_conflict_replace.py": "msvcrt.locking в проверке блокировки",
     "tests/test_download_hint.py": "путь .venv\\Scripts в ожидаемом тексте",
+    "tests/test_move_data_guard.py": "поиск PowerShell для проверки tools/move_data.ps1 (пропускается без него)",
     "tests/test_install_uninstall.py": "поиск PowerShell для install.ps1",
     "tests/test_install_update.py": "поиск PowerShell для install.ps1",
     "tests/test_install_stale.py": "поиск PowerShell для install.ps1",

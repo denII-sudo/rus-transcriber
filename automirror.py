@@ -204,7 +204,7 @@ def run(folder, config, now=None, tz=None):
         question = None
         if source is None or (newest is not None and (
                 newest["sha256"] == source["sha256"] or
-                autobackup._utc(newest["last_write"]) >= autobackup._utc(source["last_write"]))):
+                autobackup._order(newest) >= autobackup._order(source))):
             outcome = "current"
             if not mirror.manifest_path.exists():
                 mirror.save_manifest(theirs)
@@ -217,9 +217,10 @@ def run(folder, config, now=None, tz=None):
             except OSError as exc:
                 raise Failure("copy") from exc
             entry = {key: source[key] for key in ("name", "workday", "last_write", "taken_at", "size", "sha256",
-                                                  "summary", "restore_verified") if key in source}
+                                                  "summary", "restore_verified", "order_at") if key in source}
             entry["mirrored_at"] = at
-            if newest is not None and newest["workday"] == entry["workday"]:
+            # копия после восстановления (order_at) прежние не заменяет — как в auto
+            if newest is not None and newest["workday"] == entry["workday"] and "order_at" not in entry:
                 autobackup._replace(mirror, theirs, newest, staged, entry)
                 outcome = "replaced"
             else:
@@ -287,6 +288,9 @@ def view(status, now=None, tz=None):
         if question["kind"] == "small_limit":
             lines.append(f"Резервы на другом диске не помещаются в предел {question['limit_gb']:g} ГБ даже вчетвером: "
                          "самая старая и три свежие копии хранятся сверх предела. Поднимите предел.")
+        elif question["kind"] == "count":
+            lines.append(f"На другом диске хранится {question['count']} копий — больше программа не держит; самая "
+                         f"старая — за {question['oldest_workday']}. Ответ ниже относится к обоим местам.")
         else:
             lines.append(f"Резервы на другом диске достигли предела {question['limit_gb']:g} ГБ: хранится "
                          f"{question['count']} копий, самая старая — за {question['oldest_workday']}. Предел общий с "

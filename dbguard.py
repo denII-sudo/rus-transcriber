@@ -7,8 +7,13 @@ quick_check проверяет строение файла (страницы, д
 файл, её проверка начинается заново.
 
 Провал — запись в главную базу отклоняется (StorageError по-русски), чтение работает: человек может посмотреть
-и выгрузить. Занятость базы и иная ошибка открытия — не провал: проверка повторится при следующем открытии.
-Другие файлы баз (резервы, базы тестов и лаборатории) этот модуль не трогает.
+и выгрузить. Провал — только ответ SQLite о нарушенном строении файла (quick_check не «ok», коды SQLITE_CORRUPT и
+SQLITE_NOTADB); перед тем как запомнить провал, проверка повторяется. Занятость базы, ошибка открытия и ошибка
+чтения диска — не провал: проверка повторится при следующем открытии (S264-2).
+
+Чтение — живым читателем storage._connect_live_readonly (mode=ro, БД-2): основной файл и -wal не меняются, рядом
+может появиться или измениться -shm (на закрытой базе — ещё пустой -wal), их убирает следующее закрытие соединения
+на запись. Другие файлы баз (резервы, базы тестов и лаборатории) этот модуль не трогает.
 """
 import os
 import sqlite3
@@ -25,9 +30,9 @@ _RESULTS = {}                    # ключ файла -> итог провер�
 
 DAMAGED_TEXT = ("База записей не прошла проверку целостности (quick_check): файл базы повреждён. Запись в неё "
                 "остановлена, чтобы не испортить данные сильнее; чтение работает. Не удаляйте файлы базы "
-                "(state.sqlite3 и рядом -wal, -shm). Восстановите базу из резерва (экран «Резерв состояния» или "
-                "python rt.py db-restore РЕЗЕРВ.sqlite3) или сохраните копию папки данных и попросите помощи; "
-                "после восстановления перезапустите программу.")
+                "(state.sqlite3 и рядом -wal, -shm). Восстановите базу из резерва командой python rt.py db-restore "
+                "РЕЗЕРВ.sqlite3 (экран восстанавливать не умеет) или сохраните копию папки данных и попросите "
+                "помощи; после восстановления перезапустите программу.")
 
 
 class Damaged(storage.StorageError):
@@ -57,17 +62,38 @@ def is_main_db(path):
     return os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(str(_main_db())))
 
 
+# Первичные коды SQLite, которые означают нарушенное строение файла (S264-2). Остальные ошибки чтения — сбой
+# диска, файл на секунду держит антивирус или индексатор — не повреждение: проверка повторится.
+SQLITE_CORRUPT = 11
+SQLITE_NOTADB = 26
+_DAMAGE_WORDS = ("malformed", "not a database")
+
+
+def _is_damage(exc):
+    """True — SQLite сам сообщил о нарушенном строении файла; иначе (в том числе exc=None) — нет."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) in (SQLITE_CORRUPT, SQLITE_NOTADB)
+    text = str(exc).lower()                   # без кода (старый Python): по тексту SQLite
+    return any(word in text for word in _DAMAGE_WORDS)
+
+
 def quick_check(path):
     """Проверить файл базы только чтением. -> {"ok": True|False|None, "messages": [...], "seconds": float}.
 
     ok=None — проверить не удалось (база занята, файл не открылся): это не повреждение."""
     started = time.perf_counter()
     try:
-        db = storage._connect_readonly(path)
+        db = storage._connect_live_readonly(path)     # живая база: обычное mode=ro (БД-2), не снимок
     except storage.Busy:
         return {"ok": None, "reason": "busy", "messages": [], "seconds": round(time.perf_counter() - started, 3)}
     except storage.UnsupportedSchema as exc:   # первое же чтение отказало: «file is not a database» и подобное
         cause = exc.__cause__
+        if not _is_damage(cause):              # ошибка чтения диска, файл держит другая программа — не повреждение
+            return {"ok": None, "reason": "read", "messages": [type(cause or exc).__name__],
+                    "seconds": round(time.perf_counter() - started, 3)}
         return {"ok": False, "messages": [str(cause or exc)[:300]],
                 "seconds": round(time.perf_counter() - started, 3)}
     except (storage.StorageError, ValueError, OSError) as exc:
@@ -80,11 +106,23 @@ def quick_check(path):
     except sqlite3.DatabaseError as exc:
         if storage._is_busy(exc):
             result = {"ok": None, "reason": "busy", "messages": []}
-        else:                                  # «file is not a database», «malformed»: строение файла нарушено
+        elif _is_damage(exc):                  # «file is not a database», «malformed»: строение файла нарушено
             result = {"ok": False, "messages": [str(exc)[:300]]}
+        else:                                  # «disk I/O error» и подобное: проверить не удалось (S264-2)
+            result = {"ok": None, "reason": "read", "messages": [type(exc).__name__]}
     finally:
         db.close()
     result["seconds"] = round(time.perf_counter() - started, 3)
+    return result
+
+
+def _checked(path):
+    """quick_check, а провал — ещё раз: провал запоминается до перезапуска (S264-2)."""
+    result = quick_check(path)
+    if result["ok"] is False:
+        again = quick_check(path)
+        if again["ok"] is not False:
+            result = again
     return result
 
 
@@ -102,7 +140,7 @@ def ensure_checked(path=None):
         known = _RESULTS.get(key)
         if known is not None:
             return dict(known)
-        result = quick_check(path)
+        result = _checked(path)
         result["checked_at"] = datetime.now(timezone.utc).isoformat()
         if result["ok"] is not None:           # занятость не запоминаем: следующее открытие проверит снова
             _RESULTS[key] = result
@@ -140,13 +178,19 @@ def self_check_report():
     path = _main_db()
     if not path.is_file():
         return {"ok": True, "state": "absent", "note": "базы записей нет — проверять нечего"}
-    result = quick_check(path)
+    result = _checked(path)
+    if result["ok"] is False:                  # T264-3: провал виден не только в отчёте — запись тоже остановлена
+        key = _key(path)
+        if key is not None:
+            with _LOCK:
+                _RESULTS[key] = {**result, "checked_at": datetime.now(timezone.utc).isoformat()}
     if result["ok"] is None and result.get("reason") == "busy":
         return {"ok": True, "state": "not_checked", "seconds": result["seconds"],
                 "note": "база занята — проверка не выполнена, повторите позже"}
     if result["ok"] is None:
         return {"ok": False, "state": "unreadable", "seconds": result["seconds"],
-                "note": "файл базы не открылся для проверки (права доступа, путь или диск)"}
+                "note": "файл базы не открылся или не прочитался для проверки (права доступа, путь, диск или "
+                        "файл на время занят другой программой)"}
     out = {"ok": result["ok"], "state": "ok" if result["ok"] else "damaged", "seconds": result["seconds"]}
     if not result["ok"]:
         out["messages"] = result["messages"]
