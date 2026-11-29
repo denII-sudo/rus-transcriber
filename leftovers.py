@@ -85,12 +85,18 @@ class _Scan:
             self.skipped.append({"path": str(folder), "reason": type(ex).__name__})
 
     def flat(self, folder, pattern, kind):
-        info = _lstat(folder, self.skipped)      # папки резервов может не быть: это не пропуск
-        if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
-            return
+        """Просмотреть одну папку без вложенных. -> True, если это обычная папка (её вложенные можно смотреть).
+        Папки нет — не пропуск (папки резервов может не быть); ссылка, junction или не папка — пропуск (T275-5)."""
+        info = _lstat(folder, self.skipped)
+        if info is None:
+            return False
+        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            self.skipped.append({"path": str(folder), "reason": "not a plain folder"})
+            return False
         for entry in self._entries(folder):
             if pattern.match(entry.name):
                 self._consider(Path(entry.path), kind)
+        return True
 
     def tree(self, root, pattern, kind):
         before = len(self.skipped)
@@ -152,10 +158,13 @@ def find(database, roots=(), *, backups=None, now=None, min_age=MIN_AGE_SECONDS)
     checked = []
     if database is not None:
         backups = Path(backups) if backups is not None else database.parent / "db-backups"
-        folders = [database.parent, backups, backups / "auto", backups / "auto" / "suspect"]
-        for folder in folders:
+        checked.append(str(database.parent))
+        scan.flat(database.parent, INCOMPLETE_RE, "database_copy")
+        # вложенная папка — только если родитель обычная папка: через ссылку в родителе обход не идёт (T275-4)
+        for folder in (backups, backups / "auto", backups / "auto" / "suspect"):
             checked.append(str(folder))
-            scan.flat(folder, INCOMPLETE_RE, "database_copy")
+            if not scan.flat(folder, INCOMPLETE_RE, "database_copy"):
+                break
     for root in roots:
         checked.append(str(root))
         scan.tree(root, TEMP_DOCUMENT_RE, "document_temp")

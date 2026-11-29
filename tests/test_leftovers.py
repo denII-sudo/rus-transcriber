@@ -154,6 +154,35 @@ class FindLeftovers(unittest.TestCase):
         self.assertEqual(report["count"], 0)
         self.assertEqual(report["skipped"][0]["path"], str(link_root))
 
+    def test_link_in_backup_folder_path_is_reported_not_followed(self):
+        """T275-4, T275-5: db-backups или db-backups/auto — ссылка (junction): ни она, ни вложенные через неё
+        `auto`, `auto/suspect` не обходятся, а пропуск назван (поиск неполный)."""
+        outside = self.base / "снаружи"
+        touch(outside / "auto" / f"state.sqlite3.incomplete-{self.hex}")
+        touch(outside / "auto" / "suspect" / f"state.sqlite3.incomplete-{self.hex}")
+        backups = self.data / "db-backups"
+        try:
+            make_link_to_folder(outside, backups)
+        except OSError as ex:
+            self.skipTest(f"ссылку на папку здесь не создать: {ex}")
+        report = leftovers.find(self.db)
+        self.assertEqual(report["count"], 0)
+        self.assertEqual(report["skipped"], [{"path": str(backups), "reason": "not a plain folder"}])
+        self.assertNotIn(str(backups / "auto"), report["checked"])
+        os.rmdir(backups) if os.name == "nt" else os.unlink(backups)        # убрать саму ссылку, не цель
+        backups.mkdir()
+        make_link_to_folder(outside / "auto", backups / "auto")
+        report = leftovers.find(self.db)
+        self.assertEqual(report["count"], 0)
+        self.assertEqual(report["skipped"], [{"path": str(backups / "auto"), "reason": "not a plain folder"}])
+        self.assertNotIn(str(backups / "auto" / "suspect"), report["checked"])
+        # файл вместо папки резервов — тоже пропуск
+        os.rmdir(backups / "auto") if os.name == "nt" else os.unlink(backups / "auto")
+        (backups / "auto").write_bytes(b"x")
+        report = leftovers.find(self.db)
+        self.assertEqual(report["skipped"], [{"path": str(backups / "auto"), "reason": "not a plain folder"}])
+        self.assertTrue((outside / "auto" / f"state.sqlite3.incomplete-{self.hex}").exists())
+
     def test_missing_folders_and_entry_limit(self):
         report = leftovers.find(self.db, [self.base / "нет такой"])          # db-backups тоже нет: это не пропуск
         self.assertEqual(report["count"], 0)
@@ -214,6 +243,15 @@ class LeftoversReport(unittest.TestCase):
             report = core.leftovers_report()
         self.assertEqual([item["path"] for item in report["items"]], [str(self.copy)])
         self.assertIn("корни документов не проверены", report["note"])
+
+    def test_missing_database_is_named_as_incomplete_search(self):
+        """T275-5: рабочей базы нет — корни документов не получены: это сказано, блок не скрывается."""
+        self.db.unlink()
+        report = core.leftovers_report()
+        self.assertEqual(report["note"], "корни документов не проверены: рабочей базы нет")
+        self.assertEqual([item["path"] for item in report["items"]], [str(self.copy)])
+        self.db.mkdir()
+        self.assertIn("не обычный файл", core.leftovers_report()["note"])
 
     def test_self_check_part_never_fails(self):
         self.assertEqual(core.leftovers_summary()["count"], 2)

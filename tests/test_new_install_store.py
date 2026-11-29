@@ -76,9 +76,45 @@ class InstallationStoreTests(unittest.TestCase):
         report = recordings.prepare_installation_store()
         self.assertEqual((report["case"], report["ok"]), ("ready", True))
         self.assert_untouched(before, report)
-        # ни новой базы, ни .incomplete-*, ни служебных файлов: живой читатель, закрываясь последним, убирает -wal и
-        # -shm (S267-1; прежнее строгое утверждение до БД-2)
-        self.assertEqual(sorted(p.name for p in self.data.iterdir() if p.name.startswith("state")), ["state.sqlite3"])
+        # ни новой базы, ни .incomplete-*; живое чтение (БД-2) может оставить пустой -wal и -shm
+        names = {p.name for p in self.data.iterdir() if p.name.startswith("state")}
+        self.assertTrue({"state.sqlite3"} <= names <= {"state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"}, names)
+        wal = self.data / "state.sqlite3-wal"
+        self.assertTrue(not wal.exists() or wal.stat().st_size == 0)
+
+    def test_check_does_not_rewrite_database_when_another_process_writes(self):
+        """T275-2: пока проверка держит читателя, другой процесс записал и закрылся. Проверка (check_only, «базу не
+        меняет») не переписывает ни основной файл, ни -wal, а подтверждённое уже в основном файле (его перенёс
+        писатель при закрытии)."""
+        import uuid
+        self.make_store()
+        self.write_config({"recording_backend": "legacy_files"})
+        real = storage.Store.current_identity
+        seen = {}
+
+        def identity_then_foreign_write(store):
+            identity = real(store)
+            writer = storage.open_store(self.db)
+            try:
+                for _ in range(3):
+                    writer.db.execute("INSERT INTO local_users VALUES (?, ?, 't', 't')", (str(uuid.uuid4()), "x" * 65536))
+            finally:
+                writer.close()                                # не последним: проверка ещё открыта
+            seen["files"] = {name: _digest(self.data / name) for name in ("state.sqlite3", "state.sqlite3-wal")}
+            return identity
+        with mock.patch.object(storage.Store, "current_identity", identity_then_foreign_write):
+            report = recordings.prepare_installation_store(check_only=True)
+        self.assertEqual((report["case"], report["ok"], report["changed"]), ("selected", True, []))
+        self.assertEqual({name: _digest(self.data / name) for name in ("state.sqlite3", "state.sqlite3-wal")},
+                         seen["files"])
+        copy = self.data.parent / "copy" / "state.sqlite3"
+        copy.parent.mkdir()
+        copy.write_bytes(self.db.read_bytes())               # копия одного основного файла
+        store = storage.open_snapshot_readonly(copy)
+        try:
+            self.assertEqual(store.db.execute("SELECT count(*) FROM local_users").fetchone()[0], 4)
+        finally:
+            store.close()
 
     def test_existing_store_not_selected_gets_selected_without_changing_it(self):
         for config in (None, {"recording_backend": "legacy_files"}, {"recording_backend": "other"},

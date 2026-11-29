@@ -1075,7 +1075,11 @@ def leftovers_report():
     import storage
     database = Path(paths.STATE_DB)
     roots, note = [], None
-    if database.is_file():
+    if not database.exists():         # T275-5: поиск неполный — сказать, а не скрыть блок
+        note = "корни документов не проверены: рабочей базы нет"
+    elif not database.is_file():
+        note = "корни документов не проверены: рабочая база — не обычный файл"
+    else:
         try:
             store = recordings.open_store(readonly=True)
             try:
@@ -1127,9 +1131,16 @@ _SECOND_NAME_REFUSAL = (
     "изменено. Закройте программу и удалите это имя (сама база при этом останется) или укажите настоящий резерв")
 
 
+_UNKNOWN_NAME_REFUSAL = (
+    "Не удалось проверить, не второе ли «{path}» имя рабочей базы программы ({error}). Файл не открыт, ничего не "
+    "изменено: если это второе имя, SQLite прочитал бы прежнее состояние. Повторите позже или закройте программу")
+
+
 def _working_database_name(path):
     """Тот ли это файл, что рабочая база paths.STATE_DB: "same" — то же имя (та же папка и то же имя без учёта
-    регистра в Windows: SQLite найдёт тот же -wal), "second" — тот же файл под другим именем, None — другой файл."""
+    регистра в Windows: SQLite найдёт тот же -wal), "second" — тот же файл под другим именем, None — другой файл
+    (или рабочей базы либо самого файла нет). Сравнить не удалось (ошибка доступа) — отказ core.CoreError: файл
+    не открывать, как второе имя (T275-8)."""
     import paths
     database = Path(paths.STATE_DB)
     try:
@@ -1137,8 +1148,10 @@ def _working_database_name(path):
             return None
         given = Path(path)
         same_folder = os.path.samefile(given.parent if str(given.parent) else ".", database.parent)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as ex:
+        raise core.CoreError(_UNKNOWN_NAME_REFUSAL.format(path=path, error=type(ex).__name__)) from ex
     return "same" if same_folder and os.path.normcase(given.name) == os.path.normcase(database.name) else "second"
 
 
