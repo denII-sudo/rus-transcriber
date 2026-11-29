@@ -490,6 +490,14 @@ class PageErrors(unittest.TestCase):
                     self.assertIn("код", message)
         self.assertIn("изменилась", review_page.safe_error(storage.Conflict("x")))
 
+    def test_only_generic_error_is_marked_unknown(self):
+        """T277-2: общая фраза («не удалось обработать запрос») — исключение могло быть после записи, страница скажет
+        «неизвестно»; названная причина (версия, повреждённый запрос) — явный отказ."""
+        import review_page
+        self.assertTrue(review_page.safe_error(RuntimeError("x")).startswith(review_page.GENERIC_ERROR))
+        for ex in (ValueError("версия пакета изменилась"), json.JSONDecodeError("x", "y", 0)):
+            self.assertFalse(review_page.safe_error(ex).startswith(review_page.GENERIC_ERROR), ex)
+
     def test_http_apply_error_names_reason_without_exception_text(self):
         with tempfile.TemporaryDirectory(dir=_TMP) as temp:
             root = Path(temp)
@@ -548,6 +556,7 @@ class PageErrors(unittest.TestCase):
                         self.assertNotIn("чужой", error)
                         self.assertIn("код", error)
                         self.assertNotEqual(error, "не удалось обработать запрос")
+                        self.assertIs(json.loads(text).get("unknown"), True)       # T277-2: исход неизвестен
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)

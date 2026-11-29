@@ -93,8 +93,10 @@ class LocalSave(unittest.TestCase):
 
     def test_lost_reply_after_commit_is_unknown_not_a_refusal(self):
         """К29-3: ответ самого POST не пришёл (сервер мог записать): не «Не сохранилось: Failed to fetch», а «неизвестно»;
-        список с сервера перечитывается и в сообщении так сказано."""
+        список с сервера перечитывается сразу и ещё раз позже (T277-4); «ответьте ещё раз» не советуем."""
         self.run_page(r'''
+          LOST_RECHECK_MS = 0;
+          const banner = []; note = (text) => banner.push(text);
           let reads = 0;
           global.fetch = async (url) => {
             if (url === "api/answer") throw new TypeError("Failed to fetch");      // обрыв после записи
@@ -102,10 +104,15 @@ class LocalSave(unittest.TestCase):
           };
           api = localApi();
           await send(man.items[0], {option: 1}, stateEl);
+          const want = "Связь с программой оборвалась — неизвестно, сохранился ли ответ. Список ответов обновлён и обновится "
+            + "ещё раз через несколько секунд: посмотрите, что показано на карточке.";
           if (reads !== 1) throw Error("список не перечитан: " + reads);
-          if (shown.c1 !== "Связь с программой оборвалась — неизвестно, сохранился ли ответ. Список ответов обновлён: "
-              + "посмотрите, что показано на карточке, и при необходимости ответьте ещё раз.") throw Error("показано: " + shown.c1);
+          if (shown.c1 !== want) throw Error("показано: " + shown.c1);
+          if (banner[banner.length - 1] !== want) throw Error("нет сообщения вверху страницы: " + banner);
+          if (want.includes("ответьте")) throw Error(want);
           if (stateEl.textContent.startsWith("Не сохранилось")) throw Error(stateEl.textContent);
+          await new Promise((done) => setTimeout(done, 30));
+          if (reads !== 2) throw Error("повторного перечитывания нет: " + reads);
           // перечитать тоже не удалось
           global.fetch = async () => { throw new TypeError("Failed to fetch"); };
           await send(man.items[0], {option: 1}, stateEl);
@@ -113,32 +120,71 @@ class LocalSave(unittest.TestCase):
               + "Обновите страницу и посмотрите, что показано на карточке.") throw Error("показано: " + shown.c1);
         ''')
 
-    def test_unreadable_success_reply_is_also_unknown(self):
-        """К29-3: сервер ответил 200, но тело не читается — результат тоже неизвестен; а ответ не 2xx не читается — отказ."""
+    def test_unknown_message_stays_when_card_leaves_the_list(self):
+        """T277-1: после перечитывания карточка может стать отвеченной и уйти из «без ответа» — на карточке сообщение
+        показать негде (flash её не находит). Оно остаётся вверху страницы и снимается следующим удачным ответом."""
         self.run_page(r'''
-          global.fetch = async () => ({ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); }});
-          let lost = null;
-          try { await localApi().apply(); } catch (e) { lost = e; }
-          if (!lost || !lost.lost) throw Error("не помечено как обрыв: " + (lost && lost.message));
-          global.fetch = async () => ({ok: false, status: 500, json: async () => { throw new SyntaxError("не JSON"); }});
-          let refused = null;
-          try { await localApi().apply(); } catch (e) { refused = e; }
-          if (!refused || refused.lost || refused.message !== "500") throw Error("отказ принят за обрыв: " + (refused && refused.message));
+          LOST_RECHECK_MS = 0;
+          const mode = {textContent: ""};
+          document.getElementById = (id) => id === "mode-note" ? mode : null;
+          note = (text) => { mode.textContent = text; };
+          flash = () => {};                                        // карточки на экране нет
+          global.fetch = async (url) => {
+            if (url === "api/answer") throw new TypeError("Failed to fetch");
+            return resp(200, {answers: {}});
+          };
+          api = localApi();
+          await send(man.items[0], {option: 1}, stateEl);
+          if (!mode.textContent.startsWith("Связь с программой оборвалась — неизвестно, сохранился ли ответ.")) throw Error(mode.textContent);
+          global.fetch = async (url) => url === "api/answer" ? resp(200, {accepted: [{id: "c1", answer: "нет"}]}) : resp(200, {answers: {}});
+          await send(man.items[0], {option: 1}, stateEl);
+          if (mode.textContent !== "") throw Error("сообщение не снято: " + mode.textContent);
+          mode.textContent = "Другое сообщение страницы";               // чужое сообщение следующий ответ не стирает
+          await send(man.items[0], {option: 1}, stateEl);
+          if (mode.textContent !== "Другое сообщение страницы") throw Error(mode.textContent);
+        ''')
+
+    def test_server_error_is_not_always_a_refusal(self):
+        """T277-2: исключение на сервере могло случиться после записи — ошибка без явного отказа это «неизвестно».
+        Отказ — только ответ с текстом сервера, без признака unknown и не 5xx; «не 2xx = отказ» тест не закрепляет."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0;
+          note = () => {};
+          const attempt = async (reply) => {
+            global.fetch = async (url) => url === "api/apply" ? reply : resp(200, {answers: {}});
+            try { await localApi().apply(); return null; } catch (e) { return e; }
+          };
+          let e = await attempt(resp(400, {error: "не удалось обработать запрос (код: OSError)", unknown: true}));
+          if (!e || !e.lost || e.message !== "Программа ответила ошибкой") throw Error("общая ошибка принята за отказ: " + (e && e.message));
+          e = await attempt(resp(500, {error: "что-то"}));
+          if (!e || !e.lost) throw Error("5xx принят за отказ");
+          e = await attempt({ok: false, status: 400, json: async () => { throw new SyntaxError("не JSON"); }});
+          if (!e || !e.lost) throw Error("нечитаемый ответ принят за отказ");
+          e = await attempt({ok: true, status: 200, json: async () => { throw new SyntaxError("не JSON"); }});
+          if (!e || !e.lost || e.message !== "Связь с программой оборвалась") throw Error("нечитаемый успех: " + (e && e.message));
+          e = await attempt(resp(400, {error: "версия пакета изменилась"}));
+          if (!e || e.lost || e.message !== "версия пакета изменилась") throw Error("явный отказ принят за неизвестное: " + (e && e.message));
+          // на карточке: ошибка сервера — «Программа ответила ошибкой — неизвестно, …», не «Не сохранилось»
+          global.fetch = async (url) => url === "api/answer" ? resp(400, {error: "не удалось обработать запрос (код: OSError)", unknown: true})
+                                                              : resp(200, {answers: {}});
+          api = localApi();
+          await send(man.items[0], {option: 1}, stateEl);
+          if (!shown.c1.startsWith("Программа ответила ошибкой — неизвестно, сохранился ли ответ.")) throw Error("показано: " + shown.c1);
         ''')
 
     def test_lost_text_for_apply_and_page_uses_it(self):
         """К29-3: у «Применить» — свои слова; обработчик кнопки различает обрыв и отказ (проверка по тексту страницы)."""
         self.run_page(r'''
           if (lostText(true, true) !== "Связь с программой оборвалась — неизвестно, применились ли ответы. "
-              + "Список ответов обновлён: посмотрите состояние карточек.") throw Error(lostText(true, true));
-          if (lostText(true, false) !== "Связь с программой оборвалась — неизвестно, применились ли ответы. "
+              + "Список ответов обновлён и обновится ещё раз через несколько секунд: посмотрите состояние карточек.") throw Error(lostText(true, true));
+          if (lostText(true, false, "Программа ответила ошибкой") !== "Программа ответила ошибкой — неизвестно, применились ли ответы. "
               + "Обновите страницу и посмотрите состояние карточек.") throw Error(lostText(true, false));
         ''')
         html = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
         handler = html.split('$("apply").onclick', 1)[1].split("async function start()", 1)[0]
         self.assertIn("e.lost", handler)
-        self.assertIn("lostText(true, fresh)", handler)
-        self.assertIn('"Не удалось применить: " + e.message', handler)           # отказ сервера — как прежде
+        self.assertIn("lostText(true, fresh, e.message)", handler)
+        self.assertIn('"Не удалось применить: " + e.message', handler)           # явный отказ сервера — как прежде
 
 
 @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")

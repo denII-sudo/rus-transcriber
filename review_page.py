@@ -54,6 +54,9 @@ SAFE_ERRORS = (
 )
 
 
+GENERIC_ERROR = "не удалось обработать запрос"
+
+
 def safe_error(ex):
     """Причина ошибки запроса по-русски для страницы: известная причина или общая фраза с кодом.
     Текст исключения, пути и ответы на страницу не попадают."""
@@ -77,7 +80,7 @@ def safe_error(ex):
         for known in SAFE_ERRORS:
             if message == known or message.startswith(known + ":"):
                 return known
-    return f"не удалось обработать запрос (код: {code})"
+    return f"{GENERIC_ERROR} (код: {code})"
 
 
 class ExclusiveHTTPServer(ThreadingHTTPServer):
@@ -344,7 +347,7 @@ def apply_plan(json_path, markdown):
         rows.append({**row, "group": "change", "context": context(aid, view, spot, center)})
     # К29-1: соседние слова строки взяты из текста до «Применить»; если их место меняет другая карточка списка,
     # строка называет её номер — страница не обещает «в тексте будет» без оговорки
-    mine = {r["id"]: set((places.get(r["id"]) or {}).get("word_ids") or []) for r in rows if r["group"] == "change"}
+    mine = {r["id"]: set((places.get(r["id"]) or items.get(r["id"]) or {}).get("word_ids") or []) for r in rows if r["group"] == "change"}
     for r in rows:
         if r["group"] == "change" and r.get("context"):
             near = [o for o in mine if o != r["id"] and mine[o] & windows.get(r["id"], set())]
@@ -623,7 +626,9 @@ def main():
                     return self._send(200, {"heard": text, "match": P.match(text, item)})
             except Exception as ex:
                 print(f"[page] ошибка запроса: {type(ex).__name__}", file=sys.stderr, flush=True)
-                return self._send(400, {"error": safe_error(ex)})
+                error = safe_error(ex)
+                # T277-2: общая фраза — исключение могло случиться и после записи; страница скажет «неизвестно»
+                return self._send(400, {"error": error, **({"unknown": True} if error.startswith(GENERIC_ERROR) else {})})
             self._send(404, {"error": "не найдено"})
 
     srv, port = bind_free_port(a.port, H)

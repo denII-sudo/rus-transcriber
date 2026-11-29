@@ -522,28 +522,37 @@ audio{width:100%;height:36px}
   }
   const RELOAD_FAILED = "Сохранено, но список ответов не обновился — обновите страницу";
   // К29-3: сервер записывает до ответа, поэтому обрыв связи после записи оставляет результат неизвестным:
-  // это не «Не сохранилось». Отказ сервера (код не 2xx с текстом) обрывом не считается.
+  // это не «Не сохранилось». T277-2: ошибка сервера тоже не всегда отказ — исключение могло случиться после записи.
+  // Отказом считается только ответ с текстом, который сервер дал сам (без признака unknown и не 5xx).
   const LOST = "Связь с программой оборвалась";
+  const FAILED = "Программа ответила ошибкой";
+  const lostError = (head) => Object.assign(new Error(head), {lost: true});
   async function post(url, body) {
     let r, j;
-    try {
-      r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-      j = await r.json();
-    } catch (e) {
-      if (r && !r.ok) throw new Error(r.status);
-      throw Object.assign(new Error(LOST), {lost: true});
-    }
-    if (!r.ok) throw new Error(j.error || r.status);
-    return j;
+    try { r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}); }
+    catch (e) { throw lostError(LOST); }
+    try { j = await r.json(); } catch (e) { throw lostError(r.ok ? LOST : FAILED); }
+    if (r.ok) { clearLost(); return j; }       // сервер ответил: прежнее «неизвестно» снимается
+    if (typeof j.error === "string" && j.error && !j.unknown && r.status < 500) throw new Error(j.error);
+    throw lostError(FAILED);
   }
-  // applied: true — «Применить», false — сохранение ответа; fresh — список ответов с сервера перечитан
-  function lostText(applied, fresh) {
+  // applied: true — «Применить», false — сохранение ответа; fresh — список ответов с сервера перечитан;
+  // head — «Связь с программой оборвалась» или «Программа ответила ошибкой». T277-4: «ответьте ещё раз» не советуем:
+  // перечитывание могло опередить запись, поэтому список перечитывается ещё раз (recheckLater)
+  function lostText(applied, fresh, head) {
     const what = applied ? "применились ли ответы" : "сохранился ли ответ";
     const look = applied ? " состояние карточек" : ", что показано на карточке";
-    const again = applied ? "" : ", и при необходимости ответьте ещё раз";
-    return `${LOST} — неизвестно, ${what}. ` +
-      (fresh ? `Список ответов обновлён: посмотрите${look}${again}.` : `Обновите страницу и посмотрите${look}.`);
+    return `${head || LOST} — неизвестно, ${what}. ` + (fresh ? `Список ответов обновлён и обновится ещё раз через несколько секунд: посмотрите${look}.`
+      : `Обновите страницу и посмотрите${look}.`);
   }
+  let LOST_RECHECK_MS = 3000, lostShown = "";
+  function recheckLater() {
+    setTimeout(async () => { try { answers = await api.load(); render(); } catch (_) {} }, LOST_RECHECK_MS);
+  }
+  // T277-1: сообщение «неизвестно» — вверху страницы, а не только на карточке: после перечитывания карточка может уйти
+  // из показанных (фильтр «без ответа»). Следующий удачный ответ его снимает.
+  function lostNote(text) { lostShown = text; note(text, "warn"); }
+  function clearLost() { if (lostShown && $("mode-note").textContent === lostShown) note(""); lostShown = ""; }
   async function cloudApi() {
     const db = await claude.use("db");
     const assets = await claude.use("assets");
@@ -691,7 +700,8 @@ audio{width:100%;height:36px}
       if (e.lost) {          // К29-3: ответ мог быть записан — взять список с сервера и сказать, что результат неизвестен
         let fresh = true;
         try { answers = await api.load(); render(); } catch (_) { fresh = false; }
-        flash(it.id, lostText(false, fresh));
+        const text = lostText(false, fresh, e.message);
+        lostNote(text); flash(it.id, text); recheckLater();
         return;
       }
       // Н-А2: карточку могли перерисовать — сообщение в её нынешний элемент состояния, а не в снятый с экрана
@@ -1115,7 +1125,7 @@ audio{width:100%;height:36px}
       if (e.lost) {          // К29-3: ответы могли быть применены — перечитать и сказать, что результат неизвестен
         let fresh = true;
         try { answers = await api.load(); render(); } catch (_) { fresh = false; }
-        box.textContent = lostText(true, fresh);
+        box.textContent = lostText(true, fresh, e.message); recheckLater();
       } else box.textContent = "Не удалось применить: " + e.message;
     }
     finally { $("apply").disabled = false; }
