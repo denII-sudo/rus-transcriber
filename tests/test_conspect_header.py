@@ -302,6 +302,27 @@ class RecheckO260Tests(unittest.TestCase):
             self.assertEqual(done.count("Создан моделью"), 1)
             self.assertIn("Составлен: ИИ-агентом\n", done)
 
+    def test_o271_2_model_reply_with_its_own_created_by_line_still_gets_the_caveat(self):
+        import core_screen
+        for theirs in ("Создан моделью по стенограмме.", "Создан моделью, проверено Claude."):
+            with self.subTest(theirs):
+                text = f"# Конспект\n\n{theirs}\n\nТекст модели."
+                obj = v1_obj(template=text)
+                first, _ = conspect.render(obj, data(title="Планёрка"))             # первый файл
+                self.assertTrue(first.startswith(LEAD + conspect.INFO_MARK + "\n"), first)
+                self.assertTrue(first.endswith("\n\n" + text), first)               # слова модели на месте
+                self.assertIn("Составлен: моделью OpenAI через OpenCode\n", first)
+                self.assertEqual(conspect.render(obj, data(title="Планёрка"))[0], first)       # пересборка
+                header, sections = core_screen._conspect_screen_text(obj, lambda: data(title="Планёрка"))
+                self.assertIn("Создан моделью; проверка человеком не подтверждена.", header)         # экран
+                self.assertIn(theirs, "\n\n".join(item["text"] for item in sections))
+                done, _ = conspect.render(dict(obj, analysis_revision=3), data(title="Планёрка"))
+                self.assertTrue(done.startswith("# Конспект\n\nСоздан моделью.\n\n" + conspect.INFO_MARK), done)
+                self.assertNotIn("проверка человеком не подтверждена", done)          # оговорка программы снята
+                self.assertTrue(done.endswith("\n\n" + text), done)                  # строка модели осталась
+                changed, _ = conspect.render(dict(obj, analysis_revision=3), dict(data(), source_revision=4))
+                self.assertTrue(changed.startswith(LEAD + conspect.INFO_MARK), changed)
+
     def test_o271_1_foreign_words_after_created_by_model_are_never_rewritten(self):
         mine = "# Конспект\n\nСоздан моделью Claude по стенограмме.\n\nИтог встречи."
         for revision in (2, 3):
