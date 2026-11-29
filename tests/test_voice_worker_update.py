@@ -214,7 +214,7 @@ class VoiceWorkerUpdate(unittest.TestCase):
                 self.assertEqual(source.read_bytes(), source_before)
                 target = profile_path
                 if confirmed:
-                    self.assertEqual(len(status.data["learned"]), 1)
+                    self.assertEqual(status.data["learned"], [source.name])
                     self.assertTrue(target.is_file())
                     self.assertEqual(Path(status.data["backup"]).read_bytes(), profile_before)
                 else:
@@ -348,7 +348,7 @@ class VoiceWorkerUpdate(unittest.TestCase):
             with patch.object(paths, "GROUPS", groups), patch.object(paths, "JOBS", jobs), \
                  patch.object(worker, "load_audio", return_value=np.zeros(48000)):
                 target, _, learned = worker.prepare_group_voice_profile("demo-group", audio, FakeEmbedder(), [], {})
-            self.assertEqual(len(learned), 1)
+            self.assertEqual(learned, ["demo.transcript.json"])
             stored = json.loads(target.read_text(encoding="utf-8"))
             self.assertEqual(stored["version"], voices.PROFILE_VERSION)
             self.assertIn("Анна", stored["speakers"])

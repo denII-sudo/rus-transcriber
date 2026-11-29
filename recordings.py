@@ -105,6 +105,12 @@ def document_backend_hint(document_path):
         return None
 
 
+# S281: одна подсказка для всех мест, где базы нет (отказ open_for_document, экран, db-init при created):
+# записи прежнего файлового режима рядом с аудио в базу не переносятся, но читаются.
+LEGACY_FILES_HINT = ("старые файлы записей (прежний файловый режим) в базу не переносятся; их можно прочитать: "
+                     "read_legacy_files (rt.py legacy-read)")
+
+
 def open_for_document(document_path, path=None, readonly=False):
     """Открыть Store записи, чей документ лежит по document_path.
 
@@ -115,7 +121,7 @@ def open_for_document(document_path, path=None, readonly=False):
         path = paths.STATE_DB
     hint = document_backend_hint(document_path)
     if not Path(path).is_file():
-        raise storage.StorageError("SQLite database is missing for this recording")
+        raise storage.StorageError("SQLite database is missing for this recording; " + LEGACY_FILES_HINT)
     store = open_store(path, readonly=readonly)
     try:
         binding = resolve_document(store, document_path)
@@ -1132,7 +1138,7 @@ def prepare_installation_store(check_only=False):
                         "Восстановите базу из резерва (`rt.py db-restore`). Новая пустая база не создаётся, "
                         "чтобы не скрыть потерю; настройки не изменены.")
         if check_only:
-            return done("created", True, f"Будет создана база записей: {db}.")
+            return done("created", True, f"Будет создана база записей: {db}. Примечание: {LEGACY_FILES_HINT}.")
         try:
             initialize_store(db, display_name="").close()
         except (OSError, ValueError, sqlite3.Error, storage.StorageError) as ex:
@@ -1150,5 +1156,6 @@ def prepare_installation_store(check_only=False):
         return failed(f"база {db} есть, но выбрать её не удалось; запустите `rt.py db-init` снова", ex)
     result["changed"].append("config.json")
     if created:
-        return done("created", True, f"База записей создана: {db}. Записи будут храниться в базе.")
+        return done("created", True, f"База записей создана: {db}. Записи будут храниться в базе. "
+                    f"Примечание: {LEGACY_FILES_HINT}.")
     return done("selected", True, f"База записей есть: {db}. Выбрано хранение записей в ней; база не изменена.")
