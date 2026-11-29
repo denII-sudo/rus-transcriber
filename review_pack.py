@@ -94,19 +94,35 @@ ANCHOR_CONFLICT_WHY = "не применён: карточка этого мес
 # Э292-1: у отказа по карточке, которую не сверить с нынешними словами (её версии стенограммы нет в базе или снимок
 # повреждён; уточнение начинается с SOURCE_UNAVAILABLE ниже), первая строка — не «слова изменились»: их не сверяли
 SOURCE_CONFLICT_WHY = "не применён: карточку не удалось сверить с нынешними словами места"
-# код этой причины рядом с уточнениями (remember_outcome_details): облако уточнений не получает, а код — получает
+# T295-4: у отказа по ответу, задевающему слова вне карточки (уточнение FREE_OUTSIDE ниже), первая строка — не
+# «слова изменились»: слова на месте, ответ шире карточки
+FREE_OUTSIDE_WHY = "не применён: ответ меняет слова за пределами места карточки"
+# коды этих причин рядом с уточнениями (remember_outcome_details): облако уточнений не получает, а код — получает
 SOURCE_UNAVAILABLE_CAUSE = "source_unavailable"
+ANCHOR_CAUSE = "anchor"
+FREE_OUTSIDE_CAUSE = "free_outside"
+CAUSE_WHY = {ANCHOR_CAUSE: ANCHOR_CONFLICT_WHY, SOURCE_UNAVAILABLE_CAUSE: SOURCE_CONFLICT_WHY,
+             FREE_OUTSIDE_CAUSE: FREE_OUTSIDE_WHY}
+
+
+def detail_cause(details):
+    """Код причины отказа apply_conflict по тексту уточнений (нынешнему или прежнему) — или None: причина
+    «слова изменились» (WORDS_CHANGED) и отказ без уточнения — общая строка OUTCOME_REASONS["apply_conflict"]."""
+    texts = [str(x) for x in details or ()]
+    if any(x.startswith(ANCHOR_DETAIL_PREFIX) for x in texts):
+        return ANCHOR_CAUSE
+    if any(x.startswith((SOURCE_UNAVAILABLE, PREV_SOURCE_UNAVAILABLE)) for x in texts):
+        return SOURCE_UNAVAILABLE_CAUSE
+    if any(x.startswith(FREE_OUTSIDE) for x in texts):
+        return FREE_OUTSIDE_CAUSE
+    return None
 
 
 def outcome_why(outcome, details, cause=None):
-    """Первая строка исхода: OUTCOME_REASONS; у отказа по привязке перенесённого места — ANCHOR_CONFLICT_WHY,
-    у отказа по карточке, которую не сверить (уточнение SOURCE_UNAVAILABLE или код cause), — SOURCE_CONFLICT_WHY."""
+    """Первая строка исхода: OUTCOME_REASONS; у отказа apply_conflict с особой причиной (по уточнениям или коду
+    cause) — CAUSE_WHY: привязка перенесённого места, карточка, которую не сверить, ответ за словами карточки."""
     if outcome == "apply_conflict":
-        texts = [str(x) for x in details or ()]
-        if any(x.startswith(ANCHOR_DETAIL_PREFIX) for x in texts):
-            return ANCHOR_CONFLICT_WHY
-        if cause == SOURCE_UNAVAILABLE_CAUSE or any(x.startswith(SOURCE_UNAVAILABLE) for x in texts):
-            return SOURCE_CONFLICT_WHY
+        return CAUSE_WHY.get(detail_cause(details) or cause, OUTCOME_REASONS[outcome])
     return OUTCOME_REASONS[outcome]
 
 
@@ -2367,17 +2383,12 @@ def _answer_state(answer, applied_sig, event, place_event=None):
 
 def outcome_cause(remembered, stale):
     """Э292-1: код причины отказа для первой строки (и для облака, которое уточнений не получает).
-    remembered — записанные уточнения этого ответа: код cause или (у отказа, записанного до кода) уточнение,
-    начатое прежним или нынешним текстом SOURCE_UNAVAILABLE (T295-2: сами уточнения в облако не уходят, только
-    вывод из них). Другие записанные уточнения — другая причина: stale её не подменяет (T295-1). Уточнений нет —
-    по stale: карточку без версии стенограммы в базе и сейчас не сверить (ответ поверх внесённого так не
+    remembered — записанные уточнения этого ответа: код cause или (у отказа, записанного до кода) вывод из текста
+    уточнений, detail_cause (T295-2, T295-4: сами уточнения в облако не уходят, только вывод из них). Другие
+    записанные уточнения — другая причина: stale её не подменяет (T295-1). Уточнений нет — по stale: карточку без версии стенограммы в базе и сейчас не сверить (ответ поверх внесённого так не
     проверяется — его вызывающий в stale не передаёт)."""
     if remembered:
-        if remembered.get("cause"):
-            return remembered["cause"]
-        if any(str(x).startswith((SOURCE_UNAVAILABLE, PREV_SOURCE_UNAVAILABLE)) for x in remembered.get("detail") or []):
-            return SOURCE_UNAVAILABLE_CAUSE
-        return None
+        return remembered.get("cause") or detail_cause(remembered.get("detail"))
     return SOURCE_UNAVAILABLE_CAUSE if stale else None
 
 
@@ -2472,8 +2483,9 @@ def remember_outcome_details(json_path, details):
         rows = [x for x in rows or [] if x]
         if rows:
             kept[aid] = {"ts": ts, "source": source, "detail": rows}
-            if any(str(x).startswith(SOURCE_UNAVAILABLE) for x in rows):
-                kept[aid]["cause"] = SOURCE_UNAVAILABLE_CAUSE   # Э292-1: облако уточнений не получает, код — да
+            cause = detail_cause(rows)
+            if cause:
+                kept[aid]["cause"] = cause      # Э292-1, T295-4: облако уточнений не получает, код — да
         else:
             kept.pop(aid, None)
     if kept == before:

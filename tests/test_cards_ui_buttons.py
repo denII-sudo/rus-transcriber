@@ -273,6 +273,23 @@ class SourceCheckStates(unittest.TestCase):
         self.assertEqual(review_pack.answer_states_of(self.store(), self.MAN, outcome_details=False)["r1"]["why"],
                          review_pack.OUTCOME_REASONS["apply_conflict"])
 
+    def test_free_outside_first_line(self):
+        """T295-4: отказ по ответу, задевающему слова вне карточки, — первая строка не говорит, что слова изменились
+        или их исправила другая правка; в облаке (без уточнений, без кода — запись до кода) — та же строка."""
+        why = review_pack.FREE_OUTSIDE_WHY
+        self.assertNotIn("изменил", why)
+        self.assertNotIn("исправил", why)
+        self.assertEqual(review_pack.outcome_why("apply_conflict", [review_pack.FREE_OUTSIDE]), why)
+        self.assertEqual(review_pack.detail_cause([review_pack.FREE_OUTSIDE]), review_pack.FREE_OUTSIDE_CAUSE)
+        for details in (True, False):
+            row = review_pack.answer_states_of(self.store(detail=[review_pack.FREE_OUTSIDE]), self.MAN,
+                                               outcome_details=details)["r1"]
+            self.assertEqual(row["why"], why)
+            self.assertEqual("detail" in row, details)
+        coded = self.store(detail=[review_pack.FREE_OUTSIDE], cause=review_pack.FREE_OUTSIDE_CAUSE)
+        self.assertEqual(review_pack.answer_states_of(coded, self.MAN, outcome_details=False)["r1"]["why"], why)
+        self.assertIsNone(review_pack.detail_cause([review_pack.WORDS_CHANGED + self.STEP]))
+
     def test_cloud_old_refusal_without_code(self):
         """T295-2: старый отказ (прежний текст, кода нет), версия в базе есть (повреждённый снимок — не в stale):
         и в облаке первая строка новая, уточнения туда не уходят."""
@@ -282,14 +299,17 @@ class SourceCheckStates(unittest.TestCase):
         self.assertNotIn("detail", row)
 
     def test_stale_does_not_override_other_cause(self):
-        """T295-1: у карточки без версии в базе отказ по другой причине (ответ за словами карточки, слова
-        изменились) — общая первая строка, и локально, и в облаке; так же у ответа поверх внесённого."""
-        for other in (review_pack.FREE_OUTSIDE, review_pack.WORDS_CHANGED + self.STEP):
+        """T295-1, T295-4: у карточки без версии в базе отказ по другой записанной причине — её первая строка, и
+        локально, и в облаке: ответ за словами карточки — «за пределами места», слова изменились — «изменились»;
+        так же у ответа поверх внесённого."""
+        changed = review_pack.OUTCOME_REASONS["apply_conflict"]
+        for other, why in ((review_pack.FREE_OUTSIDE, review_pack.FREE_OUTSIDE_WHY),
+                           (review_pack.WORDS_CHANGED + self.STEP, changed)):
             for details in (True, False):
                 with self.subTest(other=other, details=details):
                     row = review_pack.answer_states_of(self.store(detail=[other]), self.MAN,
                                                        outcome_details=details, stale={"r1"})["r1"]
-                    self.assertEqual(row["why"], review_pack.OUTCOME_REASONS["apply_conflict"])
+                    self.assertEqual(row["why"], why)
         over = dict(self.store(), applied_answers={"r1": ["option", 1, None]})
         row = review_pack.answer_states_of(over, self.MAN, outcome_details=False, stale={"r1"})["r1"]
         self.assertNotEqual(row["why"], review_pack.SOURCE_CONFLICT_WHY)
@@ -331,7 +351,7 @@ class Texts(unittest.TestCase):
 
     def test_texts_have_no_technical_words(self):
         """КН-9: тексты для человека без «ревизии», «снимка», «интервала», «пакета»."""
-        texts = [review_pack.SOURCE_CONFLICT_WHY] + [review_pack.OUTCOME_REASONS[k] for k in ("applied_open", "already_decided", "apply_conflict",
+        texts = [review_pack.SOURCE_CONFLICT_WHY, review_pack.FREE_OUTSIDE_WHY] + [review_pack.OUTCOME_REASONS[k] for k in ("applied_open", "already_decided", "apply_conflict",
                                                           "undo_conflict", "source_conflict", "listen_mismatch",
                                                           "left_for_human")]
         texts += [review_pack.UNDO_UNAVAILABLE, review_pack.UNDO_LEGACY, review_pack.SOURCE_UNAVAILABLE,
@@ -505,6 +525,29 @@ class Page(unittest.TestCase):
         ''')
         html = (six.PROJECT / "cards.html").read_text(encoding="utf-8")
         self.assertIn(f'const SOURCE_WHY = "{review_pack.SOURCE_CONFLICT_WHY}"', html)
+        self.assertIn(f'const FREE_WHY = "{review_pack.FREE_OUTSIDE_WHY}"', html)
+
+    def test_stale_card_shows_own_recorded_refusal(self):
+        """T295-5: карточку теперь не сверить (вид 9.3), а прежний отказ записан с другой причиной — заголовок и строка
+        под ответом говорят её (ответ за словами карточки, слова изменились); у отказа «не сверить» строку под ответом
+        не дублируют — её говорит плашка."""
+        self.run_page(r'''
+          const it = {id: "r1", options: [{label: "x"}]}, a = {id: "r1", kind: "free", text: "вот так", ts: "t", source: "local"};
+          const st = (why, detail) => ({r1: {state: "apply_conflict", why, detail, ts: "t", source: "local"}});
+          const FREE_DETAIL = "ваш ответ меняет слова за пределами места карточки — впишите только слова этого места";
+          const CHANGED = "не применён: слова этого места изменились после того, как собрали карточку, или их уже исправила другая правка";
+          man = {items: [it], answer_states: st(FREE_WHY, FREE_DETAIL), card_conditions: {r1: {cannot_apply: true, place_open: true}}};
+          if (!cannotApply(it, a)) throw Error("не вид 9.3");
+          if (cardStatus(it, a) !== "не применён — ответ шире карточки") throw Error(cardStatus(it, a));
+          let note = textOf(lastAnswer(a, it));
+          if (!note.includes(FREE_WHY) || !note.includes(FREE_DETAIL)) throw Error(note);
+          man.answer_states = st(CHANGED, "слова этого места изменились после того, как собрали карточку");
+          note = textOf(lastAnswer(a, it));
+          if (cardStatus(it, a) !== "не применён — слова изменились" || !note.includes(CHANGED)) throw Error(note);
+          man.answer_states = st(SOURCE_WHY, "программа не смогла сверить эту карточку");
+          if (programNote(it, a) !== "") throw Error(programNote(it, a));
+          if (cardStatus(it, a) !== "не применён — карточку не сверить") throw Error(cardStatus(it, a));
+        ''')
 
     def test_disabled_button_style(self):
         """КН-12: неактивная кнопка бледнее и без подсветки при наведении."""
