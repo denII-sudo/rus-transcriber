@@ -1622,14 +1622,15 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(autobackup.status_view()["question"]["kind"], "other_base")
         self.assertTrue(self.folder.try_lock(), "замок после отказа свободен")
         self.folder.unlock()
-        del manifest["copies"][1]["deleting"]                           # G-4: удерживаемый .replaced-* не мешает
+        del manifest["copies"][1]["deleting"]                           # G-4: запись .replaced-* не мешает
         manifest["aside_pending"] = [{"name": "state-2030-03-04.sqlite3.replaced-" + "0" * 32, "size": 1,
                                       "sha256": "0" * 64}]
         self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
             self.assertEqual(autobackup.answer("new_base")["answered"], "new_base")
         after = self.manifest()
-        self.assertEqual((len(after["previous"]), after["aside_pending"]), (3, manifest["aside_pending"]))
+        # T294-1: файла этой записи нет — запись снята; лежащий файл перенёсся бы в previous-* (свой тест ниже)
+        self.assertEqual((len(after["previous"]), after["aside_pending"]), (3, []))
         self.assertEqual(self.copy_hashes(self.folder.path / after["previous"][0]["folder"]), before)
 
     def test_move_of_previous_copies_is_checked_and_shown_by_the_files_in_place(self):
@@ -1671,8 +1672,9 @@ class DailyTests(unittest.TestCase):
         self.assertFalse(any("нет на месте" in line for line in lines), lines)
         self.assertTrue(any("копии прежней базы (2) лежат" in line for line in lines), lines)
 
-    def test_copy_changed_before_the_move_is_moved_and_reported(self):
-        """Перенос в previous-*: файл копии не совпал с описью (SHA-256) — перенесён, не удалён, человеку строка."""
+    def test_copy_changed_before_the_move_is_not_moved_and_reported(self):
+        """T294-3: файл под именем копии не совпал с описью (SHA-256) до переноса — это не наша копия: не перенесён в
+        previous-*, не удалён, остался на месте; пометка unconfirmed и строка человеку."""
         self.other_base(copies=1)
         target = self.folder.path / "state-2030-03-04.sqlite3"
         changed = target.read_bytes()[:-1] + b"\0"
@@ -1682,10 +1684,141 @@ class DailyTests(unittest.TestCase):
             autobackup.answer("new_base")
         entry = self.manifest()["previous"][0]
         self.assertTrue(entry["unconfirmed"])
-        self.assertEqual((self.folder.path / entry["folder"] / entry["name"]).read_bytes(), changed)
+        self.assertEqual(target.read_bytes(), changed, "чужой файл остался на своём месте")
+        self.assertEqual(list((self.folder.path / entry["folder"]).iterdir()), [], "в previous-* ничего не ушло")
         lines = autobackup.status_view()["lines"]
-        self.assertTrue(any("не совпала с описью" in line for line in lines), lines)
+        self.assertTrue(any("не совпала с описью" in line and "не удаляет в этой папке и другие резервы" in line
+                            for line in lines), lines)
         self.assertFalse(any("лежат в папке резервов отдельно" in line for line in lines), lines)
+
+    def held_replaced_copy(self):
+        """Копия дня заменена, прежняя .replaced-* не удалилась (файл держит другая программа). -> (путь, байты)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        self.write(local(monday, 18, 0))
+        real = autobackup.Folder.delete_copy
+
+        def busy(folder, name, size, sha256):
+            if ".replaced-" in name:
+                raise PermissionError("held by another program")
+            return real(folder, name, size, sha256)
+        with mock.patch.object(autobackup.Folder, "delete_copy", busy):
+            self.assertEqual(self.launch(local(monday + timedelta(days=1), 9, 0)).get("kind"), "delete")
+        pending = self.manifest()["aside_pending"]
+        self.assertEqual(len(pending), 1)
+        aside = self.folder.path / pending[0]["name"]
+        return aside, aside.read_bytes()
+
+    def test_replaced_copy_of_a_recreated_base_is_not_deleted_before_the_check(self):
+        """T294-1: прежняя копия .replaced-* ждёт удаления, а базу пересоздали — запуск не удаляет её до чтения базы и
+        сверки store_id: вопрос о другой базе, файл цел. По ответу «это новая база» она не удаляется, а уходит в
+        previous-* вместе с копиями. Запись без store_id (как до этой сверки) — тоже."""
+        aside, data = self.held_replaced_copy()
+        manifest = self.manifest()
+        del manifest["aside_pending"][0]["store_id"]
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.recreate_base()
+        self.write(local(date(2030, 3, 5), 10, 0))
+        result = self.launch(local(date(2030, 3, 6), 9, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "other_base"))
+        self.assertEqual(aside.read_bytes(), data, "до сверки базы прежняя копия не удалена")
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        manifest = self.manifest()
+        self.assertEqual((manifest["aside_pending"], aside.exists()), ([], False))
+        moved = [entry for entry in manifest["previous"] if entry["name"] == aside.name]
+        self.assertEqual(len(moved), 1)
+        self.assertEqual((self.folder.path / moved[0]["folder"] / aside.name).read_bytes(), data)
+        self.assertFalse(moved[0].get("unconfirmed"))
+        self.assertEqual(self.launch(local(date(2030, 3, 6), 10, 0))["state"], "added")
+        self.assertEqual((self.folder.path / moved[0]["folder"] / aside.name).read_bytes(), data)
+
+    def test_replaced_copy_of_the_previous_base_moves_only_when_it_matches(self):
+        """T294-1, T294-3 (условие Архитектора 30.11.2026): .replaced-* прежней базы переносится тем же _move_retired —
+        только совпавший с описью по SHA-256; изменённый остаётся на месте с пометкой и строкой; .replaced-* без
+        записи в описи не переносится и не удаляется — человеку строка."""
+        aside, data = self.held_replaced_copy()
+        changed = data[:-1] + (b"\1" if data[-1:] == b"\0" else b"\0")
+        aside.write_bytes(changed)
+        stray = self.folder.path / ("state-2030-03-03.sqlite3.replaced-" + "ab" * 16)
+        stray.write_bytes(b"not listed")
+        self.recreate_base()
+        self.write(local(date(2030, 3, 5), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 6), 9, 0)).get("kind"), "other_base")
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        manifest = self.manifest()
+        entry = next(item for item in manifest["previous"] if item["name"] == aside.name)
+        self.assertTrue(entry["unconfirmed"])
+        self.assertEqual((aside.read_bytes(), stray.read_bytes()), (changed, b"not listed"), "оба на месте")
+        self.assertFalse((self.folder.path / entry["folder"] / aside.name).exists())
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("не совпала с описью" in line and "которого нет в описи" in line for line in lines), lines)
+        self.assertTrue(any("прежние копии базы (1; имя оканчивается на .replaced-" in line for line in lines), lines)
+        self.assertEqual(self.launch(local(date(2030, 3, 6), 10, 0))["state"], "added")
+        self.assertEqual((aside.read_bytes(), stray.read_bytes()), (changed, b"not listed"))
+
+    def test_replaced_copy_is_deleted_only_for_the_same_base(self):
+        """T294-1: доудаление .replaced-* — только для копии той же базы, что прочитанная; store_id записи без поля —
+        из её сверенного файла; другая или неизвестная база — файл не трогается."""
+        aside, data = self.held_replaced_copy()
+        manifest = self.folder.load_manifest()
+        current = manifest["aside_pending"][0].pop("store_id")
+        autobackup.finish_deletions(self.folder, manifest, "другая-база")
+        autobackup.finish_deletions(self.folder, manifest, None)
+        self.assertEqual(aside.read_bytes(), data)
+        with mock.patch.object(storage, "open_snapshot_readonly", side_effect=OSError("не читается")):
+            autobackup.finish_deletions(self.folder, manifest, current)
+        self.assertEqual(aside.read_bytes(), data, "база копии неизвестна — не удалена")
+        autobackup.finish_deletions(self.folder, manifest, current)
+        self.assertEqual((aside.exists(), self.folder.load_manifest()["aside_pending"]), (False, []))
+
+    def test_nothing_is_deleted_while_a_previous_copy_is_not_confirmed(self):
+        """T294-4: перенос копии прежней базы не подтвердился — пока её не вернут, в папке ничего не удаляется: копии
+        новой базы сверх предела остаются, замена того же дня сохраняет прежнюю под вторым именем, строка человеку
+        правдива. Копию вернули в previous-* — пометка снята, ротация продолжается."""
+        self.other_base(copies=1)
+        lost = self.folder.path / "state-2030-03-04.sqlite3"
+        data = lost.read_bytes()
+        lost.unlink()                                                   # пропала до переноса
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        entry = self.manifest()["previous"][0]
+        self.assertTrue(entry["unconfirmed"])
+        self.assertEqual(self.launch(local(date(2030, 3, 5), 13, 0))["state"], "added")
+        size = self.manifest()["copies"][0]["size"]
+        self.config["db_backup_max_gb"] = (size * 4 + size // 2) / autobackup.GIB
+        for day in range(6, 10):
+            self.write(local(date(2030, 3, day), 10, 0))
+            self.assertEqual(self.launch(local(date(2030, 3, day), 12, 0))["state"], "added")
+        self.write(local(date(2030, 3, 9), 18, 0))                      # тот же рабочий день, что у свежей копии
+        self.assertEqual(self.launch(local(date(2030, 3, 10), 9, 0))["state"], "replaced")
+        names = self.names()
+        self.assertEqual(len(names), 6, "ничего не удалено, прежняя копия дня — под вторым именем")
+        self.assertTrue(any(".replaced-" in name for name in names))
+        self.assertTrue(all((self.folder.path / name).is_file() for name in names))
+        self.assertEqual(self.manifest()["aside_pending"], [])
+        status = self.folder.load_status()
+        self.assertNotIn("last_failure", status)
+        self.assertTrue(any("не удаляет в этой папке и другие резервы" in line
+                            for line in autobackup.status_view()["lines"]))
+        # условие Архитектора 30.11.2026: «Понятно» (о пропавших) ни строку, ни остановку удалений не снимает — только
+        # возврат копии; строка держится от запуска к запуску
+        autobackup.answer("forget_missing")
+        self.write(local(date(2030, 3, 10), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 11), 9, 0))["state"], "added")
+        self.assertTrue(any("не удаляет в этой папке и другие резервы" in line
+                            for line in autobackup.status_view()["lines"]))
+        self.assertEqual(len(self.names()), 7, "и после «Понятно» ничего не удалено")
+        (self.folder.path / entry["folder"] / entry["name"]).write_bytes(data)   # вернули в подпапку
+        self.write(local(date(2030, 3, 11), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 12), 9, 0))["state"], "added")
+        manifest = self.manifest()
+        self.assertFalse(manifest["previous"][0].get("unconfirmed"))
+        self.assertLessEqual(len(manifest["copies"]), 5, "удаления продолжились")
+        self.assertLessEqual(sum(item["size"] for item in manifest["copies"]), size * 4 + size // 2)
+        self.assertEqual((self.folder.path / entry["folder"] / entry["name"]).read_bytes(), data)
 
     def test_question_and_answers(self):
         copies_dir = self.folder

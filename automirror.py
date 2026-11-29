@@ -235,12 +235,16 @@ def run(folder, config, now=None, tz=None):
                 raise
             changed = True
         newest = autobackup._newest(theirs)
-        bases = _base_of(folder, manifest, newest), autobackup._store_id(source)
-        if newest is not None and bases[1] and not bases[0]:
-            raise Failure("unknown_base")         # G-7: неизвестно, чья копия — не заменять и не ротировать
+        # T294-2: store_id исходной автокопии — из сводки, у старой копии — из её файла в auto (сверенного по SHA-256)
+        bases = _base_of(folder, manifest, newest), autobackup.copy_store_id(folder, manifest, source)
+        if newest is not None and source is not None and not all(bases):
+            raise Failure("unknown_base")         # G-7, T294-2: неизвестно, чья копия — не заменять и не ротировать
         if all(bases) and bases[0] != bases[1]:   # M-1: там копии прежней базы — из ротации, как в auto по ответу
             autobackup.retire_copies(mirror, theirs)
             newest = None
+        # T294-1: прежние .replaced-* и вторые имена — только после сверки базы; store_id .replaced-* без поля — по той
+        # же копии в auto (файлы баз на другом диске не открываются)
+        autobackup.finish_deletions(mirror, theirs, bases[1], base_of=lambda entry: _base_of(folder, manifest, entry))
         place = hashlib.sha256(_real(root).encode("utf-8")).hexdigest()[:16]     # без пути (T269c-3)
         verified = (folder.load_status().get("mirror") or {}).get("verified")
         if newest is not None and verified != {"workday": today, "place": place}:   # T269b-2: байты, не опись

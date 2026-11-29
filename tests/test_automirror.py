@@ -525,6 +525,39 @@ class MirrorTests(unittest.TestCase):
                           if p.name.startswith("state-")}, before)
         self.assertTrue(any("от той ли базы копии на другом диске" in line for line in self.lines(moment)))
 
+    def test_source_copy_without_store_id_is_checked_by_its_file(self):
+        """T294-2: у исходной автокопии нет store_id в сводке (снята до сверки), а на другом диске копия того же
+        рабочего дня — другой базы. store_id исходной читается из её файла в auto: копия другой базы не заменяется и
+        не удаляется, а уходит в previous-*. Файл исходной не читается — unknown_base, на другом диске ничего не
+        тронуто."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        self.write(local(monday, 18, 0))                                # копия того же дня — новая в auto
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 9, 0), db_backup_mirror_dir="")["state"],
+                         "replaced")
+        theirs = self.mirror_manifest()
+        theirs["copies"][0]["summary"]["store_id"] = "другая-база"
+        (self.mirror / "manifest.json").write_text(json.dumps(theirs), encoding="utf-8")
+        manifest = self.auto_manifest()
+        del manifest["copies"][0]["summary"]["store_id"]
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        before = {p.name: storage._file_sha256(p) for p in self.mirror.iterdir() if p.name.startswith("state-")}
+        self.assertEqual(len(before), 1)
+        with mock.patch.object(storage, "open_snapshot_readonly", side_effect=OSError("не читается")):
+            result = self.launch(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual((result["state"], result["mirror"], result.get("kind")),
+                         ("done_today", "failed", "unknown_base"), result)
+        self.assertEqual({p.name: storage._file_sha256(p) for p in self.mirror.iterdir()
+                          if p.name.startswith("state-")}, before)
+        result = self.launch(local(monday + timedelta(days=1), 11, 0))
+        self.assertEqual(result["mirror"], "added", result)
+        theirs = self.mirror_manifest()
+        kept = self.mirror / theirs["previous"][0]["folder"]
+        self.assertEqual({p.name: storage._file_sha256(p) for p in kept.iterdir()}, before,
+                         "копия другой базы цела, в своей подпапке")
+        self.assertEqual([c["sha256"] for c in theirs["copies"]], [self.auto_manifest()["copies"][0]["sha256"]])
+
     def test_question_of_the_other_disk_and_thin_answer(self):
         self.write(local(date(2030, 3, 4), 10, 0))
         self.launch(local(date(2030, 3, 4), 12, 0))

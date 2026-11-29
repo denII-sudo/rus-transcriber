@@ -494,32 +494,49 @@ def copy_store_id(folder, manifest, entry):
     known = _store_id(entry)
     if known or entry is None:
         return known
-    target = folder.path / entry["name"]
-    try:
-        if _is_link(target) or _sha256(target) != entry["sha256"]:
-            return None
-        store = storage.open_snapshot_readonly(target)
-        try:
-            known = store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
-        finally:
-            store.close()
-    except (OSError, storage.StorageError, sqlite3.Error, TypeError):
+    known = _file_store_id(folder.path / entry["name"], entry["sha256"])
+    if not known:
         return None
     entry["summary"] = {**(entry.get("summary") or {}), "store_id": known}
     folder.save_manifest(manifest)
     return known
 
 
+def _file_store_id(target, sha256):
+    """store_id из файла копии в auto, только если это обычный файл с SHA-256 как в описи; иначе None."""
+    try:
+        if not target.is_file() or _is_link(target) or _sha256(target) != sha256:
+            return None
+        store = storage.open_snapshot_readonly(target)
+        try:
+            return store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
+        finally:
+            store.close()
+    except (OSError, storage.StorageError, sqlite3.Error, TypeError):
+        return None
+
+
+def deletions_paused(manifest):
+    """T294-4: перенос копии прежней базы не подтвердился (unconfirmed) — пока её не вернут, в этой папке ничего не
+    удаляется: ни ротация, ни прежние копии .replaced-*, ни промежуточные отложенные, ни вторые имена. Так строка
+    человеку «программа эту копию не удаляла и не удаляет другие резервы» остаётся правдой."""
+    return any(entry.get("unconfirmed") for entry in (manifest or {}).get("previous") or [])
+
+
 def retire_copies(folder, manifest):
     """M-1: копии описи — от прежней базы. Они уходят из ротации в подпапку previous-<8 hex> (перенос на том же томе,
     без замены); намерение — в описи до переноса, обрыв доводит recover. Отложенные прежней базы из описи отложенных
-    убираются (файлы в suspect остаются): прореживание отложенных новой базы их не коснётся."""
-    if manifest["copies"]:
+    убираются (файлы в suspect остаются): прореживание отложенных новой базы их не коснётся. T294-1: прежние копии
+    .replaced-*, ждущие удаления (aside_pending), — тоже копии прежней базы: они не удаляются, а переносятся туда же
+    (последними: занятый другой программой файл не задерживает перенос остальных); файла уже нет — запись снимается."""
+    asides = [{**entry, "workday": NAME_RE.match(entry["name"].split(".replaced-")[0]).group(1)}
+              for entry in manifest.get("aside_pending") or [] if os.path.lexists(folder.path / entry["name"])]
+    if manifest["copies"] or asides:
         manifest["retiring"] = f"previous-{uuid.uuid4().hex[:8]}"
         manifest["previous"] = manifest.get("previous", []) + [{**entry, "folder": manifest["retiring"]}
-                                                               for entry in manifest["copies"]]
+                                                               for entry in manifest["copies"] + asides]
         manifest["previous_suspect"] = manifest.get("previous_suspect", []) + manifest["suspect"]
-        manifest["copies"], manifest["suspect"] = [], []
+        manifest["copies"], manifest["suspect"], manifest["aside_pending"] = [], [], []
         manifest["thin_pointer"], manifest["thin_done"] = 1, False
         folder.save_manifest(manifest)
     _move_retired(folder, manifest)
@@ -549,8 +566,10 @@ def _retired_places(folder, entry):
 
 
 def _move_retired(folder, manifest):
-    """Довести перенос копий прежней базы. После переноса каждая сверяется: обычный файл с SHA-256 как в описи; нет —
-    пометка unconfirmed (строка человеку), ничего не удаляется и не заменяется."""
+    """Довести перенос копий прежней базы. T294-3: переносится только файл, совпавший с описью до переноса (обычный
+    файл, не ссылка, размер и SHA-256 как в описи); другой файл под этим именем не трогается. После переноса каждая
+    сверяется ещё раз; не нашлась или не та — пометка unconfirmed (строка человеку, удаления в папке остановлены —
+    deletions_paused), ничего не удаляется и не заменяется."""
     name = manifest.get("retiring")
     if not name:
         return
@@ -566,7 +585,7 @@ def _move_retired(folder, manifest):
             raise ManifestError("bad previous record")
         source, places = folder.path / entry["name"], _retired_places(folder, entry)
         free = next((place for place in places if not os.path.lexists(place)), None)
-        if free is not None and source.is_file() and not _is_link(source):
+        if free is not None and _matches(source, entry):
             try:
                 os.rename(source, free)
             except OSError as exc:                # G-6: файл держит другая программа — намерение остаётся в описи
@@ -575,6 +594,15 @@ def _move_retired(folder, manifest):
             entry["unconfirmed"] = True
     del manifest["retiring"]
     folder.save_manifest(manifest)
+
+
+def _matches(path, entry):
+    """Файл — обычный, не ссылка, размер и SHA-256 как в записи описи."""
+    try:
+        return path.is_file() and not _is_link(path) and path.stat().st_size == entry["size"] and \
+            _sha256(path) == entry["sha256"]
+    except OSError:
+        return False
 
 
 def _confirm_retired(folder, manifest):
@@ -600,11 +628,34 @@ def unconfirmed_line(manifest, where="Автоматический резерв 
         return None
     listed = {entry["name"] for entry in manifest.get("copies") or []}
     stray = folder is not None and any(entry["name"] not in listed and (folder.path / entry["name"]).is_file()
-                                       for entry in entries if NAME_RE.match(str(entry.get("name"))))
+                                       for entry in entries if NAME_RE.match(str(entry.get("name"))) or
+                                       ASIDE_RE.match(str(entry.get("name"))))
     return (f"{where}: копии прежней базы за {', '.join(days)} после переноса в отдельную подпапку нет на месте, или "
-            "она не совпала с описью. Программа ничего не удаляла; проверьте папку резервов — нужна помощь." +
+            "она не совпала с описью. Программа эту копию не удаляла и, пока её не вернут на место, не удаляет в этой "
+            "папке и другие резервы (они могут превысить предел); проверьте папку резервов — нужна помощь." +
             (" В самой папке резервов лежит файл под именем такой копии, которого нет в описи: программа его не "
              "трогает и копией не считает — перенесите его в подпапку previous-… к остальным." if stray else ""))
+
+
+def stray_asides_line(folder, manifest):
+    """Строка человеку о прежних копиях .replaced-* в папке резервов, которых нет в описи (ни копией, ни в ожидании
+    удаления, ни в незаконченной замене, ни среди копий прежней базы): программа их не удаляет, не переносит и в предел
+    не считает — или None."""
+    if manifest is None:
+        return None
+    known = {entry["name"] for entry in manifest.get("copies") or []} | \
+        {entry["name"] for entry in manifest.get("aside_pending") or []} | \
+        {entry["name"] for entry in manifest.get("previous") or []} | \
+        {(entry.get("replacing") or {}).get("aside") for entry in manifest.get("copies") or []}
+    try:
+        count = sum(1 for item in folder.path.iterdir() if ASIDE_RE.match(item.name) and item.name not in known)
+    except OSError:
+        return None
+    if not count:
+        return None
+    return (f"В папке автоматических резервов лежат прежние копии базы ({count}; имя оканчивается на .replaced-…), "
+            "которых нет в описи: программа их не удаляет, не переносит и в предел не считает. Проверьте их или "
+            "попросите помощи.")
 
 
 def previous_line(folder, manifest):
@@ -623,7 +674,8 @@ def previous_line(folder, manifest):
 def recover(folder, manifest, now=None):
     """Довести или откатить прерванные шаги по описи (сбой процесса между шагами публикации и замены).
     Изменившаяся копия (доведённый перенос в suspect, другой размер) — Failure("changed") после доводки описи: в этот
-    раз ничего не удаляется, человек предупреждён (T266c-4, T269c-4)."""
+    раз ничего не удаляется, человек предупреждён (T266c-4, T269c-4). T294-1: сам recover файлов не удаляет —
+    прежние .replaced-* и вторые имена удаляет finish_deletions, после чтения базы и сверки store_id."""
     changed = False
     spoiled = False
     _move_retired(folder, manifest)               # до всего: под именем прежней копии может появиться новая
@@ -646,9 +698,11 @@ def recover(folder, manifest, now=None):
                 if aside.exists() and replacing.get("keep"):     # прежняя остаётся копией под вторым именем
                     kept = {key: value for key, value in entry.items() if key != "replacing"}
                     manifest["copies"].append({**kept, "name": replacing["aside"]})
-                elif aside.exists():              # удалит _delete_asides ниже; пока не удалён — в описи
+                elif aside.exists():              # удалит finish_deletions после сверки базы; пока — в описи
+                    known = _store_id(entry) or _store_id(new)
                     manifest.setdefault("aside_pending", []).append(
-                        {"name": replacing["aside"], "size": entry["size"], "sha256": entry["sha256"]})
+                        {"name": replacing["aside"], "size": entry["size"], "sha256": entry["sha256"],
+                         **({"store_id": known} if known else {})})
                 folder.save_manifest(manifest)
             elif aside.exists() and not target.exists() and _sha256(aside) == entry["sha256"]:
                 os.rename(aside, target)          # вернуть прежнюю копию под её имя
@@ -701,8 +755,6 @@ def recover(folder, manifest, now=None):
             changed = True
     if changed:
         folder.save_manifest(manifest)
-    _delete_asides(folder, manifest)
-    _drop_second_names(folder, manifest)
     if spoiled:
         raise Failure("changed")
 
@@ -764,21 +816,41 @@ def leftovers(folder, older_than=None, manifest=None):
     return out
 
 
-def _delete_asides(folder, manifest):
-    """Удалить прежние копии .replaced-*, которые не удалились раньше (S266-1). Не удалось (файл держит другая
-    программа) — запись остаётся в описи и в пределе, попытка повторится при следующем запуске. -> удалось ли всё."""
-    left = []
+def finish_deletions(folder, manifest, store_id, base_of=None):
+    """T294-1: доудалить прежние копии .replaced-* и вторые имена .incomplete-* — только после чтения базы и сверки
+    store_id (store_id — текущей базы; без него ничего не удаляется). base_of(entry) — store_id копии .replaced-*,
+    если его нет в описи (на другом диске файлы баз не открываются)."""
+    if not store_id or deletions_paused(manifest):
+        return
+    _delete_asides(folder, manifest, store_id, base_of)
+    _drop_second_names(folder, manifest)
+
+
+def _delete_asides(folder, manifest, store_id, base_of=None):
+    """Удалить прежние копии .replaced-*, которые не удалились раньше (S266-1). T294-1: только копии той же базы, что
+    store_id (из описи; у записи без него — из сверенного по SHA-256 файла или base_of); другая или неизвестная база —
+    файл не трогается. Пауза удалений (T294-4) — ничего. Не удалось (файл держит другая программа) — запись остаётся
+    в описи и в пределе, попытка повторится при следующем запуске. -> не было ли отказа удаления."""
+    if not store_id or deletions_paused(manifest):
+        return True
+    left, refused = [], False
     for entry in manifest.get("aside_pending", []):
         if not (folder.path / entry["name"]).exists():
+            continue
+        known = entry.get("store_id") or (base_of(entry) if base_of else
+                                          _file_store_id(folder.path / entry["name"], entry["sha256"]))
+        if known != store_id:
+            left.append(entry)                    # другая или неизвестная база — не удаляется
             continue
         try:
             folder.delete_copy(entry["name"], entry["size"], entry["sha256"])
         except OSError:
             left.append(entry)
+            refused = True
     if left != manifest.get("aside_pending", []):
         manifest["aside_pending"] = left
         folder.save_manifest(manifest)
-    return not left
+    return not refused
 
 
 def _protected(copies):
@@ -843,6 +915,8 @@ def rotate(folder, manifest, limit_bytes):
     Перед первым удалением — сверка SHA-256 всех копий (T266-2): изменившаяся копия — Failure("changed")."""
     question = None
     verified = False
+    if deletions_paused(manifest):                # T294-4: перенос не подтвердился — ничего не удаляется
+        return None
     while True:
         copies = manifest["copies"]
         total = (sum(entry["size"] for entry in copies) + sum(e["size"] for e in manifest.get("aside_pending", [])) +
@@ -1008,7 +1082,8 @@ def _decide(folder, path, now, tz, config):
         live = last_write(store.db)
         newest = _newest(manifest)
         known = known_store_id(folder, manifest)  # M-1: копии описи — от другой базы; решает человек (answer)
-        other = bool(known) and known != store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
+        current = store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
+        other = bool(known) and known != current
         if other != _asked_other_base(status):    # вопрос появился или отпал (прежнюю базу вернули на место)
             status.pop("question", None)
             if other:
@@ -1019,6 +1094,7 @@ def _decide(folder, path, now, tz, config):
             folder.save_status(status)
         if other:
             raise Failure("other_base")
+        finish_deletions(folder, manifest, current)   # T294-1 — после чтения базы и сверки store_id
         _retry_rotation(folder, manifest, config)  # K-1 — после чтения базы и сверки store_id (X-1, X-2)
         future = live is not None and live > _now(now) + FUTURE_MARGIN   # T266-15: «без изменений» не верим
         deep = _days_between(status.get("content_checked_workday"), today) >= STALE_DAYS   # T266c-2
@@ -1133,7 +1209,7 @@ def _finish(folder, plan, config, now, tz):
         _mark_checked(folder, today, success=True, now=now, question=_question_view(question, manifest, config),
                       content_checked=True)
         _note_copy_facts(folder, entry, manifest, future)
-        if manifest.get("aside_pending"):         # прежняя копия так и не удалилась: неудача видна, пока лежит
+        if manifest.get("aside_pending") and not deletions_paused(manifest):   # не удалилась: неудача видна
             folder.record_failure("delete", now)
         return {"state": outcome, "name": entry["name"], "question": question}
     except Failure as failure:
@@ -1189,7 +1265,8 @@ def _replace(folder, manifest, previous, staged, entry):
     Прежняя не удаляется, а остаётся копией под вторым именем, если она опора или копия без повреждённых правок, а в
     новой они есть (T266b-1: последняя чистая не вытесняется и заменой)."""
     keep = bool(previous.get("restore_verified") or (entry.get("damaged_copies") and
-                                                      not previous.get("damaged_copies")))
+                                                      not previous.get("damaged_copies")) or
+                deletions_paused(manifest))         # T294-4: пока удаления остановлены — прежняя остаётся копией
     aside = f"{previous['name']}.replaced-{uuid.uuid4().hex}"
     previous["replacing"] = {"aside": aside, "new": entry, "keep": keep}
     folder.save_manifest(manifest)
@@ -1218,10 +1295,12 @@ def _replace(folder, manifest, previous, staged, entry):
         return
     manifest["copies"][index] = entry
     # прежняя копия в описи до своего удаления (S266-1): не удалится — останется в пределе и удалится потом
+    store_id = _store_id(previous) or _store_id(entry)  # та же база: вызывающий сверил store_id до замены
     manifest.setdefault("aside_pending", []).append(
-        {"name": aside, "size": previous["size"], "sha256": previous["sha256"]})
+        {"name": aside, "size": previous["size"], "sha256": previous["sha256"],
+         **({"store_id": store_id} if store_id else {})})
     folder.save_manifest(manifest)
-    if not _delete_asides(folder, manifest):
+    if not _delete_asides(folder, manifest, store_id):
         raise Failure("delete")
 
 
@@ -1260,6 +1339,8 @@ def _prune_suspects(folder, manifest):
     повторной потери и после неё (единственная копия работы между потерями); человек видит строку о повторной
     потере. Не трогаются: отложенные изменившиеся копии описи (reason changed), подозрительные до самой свежей чистой, файл не по шаблону, вне auto/suspect, ссылка,
     с другим размером или SHA-256. Намерение — в описи до удаления (deleting), сбой доводит recover."""
+    if deletions_paused(manifest):                # T294-4
+        return
     group = _suspects_since_clean(manifest)
     losses = _repeated_losses(group)
     for index, entry in enumerate(group[1:-1], start=1):
@@ -1379,8 +1460,8 @@ def status_view(path=None, now=None, tz=None):
     except (OSError, ValueError, ManifestError):
         known = None
     gone = missing_line(known)
-    lines.extend(line for line in (gone, unconfirmed_line(known, folder=folder), previous_line(folder, known))
-                 if line)
+    lines.extend(line for line in (gone, unconfirmed_line(known, folder=folder), previous_line(folder, known),
+                                   stray_asides_line(folder, known)) if line)
     if known is not None and _repeated_losses(_suspects_since_clean(known)):
         lines.append("Автоматический резерв базы: потеря данных повторилась — отложенная копия меньше предыдущей "
                      "отложенной. Копии до и после каждой потери сохранены в папке подозрительных; проверьте записи и "
