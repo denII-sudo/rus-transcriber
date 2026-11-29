@@ -1090,7 +1090,9 @@ async function loadHealth() {
     $("db-health").replaceChildren(...lines.map(line => node("p", line, "bad")));
     // вопрос тот же — прежний блок с ответом человека и сообщением остаётся (перечитывание раз в 5 минут, T264-2)
     const key = h.question ? JSON.stringify(h.question) : "";
-    if (key && key !== shownQuestion.key) shownQuestion = {key, box: limitAnswers(h.question)};
+    // T264e-1: сервер убрал вопрос — ключ сбрасывается, новый вопрос с теми же числами снова с кнопками
+    if (!key) shownQuestion = {key: "", box: null};
+    else if (key !== shownQuestion.key) shownQuestion = {key, box: limitAnswers(h.question)};
     if (key) $("db-health").append(shownQuestion.box);
   } catch (ex) { /* нет связи — об этом скажут другие части страницы */ }
 }
