@@ -7,9 +7,11 @@
 обработка, запись в базу, стенограмма и места для разбора.
 
 Как устроено:
-- `World(ctx, group)` — папка данных сценария `ctx.root/data` (все пути папки данных в модулях программы, база,
-  группы, задачи) и временная папка `ctx.root/temp` (`TEMP`, `TMP`, `tempfile`), с какой бы папкой ни был
-  импортирован `paths`.
+- Сценарий выполняется в отдельном процессе песочницы (`sandboxed.py`): папка данных, TEMP/TMP и рабочий каталог
+  заданы окружением до первого импорта программы, поэтому все её пути — в песочнице, что бы ни было загружено в
+  процессе тестов. Метод теста — `@sandboxed.in_sandbox`, текст эталона — `sandboxed.call(__file__, "функция")`.
+- `World(ctx, group)` — голоса и записи сценария в этом процессе (вне песочницы — ошибка); база, группы и
+  задачи — в папке данных песочницы.
 - `world.voice(name, like=None, sim=None)` — вектор голоса: свой базисный вектор или похожий на другой голос
   с заданным сходством (тёзка, «уплывший» голос).
 - `world.recording(name, turns)` — запись: реплики `Turn(s, e, voice, label, text)`; `voice` — кто говорит на
@@ -26,8 +28,8 @@
 - `speakers_line(run)` — реплики стенограммы: время, говорящий, [метка], текст.
 
 Отпечаток отрезка — сумма голосов, звучащих в нём, с весом по длительности, нормированная; отрезок короче
-`min_len` или в тишине — None, как у настоящей модели. Модуль импортирует программу: папку данных до импорта
-задаёт тот, кто его загружает (`tests/test_behavior_golden.py`, `tests/behavior/render.py`)."""
+`min_len` или в тишине — None, как у настоящей модели. Модуль импортирует программу: загружать его только
+в процессе песочницы."""
 import contextlib
 import hashlib
 import io
@@ -43,6 +45,7 @@ import numpy as np
 import kit
 import db_record as DB
 import paths
+import sandboxed
 
 SR = 16000
 DIM = 16                       # размер синтетического отпечатка: до 16 независимых голосов в сценарии
@@ -156,47 +159,27 @@ Run.__doc__ = ("Итог `World.run`: `job` — `recording:<id>` (принима
                "`group` — группа, которую worker записал в стенограмму.")
 
 
-def redirect_data_paths(ctx, data):
-    """Все пути под прежней папкой данных (`paths.DATA_DIR`) в загруженных модулях программы — в `data`: сами
-    `paths.*` и их копии вида `JOBS = paths.JOBS` (`core.JOBS`, `confirm.LOG`…), кто бы и когда их ни загрузил.
-    -> отсортированный список подменённых имён `модуль.ИМЯ`."""
-    import sys
-    old = Path(paths.DATA_DIR)
-    done = []
-    for mod_name, mod in sorted(sys.modules.items()):
-        file = getattr(mod, "__file__", None)
-        if not file or Path(file).resolve().parent != kit.PROJECT:
-            continue                                     # только модули программы (корень проекта)
-        for name, value in list(vars(mod).items()):
-            if isinstance(value, Path) and (value == old or old in value.parents):
-                ctx.enter(mock.patch.object(mod, name, data / value.relative_to(old)))
-                done.append(f"{mod_name}.{name}")
-    if "paths.DATA_DIR" not in done:
-        raise AssertionError("paths.DATA_DIR не подменён")
-    return done
-
-
 class World:
-    """Папки и подмены одного сценария. Все пути — внутри `ctx.root`: папка данных сценария `data` (все пути
-    `paths`, производные от папки данных, и их копии `core.JOBS`, `confirm.*`) и временная папка `temp` (`TEMP`,
-    `TMP`, `tempfile`). Так — независимо от того, с какой папкой данных `paths` был импортирован раньше (T296-1)."""
+    """Голоса и записи одного сценария. Работает только в процессе песочницы (`sandboxed.in_sandbox`,
+    `sandboxed.call`): там папка данных (`RUS_TRANSCRIBER_DATA`), TEMP/TMP и рабочий каталог заданы окружением до
+    первого импорта программы, поэтому все пути программы и их копии в модулях — в песочнице (T296-5…7). Записи
+    сценария — в `ctx.root` (внутри временной папки песочницы)."""
 
     def __init__(self, ctx, group="g"):
-        import os
         import tempfile
-        import confirm  # noqa: F401 — загрузить до подмены: их копии путей (`confirm.LOG`, `core.JOBS`) подменяются
-        import core  # noqa: F401
         import settings
+        box = sandboxed.root()
+        self.data, self.temp = box / "data", box / "temp"
+        for got, want, what in ((paths.DATA_DIR, self.data, "папка данных"),
+                                (tempfile.gettempdir(), self.temp, "временная папка")):
+            if Path(got).resolve() != want.resolve():
+                raise AssertionError(f"{what} процесса — {got}, а не песочница {want}: World — только в процессе "
+                                     f"песочницы (tests/behavior/sandboxed.py)")
         self.ctx, self.group = ctx, group
         self.root = Path(ctx.root)
         self.recordings, self.embedded, self._vectors = {}, [], {}
-        self.data, self.temp = self.root / "data", self.root / "temp"
-        self.redirected = redirect_data_paths(ctx, self.data)
-        for folder in (paths.GROUPS, paths.JOBS, paths.BENCH, self.temp):
+        for folder in (paths.GROUPS, paths.JOBS, paths.BENCH):
             folder.mkdir(parents=True, exist_ok=True)
-        ctx.enter(mock.patch.dict(os.environ, {"TEMP": str(self.temp), "TMP": str(self.temp),
-                                               "RUS_TRANSCRIBER_DATA": str(self.data)}))
-        ctx.enter(mock.patch.object(tempfile, "tempdir", str(self.temp)))
         DB.open_db().close()
         ctx.enter(mock.patch.object(settings, "recording_backend", return_value="sqlite"))
 

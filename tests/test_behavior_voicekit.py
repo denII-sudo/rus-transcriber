@@ -2,61 +2,86 @@
 запуск настоящего `worker.main` с подменой разметки, звука и моделей. Проверяется сам помощник и то, что через
 него видно поведение голосов, на котором стоят сценарии S02, S08, S10, S14 (план правил кодом, Б.4).
 
-Все данные синтетические; модели, ffmpeg и сеть не нужны. Папка данных для импорта программы — временная, задаётся
-до импорта, если `paths` ещё не загружен; прежнее значение `RUS_TRANSCRIBER_DATA` возвращается и папка удаляется в
-`tearDownModule` (T296-4). Сценарий от этой папки не зависит: `voicekit.World` переносит все пути папки данных и
-временную папку в свою песочницу, с какой бы папкой ни был импортирован `paths` (T296-1)."""
+Все данные синтетические; модели, ffmpeg и сеть не нужны. В процессе тестов модуль программу не импортирует и
+окружение не меняет: каждый тест с `@sandboxed.in_sandbox` выполняется в отдельном процессе новой песочницы, где
+папка данных, TEMP/TMP и рабочий каталог заданы до первого импорта программы (`tests/behavior/sandboxed.py`;
+T296-5…7). Песочница удаляется после процесса."""
+import json
 import os
-import subprocess
-import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-_TMP = tempfile.mkdtemp(prefix="rt-behavior-voicekit-")
-_ENV_BEFORE = os.environ.get("RUS_TRANSCRIBER_DATA")
-if "paths" not in sys.modules:
-    os.environ["RUS_TRANSCRIBER_DATA"] = _TMP
 sys.path.insert(0, str(Path(__file__).resolve().parent / "behavior"))
 
-import numpy as np  # noqa: E402
+import sandboxed  # noqa: E402 — программу не импортирует
+from sandboxed import in_sandbox  # noqa: E402
 
-import kit  # noqa: E402
-import paths  # noqa: E402
-import voicekit as V  # noqa: E402
+if sandboxed.inside():                      # программа — только в процессе песочницы
+    # значение уже задал `sandboxed.spawn`; запись — для стража изоляции импорта (№291). setdefault неверное
+    # значение не перезапишет: тогда `World` откажет, а не тест молча починит окружение процесса песочницы
+    os.environ.setdefault("RUS_TRANSCRIBER_DATA", str(sandboxed.root() / "data"))
+    import numpy as np
 
-T = V.Turn
+    import kit
+    import paths
+    import voicekit as V
+    T = V.Turn
+
 G = ("--group", "g")
 
 
-def tearDownModule():  # noqa: N802 — имя из unittest
-    """Вернуть `RUS_TRANSCRIBER_DATA` как было и удалить временную папку; ошибка уборки не глушится."""
-    if _ENV_BEFORE is None:
-        os.environ.pop("RUS_TRANSCRIBER_DATA", None)
-    else:
-        os.environ["RUS_TRANSCRIBER_DATA"] = _ENV_BEFORE
-    if os.path.isdir(_TMP):
-        shutil.rmtree(_TMP)
-
-
-def tree(folder, skip=()):
-    """{путь: (размер, mtime)} файлов и папок под `folder`, кроме `skip` и всего под ними."""
+def tree(folder):
+    """{путь: (размер, mtime)} файлов и папок под `folder`."""
     out = {}
     for dirpath, dirnames, filenames in os.walk(folder):
-        dirnames[:] = [d for d in dirnames if Path(dirpath, d) not in skip]
         for name in dirnames + filenames:
-            st = os.stat(Path(dirpath, name))
+            try:
+                st = os.stat(Path(dirpath, name))
+            except FileNotFoundError:                     # удалён, пока обходили: тоже изменение
+                out[str(Path(dirpath, name))] = None
+                continue
             out[str(Path(dirpath, name))] = (st.st_size if name in filenames else 0, st.st_mtime_ns)
     return out
+
+
+def program_modules():
+    """Загруженные модули программы (файлы корня проекта)."""
+    return sorted(name for name, mod in list(sys.modules.items())
+                  if getattr(mod, "__file__", None) and Path(mod.__file__).resolve().parent == sandboxed.PROJECT)
+
+
+def sample_scenario():
+    """Образец эталона голосов для `sandboxed.call`: строится в процессе песочницы, назад — текст с метками путей."""
+    ctx = kit.Ctx("sample")
+    try:
+        w = V.World(ctx)
+        w.vocab({"Анна": "f", "Борис": "m"})
+        run = w.run(w.recording("meet", [T(0.5, 8.0, "Анна", "SPEAKER_00"), T(8.5, 16.0, "Борис", "SPEAKER_01")]),
+                    "--names", "Анна,Борис", *G)
+        g = kit.Golden("SX", "образец", human=True)
+        g.roots.append(sandboxed.root())
+        g.line(f"стенограмма: {run.jp}")
+        g.line("\n".join(line.split(":")[0] for line in V.speakers_line(run)))
+        return g.text()
+    finally:
+        ctx.close()
 
 
 class VoiceKitTests(unittest.TestCase):
     maxDiff = None
 
+    def test_call_returns_scenario_text_from_sandbox_process(self):
+        """`sandboxed.call` — путь эталонов S02, S08, S10, S14: текст из процесса песочницы, пути — метками."""
+        text = sandboxed.call(__file__, "sample_scenario")
+        self.assertTrue(text.startswith("# SX — образец [Ч]\nстенограмма: <папка>"), text)
+        self.assertNotIn("rt-voicekit-", text)
+        self.assertEqual(len(text.strip().splitlines()), 4, text)  # заголовок, путь, две реплики
+
     def setUp(self):
-        self.groups_before = paths.GROUPS
-        self.outer_data, self.outer_temp = Path(paths.DATA_DIR), Path(tempfile.gettempdir())
+        if not sandboxed.inside():
+            return                                        # процесс тестов: тело — в процессе песочницы
         self.ctx = kit.Ctx("voicekit")
         self.addCleanup(self.ctx.close)
         self.world = V.World(self.ctx)
@@ -67,30 +92,41 @@ class VoiceKitTests(unittest.TestCase):
         return w.recording("meet", [T(0.5, 8.0, "Анна", "SPEAKER_00"), T(8.5, 16.0, "Борис", "SPEAKER_01"),
                                     T(16.5, 22.0, "Анна", "SPEAKER_00")])
 
+    @in_sandbox
     def test_profile_is_written_inside_sandbox_and_passes_program_check(self):
         path = self.world.profile({"Анна": [("Анна", 40, "old1")], "Борис": [("Борис", 25, "old1")]})
-        self.assertTrue(Path(path).is_relative_to(self.ctx.root))
-        self.assertNotEqual(paths.GROUPS, self.groups_before)
+        self.assertTrue(Path(path).is_relative_to(self.world.data))
         self.assertEqual(self.world.profile_lines(), [
             "Анна: из old1 — авто 40.0 с, человек 0.0 с; голос Анна 1.00",
             "Борис: из old1 — авто 25.0 с, человек 0.0 с; голос Борис 1.00",
             "полнота: Анна 40.0 с / 1 зап.; Борис 25.0 с / 1 зап.",
             "резервных копий: 0"])
 
-    def test_sandbox_folders_are_restored_after_scenario(self):
-        outer = paths.GROUPS, paths.JOBS, paths.STATE_DB
-        ctx = kit.Ctx("voicekit-2")
-        V.World(ctx)
-        self.assertTrue(paths.GROUPS.is_relative_to(ctx.root))
-        ctx.close()
-        self.assertEqual((paths.GROUPS, paths.JOBS, paths.STATE_DB), outer)
-        self.assertFalse(ctx.root.exists())
+    def test_world_only_in_sandbox_process(self):
+        """Вне процесса песочницы `World` отказывает, а не пишет в папку данных процесса."""
+        code = ("import kit, voicekit as V\n"
+                "try:\n    V.World(kit.Ctx('outside'))\nexcept AssertionError as ex:\n    print('отказ:', ex)\n")
+        status, output, _ = sandboxed.spawn(code, mark=False)
+        self.assertEqual(status, 0, output[-3000:])
+        self.assertIn("отказ: не процесс песочницы", output)
+        sandboxed.run_test(self, "_world_checks_its_paths")
 
+    def _world_checks_its_paths(self):
+        from unittest import mock
+        with mock.patch.object(paths, "DATA_DIR", self.world.temp / "other"):
+            with self.assertRaisesRegex(AssertionError, "папка данных процесса"):
+                V.World(self.ctx)
+        with mock.patch.object(tempfile, "tempdir", str(self.world.data)):
+            with self.assertRaisesRegex(AssertionError, "временная папка процесса"):
+                V.World(self.ctx)
+
+    @in_sandbox
     def test_similar_voice_has_given_similarity(self):
         w = self.world
         self.assertAlmostEqual(float(w.voice("Анна") @ w.voice("Тёзка", like="Анна", sim=0.6)), 0.6, places=6)
         self.assertAlmostEqual(float(w.voice("Анна") @ w.voice("Борис")), 0.0, places=6)
 
+    @in_sandbox
     def test_similar_voice_created_before_its_original(self):
         """T296-2: «Тёзка» раньше «Анны» — у каждого своя координата, сходство заданное."""
         w = self.world
@@ -102,41 +138,48 @@ class VoiceKitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.voice("Вика", like="Анна")                       # сходство не названо
 
+    def test_importing_module_loads_no_program_and_keeps_environment(self):
+        """T296-5: загрузка модуля в процессе тестов не импортирует программу и не меняет окружение — значит, не
+        оставляет соседним тестам путей к своей папке."""
+        code = (f"sys.path.insert(0, {str(sandboxed.TESTS)!r})\n"
+                "import json, os\nbefore = dict(os.environ)\nimport test_behavior_voicekit as m\n"
+                "print(json.dumps({'program': m.program_modules(), 'environment': dict(os.environ) == before}))\n")
+        status, output, _ = sandboxed.spawn(code, mark=False)
+        self.assertEqual(status, 0, output[-3000:])
+        self.assertEqual(json.loads(output.strip().splitlines()[-1]), {"program": [], "environment": True})
+
     def test_nothing_is_written_outside_sandbox(self):
-        """T296-1: папка данных, с которой загружен `paths`, и временная папка процесса не меняются; программа
-        видит папку данных и TEMP песочницы."""
+        """T296-1, T296-6, T296-7: два прогона worker с автопополнением в процессе песочницы. Временная папка
+        процесса тестов и его папка данных (`RUS_TRANSCRIBER_DATA`, если задана) до и после совпадают; снимок —
+        до первого импорта программы в процессе сценария (в процессе тестов программа не загружается)."""
+        outer = [Path(tempfile.gettempdir())]
+        if os.environ.get("RUS_TRANSCRIBER_DATA", "").strip():
+            outer.append(Path(os.environ["RUS_TRANSCRIBER_DATA"]))
+        before = {str(folder): tree(folder) for folder in outer}
+        sandboxed.run_test(self, "_two_runs_with_learning")
+        self.assertEqual({str(folder): tree(folder) for folder in outer}, before)
+
+    def _two_runs_with_learning(self):
         import confirm
         import core
-        skip = {Path(self.ctx.root)}
-        data_before, temp_before = tree(self.outer_data, skip), tree(self.outer_temp, skip)
-        w = self.world
-        for name in ("paths.DATA_DIR", "paths.BENCH", "paths.CONFIG_FILE", "paths.HYPOTHESES", "core.JOBS",
-                     "confirm.LOG"):
-            self.assertIn(name, w.redirected)
-        for value in (paths.DATA_DIR, paths.BENCH, paths.CONFIG_FILE, core.JOBS, confirm.LOG,
-                      Path(tempfile.gettempdir()), Path(os.environ["TEMP"]), Path(os.environ["TMP"])):
-            self.assertTrue(Path(value).is_relative_to(self.ctx.root), value)
+        w, box = self.world, sandboxed.root()
+        for value in (paths.DATA_DIR, paths.BENCH, paths.CONFIG_FILE, paths.HYPOTHESES, core.JOBS, confirm.LOG,
+                      Path(tempfile.gettempdir()), Path(os.environ["TEMP"]), Path(os.environ["TMP"]), Path.cwd()):
+            self.assertTrue(Path(value).is_relative_to(box), value)
         w.vocab({"Анна": "f", "Борис": "m"})
         one = w.recording("one", [T(0.5, 12.0, "Анна", "SPEAKER_00"), T(12.5, 24.0, "Борис", "SPEAKER_01")])
         V.confirm_names(w.run(one, "--names", "Анна,Борис", *G), {"Спикер 1": "Анна", "Спикер 2": "Борис"})
         two = w.recording("two", [T(0.5, 8.0, "Борис", "SPEAKER_00"), T(8.5, 16.0, "Анна", "SPEAKER_01")])
-        w.run(two, "--names", "Анна,Борис", *G)
-        self.assertEqual(tree(self.outer_data, skip), data_before)
-        self.assertEqual(tree(self.outer_temp, skip), temp_before)
+        self.assertEqual(w.run(two, "--names", "Анна,Борис", *G).quality["learned_from"], ["one.transcript.json"])
         self.assertTrue((w.data / "state.sqlite3").exists())
         self.assertTrue(w.profile_path().is_relative_to(w.data))
+        outside = sorted(f"{name}.{attr} = {value}" for name in program_modules()
+                         for attr, value in list(vars(sys.modules[name]).items())
+                         if isinstance(value, Path) and not value.is_relative_to(box)
+                         and not value.resolve().is_relative_to(sandboxed.PROJECT))
+        self.assertEqual(outside, [])                      # ни одного пути программы вне песочницы и проекта
 
-    def test_module_returns_environment_and_removes_its_folder(self):
-        """T296-4: отдельный процесс без RUS_TRANSCRIBER_DATA: после tearDownModule переменной нет, папки нет."""
-        code = ("import os, sys; sys.path[:0] = ['tests']; import test_behavior_voicekit as m; "
-                "inside = os.environ.get('RUS_TRANSCRIBER_DATA'); m.tearDownModule(); "
-                "print(inside == m._TMP, os.environ.get('RUS_TRANSCRIBER_DATA'), os.path.exists(m._TMP))")
-        env = {k: v for k, v in os.environ.items() if k != "RUS_TRANSCRIBER_DATA"}
-        env.update(TEMP=str(self.world.temp), TMP=str(self.world.temp), PYTHONDONTWRITEBYTECODE="1")
-        out = subprocess.run([sys.executable, "-B", "-c", code], cwd=kit.PROJECT, env=env, capture_output=True,
-                             text=True, encoding="utf-8", timeout=120)
-        self.assertEqual(out.stdout.split(), ["True", "None", "False"], out.stderr[-2000:])
-
+    @in_sandbox
     def test_fake_embedder_mixes_voices_by_time(self):
         rec = self.two_people()
         emb = type("E", (V.FakeEmbedder,), {"world": self.world})(None)
@@ -149,6 +192,7 @@ class VoiceKitTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             emb.spans(rec.audio.copy(), [(0.0, 2.0)])          # копия звука — не срез записи: помощник говорит
 
+    @in_sandbox
     def test_profile_names_speakers_and_is_not_changed_without_confirmed_sources(self):
         rec = self.two_people()
         self.world.profile({"Анна": [("Анна", 40, "old1")], "Борис": [("Борис", 40, "old1")]})
@@ -162,6 +206,7 @@ class VoiceKitTests(unittest.TestCase):
         self.assertEqual(self.world.changed(before), "нет")
         self.assertTrue(run.job.startswith("recording:"))
 
+    @in_sandbox
     def test_unknown_voice_needs_ten_seconds_for_own_label_when_profiles_exist(self):
         """Регрессия №243 (порог опоры 3 с вместо 10 с при профилях) — основа S02."""
         w = self.world
@@ -177,6 +222,7 @@ class VoiceKitTests(unittest.TestCase):
         self.assertEqual(speakers[5.0], ["Анна", "Борис"])          # короткий гость — без своей опоры
         self.assertEqual(speakers[12.0], ["Анна", "Борис", "Спикер"])  # «Спикер 3»: своя опора от 10 с
 
+    @in_sandbox
     def test_profile_learns_from_earlier_recording_with_confirmed_names(self):
         """Основа S10: автопополнение берёт прежнюю запись с подтверждёнными именами."""
         w = self.world
@@ -196,6 +242,7 @@ class VoiceKitTests(unittest.TestCase):
         self.assertEqual(second.quality["match"], {"Спикер 1": {"name": "Борис", "sim": 1.0},
                                                    "Спикер 2": {"name": "Анна", "sim": 1.0}})
 
+    @in_sandbox
     def test_no_enroll_keeps_profile(self):
         """Основа S14 (галочка пополнения выключена): профиль не пишется."""
         w = self.world
@@ -207,6 +254,7 @@ class VoiceKitTests(unittest.TestCase):
         self.assertEqual(w.profile_lines(), ["профиля нет"])
         self.assertEqual(run.quality["voice_auto_learn"], {"enabled": False, "reason": "enroll_off"})
 
+    @in_sandbox
     def test_launched_arguments_go_to_worker(self):
         """Основа S14: аргументы настоящего запуска (`core.start_transcription`) и границы числа голосов."""
         import core
