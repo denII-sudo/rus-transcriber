@@ -171,6 +171,28 @@ class GateTests(Base):
         self.assertIn("Не удалось до конца проверить", warnings[0])
         self.assertIsNone(allowed)
 
+    @unittest.skipUnless(os.name == "nt", "признаки облака есть только на Windows")
+    def test_t276_5_real_detector_partial_and_total_failure_warn(self):
+        # настоящий cloudpaths.classify (после №272): сбой одного признака и сбой всего детектора — не «локальная»,
+        # а предупреждение в ответе запуска; ничего не записано
+        store = self.store()
+        plain = self.root / "plain"                  # имя без признака облака: иначе облако «по имени»
+        plain.mkdir()
+        (plain / "rec.wav").write_bytes(b"RIFF")
+        self.addCleanup(cloudpaths.clear_cache)
+
+        def denied(*_a):
+            raise OSError(5, "access denied")
+        for name in ("_sync_roots", "_classify_windows"):
+            cloudpaths.clear_cache()
+            with self.subTest(failing=name), mock.patch.object(cloudpaths, name, side_effect=denied):
+                self.assertEqual(cloudpaths.classify(plain)["kind"], "unknown")
+                warnings, allowed = cloud_decisions.require(store, plain / "rec.wav")
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("Не удалось до конца проверить", warnings[0])
+                self.assertIsNone(allowed)
+        self.assertEqual(self.count(store), 0)
+
     def test_network_is_refused(self):
         with classify_as({}, {"kind": "network", "client": None, "basis": "unc"}):
             with self.assertRaises(cloud_decisions.CloudRefusal):

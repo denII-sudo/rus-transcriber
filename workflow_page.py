@@ -370,10 +370,18 @@ def make_server(port):
                         question = {key: ex.question.get(key) for key in (
                             "text", "client", "scopes", "folder", "folder_path")}
                         return self._send(409, {"error": str(ex), "cloud_question": _ticketed(audio, question)})
-                if u == "api/backup":
+                if u in ("api/backup", "api/backup/check"):
                     destination = str(body.get("destination", "")).strip()
                     if not destination or len(destination) > 300:
                         return self._send(400, {"error": "укажите путь к новому файлу резерва"})
+                    # БД-8а, T268-1, T272-2: предупреждение об облаке или сети — до создания копии, и проверка здесь,
+                    # а не только на странице: без признака согласия резерв в облако не создаётся
+                    check = core.backup_destination_check(destination)
+                    if u == "api/backup/check":
+                        return self._send(200, check)
+                    if check["warning"] and body.get("accept_warning") is not True:
+                        return self._send(409, {"error": "резерв не создан: место требует подтверждения человека",
+                                                **check})
                     return self._send(200, core.backup_store(destination))
                 if u == "api/abandon/prepare":
                     return self._send(200, core.workflow_abandon_snapshot(str(body.get("request_id", ""))))
