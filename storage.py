@@ -55,6 +55,20 @@ HYPOTHESES_DDL = """CREATE TABLE hypotheses (
 HYPOTHESES_INDEX_DDL = "CREATE INDEX hypotheses_by_recording ON hypotheses(recording_id)"
 HYPOTHESES_COLUMNS = frozenset(("run_id", "recording_id", "sound_id", "job_id", "format", "record_json",
                                 "size_bytes", "created_at"))
+# Ответы человека «класть документы рядом с аудио в облачной папке» (БД-8б): за папкой с аудио (scope folder,
+# key — папка) или за всем облаком клиента (scope client, key — имя клиента). Хранится только «да»: ответ «нет»
+# не записывается, при следующем запуске вопрос повторится. Таблицы нет в базе, созданной до БД-8б, — её создаёт
+# cloud_decisions.ensure_table (резерв, потом пустая таблица); номер схемы тот же (4), старая версия её не читает.
+CLOUD_DECISIONS_DDL = """CREATE TABLE cloud_decisions (
+            scope TEXT NOT NULL CHECK(scope IN ('folder', 'client')),
+            key TEXT NOT NULL CHECK(length(key) > 0),
+            client TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK(decision = 'files'),
+            basis TEXT NOT NULL,
+            how TEXT NOT NULL CHECK(how IN ('dialog', 'terminal', 'screen')),
+            decided_at TEXT NOT NULL,
+            PRIMARY KEY(scope, key))"""
+CLOUD_DECISIONS_COLUMNS = frozenset(("scope", "key", "client", "decision", "basis", "how", "decided_at"))
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -440,17 +454,28 @@ def validate_pair(transcript, review):
 
 
 def _connect_live_readonly(path):
-    """Соединение только для чтения живой базы (БД-2, S-1): всегда обычное mode=ro.
+    """Соединение только для чтения живой базы (БД-2, S-1): всегда обычное mode=ro, запись запрещена и в самом
+    соединении (`PRAGMA query_only=ON` до первого запроса; касается и validate_copy(live=True)).
 
     Живую базу в любой момент может начать писать другой процесс (сервер, экран, обработка). Режим immutable=1
     обещает SQLite, что файл не меняется, поэтому такой читатель после чужой записи видит прежнее состояние, а
     соседний запрос может получить «database disk image is malformed» (опыты А и Б, 28.11.2026). mode=ro видит
-    всё подтверждённое. Цена: читатель WAL отмечается в -shm, а на закрытой базе создаёт -wal (0 байт) и -shm и
-    не может убрать их при закрытии; их убирает следующее закрытие соединения на запись. Пока читатель открыт,
-    закрывшийся писатель не переносит журнал в основной файл: непустой -wal остаётся до следующего закрытия
-    соединения на запись. Основной файл и -wal читатель не меняет. Для чтения нужно право создать -shm в папке
-    базы (у папки данных программы оно есть)."""
-    return _connect(check_local_path(path).resolve(), "ro")
+    всё подтверждённое.
+
+    Читатель mode=ro никогда не переносит журнал в основной файл: ни журнал после сбоя (требование №215), ни
+    журнал работающего писателя. Основной файл и -wal он не меняет при любом порядке открытия и закрытия
+    (T275-1, T275-2: выбор режима по размеру -wal давал гонку, а читатель на запись, закрываясь последним,
+    переписывал основной файл). Чтобы подтверждённое не оставалось только в -wal, пока читатель открыт (S267-1),
+    журнал переносит писатель при закрытии (Store.close). Цена: на закрытой базе читатель отмечается в -shm и
+    создаёт -wal (0 байт) и -shm и убрать их не может; их убирает следующее закрытие соединения на запись. Для
+    чтения нужно право создать -shm в папке базы (у папки данных программы оно есть)."""
+    db = _connect(check_local_path(path).resolve(), "ro")
+    try:
+        db.execute("PRAGMA query_only=ON")
+    except BaseException:
+        db.close()
+        raise
+    return db
 
 
 def _connect_snapshot_readonly(path):
@@ -653,7 +678,8 @@ def _initialize_at(path, initial_display_name=None):
             kind TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT,
             created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             UNIQUE(run_id, kind));
-        """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";")
+        """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";\n"
+            + CLOUD_DECISIONS_DDL + ";")
         db.execute("INSERT INTO store_meta VALUES (?, ?)", (str(uuid.uuid4()), SCHEMA_VERSION))
         if initial_display_name is not None:
             user_id, installation_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -798,6 +824,9 @@ def _check_schema(db):
         # таблица гипотез необязательна: базы до Г-1 её не имеют (номер схемы тот же, 4)
         if "hypotheses" in names:
             columns["hypotheses"] = HYPOTHESES_COLUMNS
+        # таблица ответов об облачных папках необязательна: базы до БД-8б её не имеют (номер схемы тот же, 4)
+        if "cloud_decisions" in names:
+            columns["cloud_decisions"] = CLOUD_DECISIONS_COLUMNS
         for table, expected in columns.items():
             if not expected <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
                 raise UnsupportedSchema("required columns missing")
@@ -825,8 +854,9 @@ def open_store(path):
 def open_store_readonly(path, *, snapshot=False):
     """Открыть совместимую БД только для чтения (query_only).
 
-    По умолчанию — живая база (mode=ro): видит всё подтверждённое, в том числе записанное другим процессом после
-    открытия; может оставить рядом -wal/-shm (см. _connect_live_readonly). snapshot=True — файл, который никто не
+    По умолчанию — живая база (без immutable, запись запрещена): видит всё подтверждённое, в том числе записанное
+    другим процессом после открытия; основной файл и -wal не меняет, на закрытой базе оставляет пустой -wal и -shm
+    до следующего закрытия соединения на запись (см. _connect_live_readonly). snapshot=True — файл, который никто не
     пишет (резерв, своя неопубликованная копия): без служебных файлов рядом — неизменяемым, следов не оставляет
     (см. _connect_snapshot_readonly); обычно через open_snapshot_readonly."""
     return _readonly_store(_connect_snapshot_readonly(path) if snapshot else _connect_live_readonly(path))
@@ -838,6 +868,30 @@ def open_snapshot_readonly(path):
     Вызывает open_store_readonly(snapshot=True): у чтения базы одна точка входа (ею пользуются и проверки
     лаборатории, которые следят за штатным чтением источника)."""
     return open_store_readonly(path, snapshot=True)
+
+
+def open_immutable_snapshot(path):
+    """Открыть базу только неизменяемой (immutable=1), что бы ни лежало рядом: ни -wal, ни -shm не создаются, не
+    меняются и не переносятся, основной файл не меняется. Для источника, который нельзя трогать даже служебными
+    файлами (копия базы в песочницу Лаборатории): open_snapshot_readonly при -wal/-shm рядом открывает обычным
+    mode=ro, а оно меняет или создаёт -shm.
+
+    Цена: содержимое -wal не читается. У возвращённого Store признак journal_ignored — True, если непустой -wal
+    был рядом до открытия или после проверки схемы: тогда подтверждённое в журнале не учтено, и чтение могло быть
+    несогласованным (вызывающий проверяет копию или берёт другой путь). Схема проверяется штатно; запись запрещена
+    (query_only)."""
+    resolved = check_local_path(path).resolve()
+    wal = Path(str(resolved) + "-wal")
+
+    def journal():
+        try:
+            return wal.stat().st_size > 0
+        except FileNotFoundError:
+            return False
+    before = journal()
+    store = _readonly_store(_connect(resolved, "ro&immutable=1"))
+    store.journal_ignored = before or journal()
+    return store
 
 
 def _readonly_store(db):
@@ -870,7 +924,8 @@ def validate_copy(path, *, allow_damaged_copies=False, live=False):
     allow_damaged_copies — только для резерва и восстановления (решение владельца 23.11.2026): повреждённая
     копия правки не отказ, а список damaged_copies в отчёте. Любое другое нарушение — отказ, как прежде.
     live — режим чтения (БД-2): False — файл никто не пишет (своя подготовленная копия, резерв), чтение без
-    следов; True — файл может писать открытое соединение (живая база или копия, открытая на запись), mode=ro.
+    следов; True — файл может писать открытое соединение (живая база или копия, открытая на запись): живое
+    чтение, запись запрещена (_connect_live_readonly).
     """
     db = _connect_live_readonly(path) if live else _connect_snapshot_readonly(path)
     try:
@@ -1059,7 +1114,19 @@ class Store:
         self.path = Path(rows[0]["file"]).resolve() if rows and rows[0]["file"] else None
 
     def close(self):
-        self.db.close()
+        """Закрыть соединение. Соединение на запись перед закрытием переносит журнал в основной файл
+        (`wal_checkpoint(PASSIVE)`, S267-1, T275-3): если в этот момент открыт читатель, SQLite при закрытии не
+        последнего соединения журнал не переносит, а читатель mode=ro перенести его не может — подтверждённое
+        оставалось только в -wal, и копия одного state.sqlite3 его теряла. PASSIVE не ждёт и не блокирует: страницы,
+        которые ещё читает открытая транзакция чтения, остаются в -wal до следующего закрытия писателя. Сбой
+        переноса закрытие не останавливает (данные в -wal целы)."""
+        try:
+            if not self.db.in_transaction and not self.db.execute("PRAGMA query_only").fetchone()[0]:
+                self.db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+        except sqlite3.Error:
+            pass
+        finally:
+            self.db.close()
 
     def current_identity(self):
         """Вернуть единственную активную локальную installation/user привязку."""
@@ -1840,6 +1907,40 @@ class Store:
             return []
         return [_loads(row["event_json"]) for row in self.db.execute(
             "SELECT event_json FROM review_events WHERE recording_id=? ORDER BY seq", (recording_id,))]
+
+    def has_cloud_decisions(self):
+        """Есть ли в базе таблица ответов об облачных папках (БД-8б)."""
+        return _has_table(self.db, "cloud_decisions")
+
+    def create_cloud_decisions_table(self):
+        """Создать пустую таблицу ответов в базе до БД-8б. Ничего не переносит и не переписывает; резерв перед этим
+        делает вызывающий (cloud_decisions.ensure_table). Повторный вызов ничего не меняет."""
+        with self._transaction():
+            if not self.has_cloud_decisions():
+                self.db.execute(CLOUD_DECISIONS_DDL)
+
+    def cloud_decision(self, scope, key):
+        """Сохранённый ответ {scope, key, client, decision, basis, how, decided_at} или None. Только чтение: в базе
+        без таблицы — None (так же у читателя без записи)."""
+        if scope not in ("folder", "client") or not isinstance(key, str) or not key:
+            raise ValueError("invalid cloud decision key")
+        if not self.has_cloud_decisions():
+            return None
+        row = self.db.execute("SELECT scope, key, client, decision, basis, how, decided_at FROM cloud_decisions "
+                              "WHERE scope=? AND key=?", (scope, key)).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_cloud_decision(self, scope, key, client, basis, how):
+        """Записать ответ человека «класть документы рядом» (повтор заменяет прежний). Таблица должна быть."""
+        if scope not in ("folder", "client") or not isinstance(key, str) or not key:
+            raise ValueError("invalid cloud decision key")
+        if how not in ("dialog", "terminal", "screen"):
+            raise ValueError("cloud decision must come from a human")
+        with self._transaction():
+            if not self.has_cloud_decisions():
+                raise StorageError("cloud decisions table missing")
+            self.db.execute("INSERT OR REPLACE INTO cloud_decisions VALUES (?, ?, ?, 'files', ?, ?, ?)",
+                            (scope, key, str(client or ""), str(basis or ""), how, _now()))
 
     def has_hypotheses(self):
         """Есть ли в базе таблица гипотез моделей (Г-1)."""
