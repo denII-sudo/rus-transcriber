@@ -1066,15 +1066,21 @@ def backup_destination_check(destination):
     return {"warning": warning, "blocked": blocked}
 
 
-def backup_store(destination):
-    """Понятная операция резерва состояния: новый неактивный файл БД и отчёт проверки копии."""
+def backup_store(destination, on_stage=None):
+    """Понятная операция резерва состояния: новый неактивный файл БД и отчёт проверки копии.
+
+    Назначение может быть на съёмном диске (БД-7). on_stage(этап) — ход для фонового резерва экрана."""
     import recordings
     store = recordings.open_store()
     try:
         store.current_identity()
-        report = store.backup(destination, allow_damaged_copies=True)
+        report = store.backup(destination, allow_damaged_copies=True, on_stage=on_stage)
         # облако — первой строкой: строки о повреждённых копиях после первой содержат пути, агент их не получает
         warning = backup_destination_warning(destination) + _damaged_copies_warning(report.get("damaged_copies"))
+        if report.get("staging_left"):         # T264-4: резерв создан, временный файл не удалился
+            warning.append(f"Резерв создан, но временный файл ({len(report['staging_left'])}) рядом с ним или с базой "
+                           "не удалился: его держит другая программа. Это не резерв; удалите его позже вручную "
+                           "(имя оканчивается на .incomplete-…), когда программа его отпустит.")
         return {"destination": str(destination), "report": report, **({"warning": warning} if warning else {})}
     finally:
         store.close()
@@ -1113,16 +1119,20 @@ def inspect_backup(backup_path):
     """Прочитать резервную копию только для чтения: корни, пользователи, число записей, повреждённые копии.
 
     Резерв никто не пишет: он открывается как снимок и следов рядом не оставляет (БД-2). Если вместо резерва
-    указана рабочая база программы, её может писать другой процесс — тогда живое чтение (без immutable) под её обычным
+    указана рабочая база программы, её может писать другой процесс — тогда живое чтение (mode=ro) под её обычным
     именем. Второе имя рабочей базы (жёсткая ссылка, например оставшийся после восстановления `.incomplete-*`) —
     отказ, файл не открывается: SQLite искал бы журнал рядом со вторым именем и не видел бы журнал программы
-    (T267-1)."""
+    (T267-1; решение Архитектора по T264-6 — отказ, а не чтение под основным именем)."""
     import storage
     working = _working_database_name(backup_path)
     if working == "second":
         raise core.CoreError(_SECOND_NAME_REFUSAL.format(path=backup_path))
-    opener = storage.open_store_readonly if working == "same" else storage.open_snapshot_readonly
-    store = opener(str(backup_path))
+    if working == "same":
+        store = storage.open_store_readonly(str(backup_path))
+    elif _on_removable_drive(backup_path):
+        store = _open_removable_backup(Path(backup_path))
+    else:
+        store = storage.open_snapshot_readonly(str(backup_path))
     try:
         roots = [dict(row) for row in store.db.execute(
             "SELECT root_id, path, requires_remap FROM allowed_roots ORDER BY path")]
@@ -1137,6 +1147,34 @@ def inspect_backup(backup_path):
                     "SELECT locked FROM restore_guard WHERE id=1").fetchone()[0])}
     finally:
         store.close()
+
+
+def _on_removable_drive(path):
+    """Резерв лежит на съёмном диске (флешка, карта памяти; Windows). Резерв туда кладёт сама программа (БД-7)."""
+    import storage
+    if os.name != "nt":
+        return False
+    try:
+        return storage._drive_type(Path(path).resolve()) == storage._DRIVE_REMOVABLE
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _open_removable_backup(backup):
+    """T264-1: резерв на съёмном диске — только чтение, как его читает шаг 1 восстановления (_copy_backup):
+    без служебных файлов рядом — неизменяемым (следов на носителе нет), иначе mode=ro. Общий читатель хранилища
+    принимает только несъёмный диск: так он защищает живые базы, а резерв никто не пишет."""
+    import storage
+    uri = backup.resolve().as_uri() + ("?mode=ro" if _side_files(backup) else "?mode=ro&immutable=1")
+    try:
+        db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
+    except sqlite3.OperationalError as exc:
+        raise storage.StorageError("cannot open database") from exc
+    db.row_factory = sqlite3.Row
+    try:
+        return storage._readonly_store(db)
+    except sqlite3.DatabaseError as exc:
+        raise storage.UnsupportedSchema("invalid or unsupported database") from exc
 
 
 _SECOND_NAME_REFUSAL = (
