@@ -122,6 +122,28 @@ class BackupWarningTests(BackupCase):
                 self.break_row(scope + "_conflicts", "observed_bytes", case.saved, "conflict_id=?", (case.id,))
 
 
+class AutoBackupDamagedTests(BackupCase):
+    def test_auto_backup_with_damaged_copy_is_marked_and_reported(self):
+        """T266-13: авторезерв базы с повреждённой копией правки — копия помечена, человек предупреждён."""
+        import autobackup
+        import dbguard
+        from datetime import datetime, timezone
+        case = self.case("document")
+        self.damage(case)
+        dbguard._forget_all()
+        self.addCleanup(dbguard._forget_all)
+        now = datetime.now(timezone.utc)
+        result = autobackup.start_daily(now=now, tz=timezone.utc, background=False,
+                                        config={"db_backup_auto": True, "db_backup_max_gb": 1.0})
+        self.assertEqual(result["state"], "added", result)
+        folder = autobackup.Folder(self.database)
+        entry = folder.load_manifest()["copies"][-1]
+        self.assertEqual(entry["damaged_copies"], 1)
+        lines = autobackup.status_view(self.database)["lines"]
+        self.assertTrue(any("повреждённые сохранённые правки (1)" in line for line in lines), lines)
+        self.assertFalse(any(str(self.base) in line for line in lines), "без путей")
+
+
 class OtherDamageTests(BackupCase):
     def other_damage(self, kind):
         case = self.case("document")

@@ -19,11 +19,20 @@
 Что удаляется. Только копии из своей описи auto/manifest.json в папке <папка данных>/db-backups/auto, с именем
 строго по шаблону, не ссылки и не junction, с совпавшими размером и SHA-256 (разрешение владельца — ответ 5).
 Резервы других видов, чужие файлы в auto, база и её служебные файлы не удаляются никогда. Порядок — публикация новой
-копии, потом удаление вытесняемой: сбой между ними не теряет ни одной копии.
+копии, потом удаление вытесняемой: сбой между ними не теряет ни одной копии. Перед удалением в описи отмечается
+намерение (deleting): сбой между удалением и описью следующий запуск доводит, резервы не останавливаются (T266-1).
+Прежде чем удалить хоть одну копию, сверяются SHA-256 всех копий: изменившаяся копия откладывается в auto/suspect,
+в этот раз ничего не удаляется, человек предупреждён (T266-2).
 
 Защита от вытеснения испорченными (3.4). Сводка копии: число строк основных таблиц и время последней записи. Если
-по сравнению с прежней копией что-то уменьшилось или время откатилось (при тех же установках — не после
-восстановления), копия подозрительная: она кладётся в auto/suspect, ничего не удаляется, человек предупреждён.
+по сравнению с прежней копией что-то уменьшилось или время откатилось, копия подозрительная: она кладётся в
+auto/suspect, ничего не удаляется, человек предупреждён. Уменьшение законно только после восстановления: база —
+другой файл, другой набор установок и её данные совпадают с одной из известных копий (T266-9). Повреждённые копии
+правок в базе (validate_copy) не мешают резерву (решение владельца 23.11.2026), но последняя копия без них не
+удаляется, а человек предупреждён (T266-13). Запись с датой из будущего (сбитые часы) не прячет изменения: копия
+снимается каждый новый рабочий день и называется днём снятия (T266-15).
+
+Чтение базы для решения и снимка — живым читателем (mode=ro, БД-2): основной файл и -wal не меняются (T266-14).
 
 Неудачи (3.1) — в auto/status.json (вид и время, без путей и содержимого); полоса экрана и self_check держат их до
 следующего удачного шага. Повреждённая база (quick_check, dbguard) — шага нет и ничего не удаляется.
@@ -76,8 +85,12 @@ FAILURES = {
     "suspect": "новая копия подозрительная: в ней меньше данных или более раннее время, чем в прежней. Она отложена "
                "отдельно, старые копии не удалялись. Если вы ничего не удаляли и не восстанавливали — база могла "
                "потерять данные: проверьте записи и попросите помощи",
+    "changed": "одна из сохранённых копий изменилась после записи (не совпала контрольная сумма): она отложена "
+               "отдельно, старые копии в этот раз не удалялись. Диск или другая программа могли её испортить — нужна "
+               "помощь",
     "error": "неожиданный сбой авторезерва",
 }
+FUTURE_MARGIN = timedelta(hours=1)                # запись позже «сейчас» больше чем на это — часы были сбиты
 
 
 class ManifestError(storage.StorageError):
@@ -168,12 +181,26 @@ def file_identity(path):
     return [st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", None)]
 
 
-def restored(previous_entry, facts, identity):
-    """Признак восстановления базы из резерва между копиями (T266-9): база — другой файл И набор установок другой.
-    Одна смена установок (привязка ещё одной установки) или один новый файл (папку данных скопировали) — нет."""
+def restored(previous_entry, facts, identity, known=()):
+    """Признак восстановления базы из резерва между копиями (T266-9): база — другой файл, набор установок другой И
+    её данные совпадают с одной из известных копий known (сводки копий описи и отложенных) — те же числа строк и то же
+    время последней записи: восстановили известное состояние (привязка установки rebind_restored_copy их не меняет).
+    Одна смена установок, один новый файл, база, не совпавшая ни с одной копией (в том числе восстановленная и уже
+    дописанная до этого шага), — нет: такая копия, если в ней меньше данных, откладывается как подозрительная."""
     before = previous_entry.get("source_file")
-    return (before is not None and identity is not None and before != identity and
-            previous_entry.get("summary", {}).get("installations") != facts.get("installations"))
+    if not (before is not None and identity is not None and before != identity and
+            previous_entry.get("summary", {}).get("installations") != facts.get("installations")):
+        return False
+    return any(item and _same_data(item, facts) for item in known)
+
+
+def _same_data(copy, facts):
+    key = "last_kept_write" if "last_kept_write" in copy and "last_kept_write" in facts else "last_write"
+    return copy.get("counts") == facts.get("counts") and _utc(copy.get(key)) == _utc(facts.get(key))
+
+
+def _known_summaries(manifest):
+    return [entry.get("summary") for entry in manifest["copies"] + manifest.get("suspect", [])]
 
 
 def suspicious(previous, current, *, after_restore=False):
@@ -263,8 +290,9 @@ class Folder:
             status = self.load_status()
             status["last_failure"] = {"kind": kind, "at": _now(now).isoformat()}
             self.save_status(status)
-        except (OSError, storage.StorageError):
-            pass
+        except (OSError, storage.StorageError) as exc:   # T266-3: состояние не записалось — хотя бы журнал
+            print(f"[autobackup] неудача {kind} не записана в состояние ({type(exc).__name__})", file=sys.stderr,
+                  flush=True)
 
     # опись: источник правды о своих копиях
     def load_manifest(self):
@@ -355,6 +383,15 @@ def recover(folder, manifest):
                 raise ManifestError("interrupted replacement cannot be resolved")
             changed = True
             continue
+        deleting = entry.get("deleting")
+        if deleting:                              # T266-1: сбой между удалением и описью
+            if not target.exists():
+                manifest["copies"].remove(entry)  # удаление было — довести опись
+            else:                                 # удаления не было — проход как до него
+                entry.pop("deleting")
+                manifest["thin_pointer"], manifest["thin_done"] = deleting["pointer"], deleting["done"]
+            changed = True
+            continue
         if not target.is_file() or target.stat().st_size != entry["size"]:
             raise ManifestError("listed copy is missing or changed")
     if changed:
@@ -387,6 +424,10 @@ def _protected(copies):
     verified = [index for index, entry in enumerate(copies) if entry.get("restore_verified")]
     if verified:
         keep.add(verified[-1])
+    if any(entry.get("damaged_copies") for entry in copies):     # T266-13: последняя без повреждённых правок
+        clean = [index for index, entry in enumerate(copies) if not entry.get("damaged_copies")]
+        if clean:
+            keep.add(clean[-1])
     return keep
 
 
@@ -406,15 +447,39 @@ def choose_victim(manifest):
     return index, True
 
 
+def _set_aside_changed(folder, manifest):
+    """T266-2: сверить SHA-256 всех копий описи. Изменившиеся — в auto/suspect (не удаляются), из описи копий — в
+    отложенные. -> были ли такие."""
+    changed = [entry for entry in manifest["copies"] if _sha256(folder.path / entry["name"]) != entry["sha256"]]
+    for entry in changed:
+        folder.suspect_path.mkdir(exist_ok=True)
+        name = f"state-{entry['workday']}-{uuid.uuid4().hex[:8]}.sqlite3"
+        os.rename(folder.path / entry["name"], folder.suspect_path / name)
+        manifest["copies"].remove(entry)
+        manifest["suspect"].append({**entry, "name": name, "reason": "changed",
+                                    "sha256": _sha256(folder.suspect_path / name)})
+        folder.save_manifest(manifest)
+    return bool(changed)
+
+
 def rotate(folder, manifest, limit_bytes):
-    """Удалять по одной, пока копий не больше MAX_COPIES и сумма не больше предела. -> вопрос человеку или None."""
+    """Удалять по одной, пока копий не больше MAX_COPIES и сумма не больше предела. -> вопрос человеку или None.
+    Перед первым удалением — сверка SHA-256 всех копий (T266-2): изменившаяся копия — Failure("changed")."""
     question = None
+    verified = False
     while True:
         copies = manifest["copies"]
         total = sum(entry["size"] for entry in copies) + sum(e["size"] for e in manifest.get("aside_pending", []))
         if len(copies) <= MAX_COPIES and total <= limit_bytes:
             return question
         by_size = total > limit_bytes
+        if not verified:
+            try:
+                if _set_aside_changed(folder, manifest):
+                    raise Failure("changed")
+            except OSError as exc:
+                raise Failure("changed") from exc
+            verified = True
         before = (manifest["thin_pointer"], manifest["thin_done"])
         index, sliding = choose_victim(manifest)
         if index is None:
@@ -424,11 +489,16 @@ def rotate(folder, manifest, limit_bytes):
         victim = copies[index]
         if index in _protected(copies):           # утверждение в самом коде, не только в тестах
             raise AssertionError("защищённая копия не удаляется")
+        victim["deleting"] = {"pointer": before[0], "done": before[1]}   # T266-1: намерение — в описи до удаления
+        folder.save_manifest(manifest)
         try:
             folder.delete_copy(victim["name"], victim["size"], victim["sha256"])
-        except OSError as exc:
+        except (OSError, ManifestError) as exc:
+            victim.pop("deleting")
             manifest["thin_pointer"], manifest["thin_done"] = before     # копия осталась: проход не сдвигается
             folder.save_manifest(manifest)
+            if isinstance(exc, ManifestError):
+                raise
             raise Failure("delete") from exc
         # после удаления по индексу p следующая «через одну» — индекс p + 1 в укороченном списке (указатель уже там)
         copies.pop(index)
@@ -518,11 +588,12 @@ def _decide(folder, path, now, tz):
     if status.get("checked_workday") == today:
         return {"state": "done_today"}
     identity = file_identity(path)
-    store = storage.open_store(path)              # на запись: снимок под обычными блокировками SQLite
+    store = storage.open_store_readonly(path)     # живой читатель (T266-14): основной файл и -wal не меняются
     try:
         live = last_write(store.db)
         newest = _newest(manifest)
-        if live is None or (newest is not None and newest.get("source_file") in (None, identity) and
+        future = live is not None and live > _now(now) + FUTURE_MARGIN   # T266-15: «без изменений» не верим
+        if live is None or (not future and newest is not None and newest.get("source_file") in (None, identity) and
                             same_state(newest.get("summary"), summary(store.db))):
             # копии нет смысла снимать; вопрос о пределе и прежняя неудача остаются до ответа или удачного шага
             _mark_checked(folder, today, success=True, now=now, keep_question=True, keep_failure=True)
@@ -531,7 +602,7 @@ def _decide(folder, path, now, tz):
         free = shutil.disk_usage(folder.path).free
         if free < size + size // 10 + 64 * 2 ** 20:
             raise Failure("space")
-        name = f"state-{workday(live, tz)}.sqlite3"
+        name = f"state-{workday(_now(now) if future else live, tz)}.sqlite3"
         staged = folder.path / f"{name}.incomplete-{uuid.uuid4().hex}"
         try:
             store.snapshot_into(staged)
@@ -562,27 +633,36 @@ def _finish(folder, plan, config, now, tz):
     staged, manifest, today = plan["staged"], plan["manifest"], plan["today"]
     try:
         try:
-            storage.finish_snapshot(staged, allow_damaged_copies=True)
+            report = storage.finish_snapshot(staged, allow_damaged_copies=True)
         except (OSError, storage.StorageError, sqlite3.Error) as exc:
             raise Failure("verify") from exc
+        damaged = len(report.get("damaged_copies") or [])
         copy = storage.open_snapshot_readonly(staged)   # свой неопубликованный файл: без -wal/-shm рядом
         try:
             facts = summary(copy.db)
         finally:
             copy.close()
         moment = _utc(facts["last_write"])
+        future = moment > _now(now) + FUTURE_MARGIN     # T266-15: копия по дню снятия, порядок по времени снятия
+        if future:
+            moment = _now(now)
         entry = {"name": f"state-{workday(moment, tz)}.sqlite3", "workday": workday(moment, tz),
                  "last_write": facts["last_write"], "taken_at": _now(now).isoformat(),
                  "size": staged.stat().st_size, "sha256": _sha256(staged), "summary": facts,
                  "source_file": plan.get("identity"), "restore_verified": False}
+        if damaged:
+            entry["damaged_copies"] = damaged
+        if future:
+            entry["order_at"] = entry["taken_at"]
         previous = _newest(manifest)
-        after_restore = previous is not None and restored(previous, facts, plan.get("identity"))
+        after_restore = previous is not None and restored(previous, facts, plan.get("identity"),
+                                                          _known_summaries(manifest))
         if previous is not None and suspicious(previous.get("summary", {}), facts, after_restore=after_restore):
             _keep_suspect(folder, manifest, staged, entry)
             _mark_checked(folder, today, success=False, now=now, keep_question=True)
             folder.record_failure("suspect", now)
             return {"state": "suspect"}
-        if previous is not None and previous.get("source_file") in (None, plan.get("identity")) and \
+        if not future and previous is not None and previous.get("source_file") in (None, plan.get("identity")) and \
                 same_state(previous.get("summary"), facts):
             storage._remove_unpublished(staged)   # пока шла проверка, ничего нового: свой временный файл
             _mark_checked(folder, today, success=True, now=now, keep_question=True, keep_failure=True)
@@ -602,12 +682,14 @@ def _finish(folder, plan, config, now, tz):
             outcome = "added"
         question = rotate(folder, manifest, _limit_bytes(config))
         _mark_checked(folder, today, success=True, now=now, question=_question_view(question, manifest, config))
+        _note_copy_facts(folder, entry, manifest, future)
         if manifest.get("aside_pending"):         # прежняя копия так и не удалилась: неудача видна, пока лежит
             folder.record_failure("delete", now)
         return {"state": outcome, "name": entry["name"], "question": question}
     except Failure as failure:
         storage._remove_unpublished(staged)
         folder.record_failure(failure.kind, now)
+        print(f"[autobackup] неудача: {failure.kind}", file=sys.stderr, flush=True)    # T266-3: и в журнал
         return {"state": "failed", "kind": failure.kind}
     except Exception as exc:
         storage._remove_unpublished(staged)
@@ -615,6 +697,22 @@ def _finish(folder, plan, config, now, tz):
         folder.record_failure(kind, now)
         print(f"[autobackup] неудача: {kind} ({type(exc).__name__})", file=sys.stderr, flush=True)
         return {"state": "failed", "kind": kind}
+
+
+def _note_copy_facts(folder, entry, manifest, future):
+    """Сведения для человека о новой копии (T266-13, T266-15): повреждённые правки в базе, дата из будущего."""
+    status = folder.load_status()
+    if entry.get("damaged_copies"):
+        clean = [item for item in manifest["copies"] if not item.get("damaged_copies")]
+        status["damaged_copies"] = {"count": entry["damaged_copies"],
+                                    "clean_workday": clean[-1]["workday"] if clean else None}
+    else:
+        status.pop("damaged_copies", None)
+    if future:
+        status["future_write"] = entry["summary"]["last_write"]
+    else:
+        status.pop("future_write", None)
+    folder.save_status(status)
 
 
 def _publish(folder, manifest, staged, entry):
@@ -727,6 +825,17 @@ def status_view(path=None):
     if failure:
         lines.append("Автоматический резерв базы: " + FAILURES.get(failure.get("kind"), FAILURES["error"]) +
                      f" (с {str(failure.get('at', ''))[:16].replace('T', ' ')} UTC).")
+    damaged = status.get("damaged_copies")
+    if damaged:
+        kept = (f"последняя копия без них (за {damaged['clean_workday']}) не удаляется" if damaged.get("clean_workday")
+                else "копии без них среди автоматических нет")
+        lines.append(f"В базе есть повреждённые сохранённые правки ({damaged['count']}): копия конфликта не совпадает "
+                     f"с контрольной суммой. Автоматические копии делаются и с ними; {kept}. Решите конфликты на "
+                     "экране программы или попросите помощи.")
+    if status.get("future_write"):
+        lines.append(f"В базе есть запись с датой из будущего ({str(status['future_write'])[:16].replace('T', ' ')} "
+                     "UTC) — видимо, часы компьютера были сбиты. Пока эта дата не наступит, автоматическая копия "
+                     "снимается каждый новый рабочий день и называется днём снятия.")
     question = status.get("question")
     if question:
         if question["kind"] == "small_limit":
@@ -756,6 +865,19 @@ def self_check_report(path=None, now=None, tz=None):
     out = {"copies": view["copies"], "last_success": view["last_success"], "lines": list(view["lines"]),
            "question": view["question"]}
     path = _store_path(path)
+    if path.is_file() and view["copies"] == 0:   # T266-16: копий нет совсем (база была занята, обрывы)
+        try:
+            store = storage.open_store_readonly(path)
+            try:
+                live = last_write(store.db)
+            finally:
+                store.close()
+            if live is not None and workday(live, tz) < workday(_now(now), tz):
+                out["lines"].append(f"Автоматического резерва базы нет ни одного, хотя база менялась (последняя "
+                                    f"запись — за {workday(live, tz)}). Перезапустите программу; если не поможет — "
+                                    "нужна помощь.")
+        except (storage.StorageError, OSError, ValueError):
+            pass
     if path.is_file() and view["copies"]:
         try:
             newest = _newest(Folder(path).load_manifest())
