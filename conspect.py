@@ -778,14 +778,21 @@ def render(obj, data, update_last=True, _parts=None):
 
     body_md = SLOT.sub(sub, _strip_info(obj["template"]))         # один проход: вставленный текст не раскрывается повторно
     header = _labels_header(obj, data, rep["analysis_needs_review"])
-    # Файл версии 1 (без меток): «# Конспект / Создан моделью…» уже стоит в начале самого текста (workflow.py)
+    # Свёртка версии 1 (без меток): workflow.py пишет «# Конспект / Создан моделью…» только в первый файл, в шаблон
+    # оно не попадает. Если шаблон начинается с такой строки (текст принят из готового файла), она остаётся на месте.
     lead = MODEL_LEAD.match(body_md) if not header else None
-    info = _info_lines(obj, data, rep, bool(header) or policy or bool(lead) or obj.get("provenance") == "model", hdr)
+    # «Составлен моделью» — по признакам программы, а не по тому, как начинается текст: агент мог сам начать
+    # свой конспект словами «Создан моделью…» (О260-2); MODEL_LEAD нужен только чтобы найти место вставки шапки.
+    model = bool(header) or policy or obj.get("provenance") == "model"
+    info = _info_lines(obj, data, rep, model, hdr)
     if header:                                  # шапка модельного конспекта: «# Конспект», «Создан моделью…»
         cut = header.index(chr(10) * 2, header.index(chr(10) * 2) + 2) + 2
         header = header[:cut] + info + header[cut:]
     elif lead:
         header, body_md = body_md[:lead.end()] + info, body_md[lead.end():]
+    elif obj.get("provenance") == "model":      # свёртка версии 1: восстановить заголовок и оговорку при каждой сборке (О260-1)
+        header = ("# Конспект\n\nСоздан моделью" + ("; проверка человеком не подтверждена" if rep["analysis_needs_review"] else "")
+                  + ".\n\n" + info)
     else:
         header = info
     if policy and (stats["quoted"] or stats["marked"]):
