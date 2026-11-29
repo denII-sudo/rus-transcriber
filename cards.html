@@ -972,7 +972,7 @@ audio{width:100%;height:36px}
     c.append(free);
     if (it.seen_fp) {
       const noteRow = document.createElement("div"); noteRow.className = "free";
-      const note = document.createElement("input"); note.className = "human-note";
+      const note = document.createElement("input"); note.className = "human-note"; note.id = `note-${it.id}`;
       note.placeholder = "Примечание (необязательно): записывается в историю места, когда ответ применён; в стенограмму не попадает";
       noteRow.append(note); c.append(noteRow);
     }
@@ -988,7 +988,10 @@ audio{width:100%;height:36px}
     $("apply").textContent = applyLabel();
     $("meter").style.width = `${man.items.length ? 100 * done / man.items.length : 0}%`;
     const show = man.items.filter(it => showAll || needsAnswer(it));
-    const active = document.activeElement && document.activeElement.id;
+    // фокус и позицию курсора возвращаем самому элементу (у поля примечания id нет, а замена узлов снимает фокус),
+    // а если карточка пересобрана — элементу с тем же id
+    const act = document.activeElement, active = act && act.id;
+    const caret = act && typeof act.selectionStart === "number" ? [act.selectionStart, act.selectionEnd] : null;
     list.replaceChildren(...(show.length ? show.map(cardFor) : [Object.assign(document.createElement("div"),
       {className: "empty", textContent: emptyText()})]));
     if (cardObserver) list.querySelectorAll(".card").forEach(c => cardObserver.observe(c));
@@ -1000,7 +1003,11 @@ audio{width:100%;height:36px}
         if (it) sendInteraction(it, "card_rendered");
       }
     });
-    if (active && $(active)) $(active).focus();
+    const back = act && list.contains(act) ? act : (active && $(active));
+    if (back) {
+      back.focus();
+      if (caret && back.setSelectionRange) { try { back.setSelectionRange(caret[0], caret[1]); } catch (_) {} }
+    }
     schedulePlan();
   }
 

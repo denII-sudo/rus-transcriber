@@ -31,6 +31,52 @@ class CardStates(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+    def test_render_keeps_focus_and_caret_in_note_field(self):
+        """К29/№277: после перерисовки (в том числе повторного перечитывания списка через несколько секунд) фокус и
+        позиция курсора остаются в поле, где человек печатает; у поля примечания id нет, поэтому раньше фокус терялся.
+        Замена узлов в заглушке снимает фокус, как в браузере."""
+        html = (Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
+        render = "  function render() {\n" + html.split("  function render() {\n", 1)[1].split("\n  }\n", 1)[0] + "\n  }\n"
+        self.assertIn("note.id = `note-${it.id}`", html)      # пересобранная карточка находит поле по id
+        script = r'''
+          const body = {tagName: "BODY"};
+          global.document = {activeElement: body, createElement: () => ({})};
+          const node = (extra) => Object.assign({children: [],
+            contains(n) { return this === n || this.children.some(c => c.contains ? c.contains(n) : c === n); }}, extra);
+          const field = (id) => node({id, tagName: "INPUT", value: "абвгд", selectionStart: 2, selectionEnd: 2,
+            focus() { document.activeElement = this; },
+            setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }});
+          const make = (id) => { const n = field(id), c = node({children: [n]}); c.note = n; return c; };
+          const list = node({
+            replaceChildren(...nodes) {
+              if (this.contains(document.activeElement) && document.activeElement !== this) document.activeElement = body;
+              this.children = nodes;
+            },
+            querySelectorAll: () => ({forEach() {}})});
+          const els = {list, count: {}, apply: {}, meter: {style: {}}};
+          const $ = (id) => els[id] || list.children.map((c) => c.note).find((n) => n && n.id === id) || null;
+          const man = {items: [{id: "c1"}]};
+          const showAll = true, cardObserver = null, visibleThisSession = new Set();
+          const needsAnswer = () => true, applyLabel = () => "", emptyText = () => "", sendInteraction = () => {}, schedulePlan = () => {};
+          let card = make("");                                       // поле примечания без id, как до правки
+          const cardFor = () => card;
+          ''' + render + r'''
+          list.children = [card];
+          card.note.focus(); card.note.setSelectionRange(2, 2);
+          render();                                                  // карточка та же, узлы вставлены заново
+          if (document.activeElement !== card.note) throw Error("фокус в примечании потерян");
+          if (card.note.selectionStart !== 2) throw Error("позиция курсора потеряна");
+          card = make("note-c1"); list.children = [card];            // карточка пересобрана: поле примечания с id
+          card.note.focus(); card.note.setSelectionRange(3, 3);
+          const rebuilt = make("note-c1"); card = rebuilt;           // render() получит новую карточку с тем же id
+          render();
+          if (document.activeElement !== rebuilt.note) throw Error("фокус не вернулся на пересобранное поле");
+          if (rebuilt.note.selectionStart !== 3) throw Error("позиция курсора не вернулась: " + rebuilt.note.selectionStart);
+        '''
+        result = subprocess.run([shutil.which("node")], input=script, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
     def test_apply_renders_with_fresh_states(self):
         # После «Применить» страница сначала забирает ответы и состояния у программы, потом рисует карточки.
         html = (Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
