@@ -2365,8 +2365,8 @@ def answer_states_of(store, man, outcome_details=True):
             out[aid]["keep"] = {"ts": accepted.get("ts"), "source": accepted.get("source"), "accepted": True}
         if details:
             out[aid]["detail"] = " — ".join(details)
-            if not out[aid].get("previous_kept"):
-                out[aid]["why"] = outcome_why(state, details)
+            why = outcome_why(state, details)        # О265c-1: и у ответа поверх внесённого — по привязке
+            out[aid]["why"] = previous_kept_text(why) if out[aid].get("previous_kept") else why
     return out
 
 
