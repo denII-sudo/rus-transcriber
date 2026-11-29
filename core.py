@@ -409,11 +409,15 @@ def _hint_launch_args(hints):
 class WorkflowNotStarted(CoreError):
     """Запрос процесса сохранён (`request_id`), но worker не запускался: сбой сразу после создания."""
 
-    def __init__(self, request_id, error, marked):
+    def __init__(self, request_id, error, marked, state=None):
         self.request_id = request_id
         self.marked = marked
-        tail = (" На экране он показан как «запуск не подтвердился»: его можно запустить снова или отменить."
-                if marked else " Пометить его не удалось: он остаётся в очереди и сам не запустится.")
+        if marked:
+            tail = " На экране он показан как «запуск не подтвердился»: его можно запустить снова или отменить."
+        elif state:        # T274d-2: говорим то состояние, что есть в базе (например, его уже отменили)
+            tail = f" Его состояние сейчас — «{state}»; обновите экран."
+        else:
+            tail = " Его состояние прочитать не удалось; обновите экран."
         super().__init__(f"Запрос {request_id} сохранён, но обработка не запускалась "
                          f"({type(error).__name__}: {str(error)[:200]}).{tail}")
 
@@ -437,11 +441,16 @@ def start_workflow(audio_path, policy=None):
             # T274c-2: запрос уже сохранён, worker не запускался. Пометить его «запуск не подтвердился» (тогда
             # на экране есть «Запустить снова» и «Отменить») и сказать об этом прямо, с номером.
             try:
-                workflow.mark_launch_interrupted(store, request_id)
-                marked = True
+                marked = workflow.mark_launch_interrupted(store, request_id)   # отмену человека не перезаписывает
             except Exception:
                 marked = False
-            raise WorkflowNotStarted(request_id, ex, marked) from ex
+            state = None
+            if not marked:
+                try:
+                    state = workflow.get(store, request_id)["state"]
+                except Exception:
+                    state = None
+            raise WorkflowNotStarted(request_id, ex, marked, state) from ex
         try:
             hints = request["policy"].get("speaker_hints")
             extra = _hint_launch_args(hints)
