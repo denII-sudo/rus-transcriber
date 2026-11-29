@@ -1407,17 +1407,20 @@ def _legacy_anchor_conflicts(store, recording_id, data, manifest, state):
     """S24: {id карточки: причина} — ответ лёг бы не на те слова места, перенесённого из старых файлов.
     Ответы на нынешнюю редакцию карточки, ещё не внесённые, в том числе новый ответ поверх внесённого (К-В3: прежний
     снимается, новый ложится на те же слова, O265-1). Ответ, не меняющий слов («Оставить человеку», пропуск), не
-    проверяется (O265-6) — как решение агента status human."""
+    проверяется (O265-6) — как решение агента status human. Внесённый ответ проверяется, если человек подтверждает
+    его после отметки «проверьте» (К-23, confirms_check): подтверждение закрыло бы место на чужих словах (T265c-1)."""
     import legacy_anchors
     import review_pack
     applied = review_pack._applied_map(state)
     answers = state.get("answers") or {}
+    events = state.get("application_events") or []
     items = {}
     for item in manifest.get("items") or []:
         aid = item.get("id") if isinstance(item, dict) else None
         answer = answers.get(aid)
         if (aid is None or not review_pack.answer_is_current(answer, item)
-                or applied.get(aid) == review_pack._sig(answer) or not review_pack.answer_touches_words(answer, item)):
+                or (applied.get(aid) == review_pack._sig(answer) and not review_pack.confirms_check(answer, events))
+                or not review_pack.answer_touches_words(answer, item)):
             continue
         items[aid] = item
     return legacy_anchors.card_conflicts(legacy_anchors.migration_mismatches(store, recording_id), data, items)

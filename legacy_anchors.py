@@ -43,8 +43,8 @@ KIND_RU = {FOREIGN: "чужие слова", PARTIAL: "не все слова м
 # внутренних имён; {text} — слова, которые звучат в это время по записи в том виде, в каком её перенесли.
 ANCHOR_MISMATCH = ("это место перенесено из старых файлов с ошибкой: карточка указывает не на те слова, что стоят в "
                    "стенограмме в это время (по стенограмме здесь «{text}»). Этот ответ не внесён и слов не изменил. "
-                   "Сначала нужно исправить привязку места — скажите Claude; после этого карточка обновится, и "
-                   "ответить на неё нужно будет заново")
+                   "Сначала нужно исправить привязку места и пересобрать карточку — скажите Claude; ответить на неё "
+                   "нужно будет заново")
 # T265b-1: место уже исправлено ремонтом, а карточка собрана до ремонта (по прежним словам)
 ANCHOR_REBUILD = ("это место перенесено из старых файлов с ошибкой и уже исправлено, а эта карточка собрана до "
                   "исправления и указывает на прежние слова. Этот ответ не внесён и слов не изменил. Карточку нужно "
@@ -113,20 +113,23 @@ def migration_mismatches(store, recording_id):
     return out
 
 
-def _card_before_repair(card, place, found, data):
+def _card_before_repair(card, place, data):
     """T265b-1: карточка исправленного места несёт прежние слова — собрана до ремонта.
 
-    Карточка без своих `word_ids` ложится на исправленную привязку места. Со своими — прежние, если среди них есть
-    слова стенограммы вне нынешней привязки (чужие) или они и есть ошибочная привязка переноса (неполная). Слова,
-    которых в стенограмме уже нет (удалены правкой после ремонта), не в счёт: их отказ — обычная сверка карточки."""
+    Карточка без своих `word_ids` ложится на исправленную привязку места. Со своими — прежние, если они не равны
+    нынешней привязке места, а слова из них есть в стенограмме: чужие слова, ошибочная неполная привязка переноса или
+    её часть после правки человеком до ремонта (С265c-1: «в» → «во время», карточка [«во», «время»], ремонт
+    [«во», «время», «срок»]). Слова, которых в стенограмме уже нет (удалены правкой после ремонта), не в счёт: их
+    отказ — обычная сверка карточки. Карточка противоречия несёт слова предложения — часть места: если они равны
+    нынешним словам противоречия внутри исправленной привязки, карточка нынешняя (T265c-3)."""
     ids = card.get("word_ids")
     if "word_ids" not in card or not ids:
         return False
-    bound_now = set(place.get("word_ids") or [])
-    if set(ids) == bound_now:
+    ids, bound_now = set(ids), set(place.get("word_ids") or [])
+    if ids == bound_now or not ids & set(_by_id(data)):
         return False
-    present = set(ids) & set(_by_id(data))
-    return bool(present - bound_now) or set(ids) == set(found["bound"])
+    contradiction = set((place.get("contradiction") or {}).get("words") or [])
+    return not (contradiction and ids == contradiction and ids <= bound_now)
 
 
 def card_conflicts(mismatches, data, cards):
@@ -149,7 +152,7 @@ def card_conflicts(mismatches, data, cards):
             continue
         card = card or {}
         if place.get(REPAIRED):
-            if _card_before_repair(card, place, found, data):
+            if _card_before_repair(card, place, data):
                 out[aid] = ANCHOR_REBUILD
             continue
         ids = card.get("word_ids") if "word_ids" in card else place.get("word_ids")
@@ -168,9 +171,16 @@ def _marked_by_card(word, aid):
                for dim in ("text", "speaker"))
 
 
+def _repaired(place, found):
+    # отметка ремонта — главный признак: после ремонта правки слов законно переносят привязку (_relink_places)
+    return bool(place) and (bool(place.get(REPAIRED)) or bool(found["by_time"])
+                            and set(place.get("word_ids") or []) == set(found["by_time"]))
+
+
 def record_report(store, recording_id, *, texts=True):
     """Места записи с расхождением и их состояние сейчас; None — запись не из переноса.
 
+    repaired — место исправлено ремонтом (отметка REPAIRED или привязка уже равна словам по времени, С265c-5);
     human_marked — слов места с отметкой человека от этой карточки (ответ «как есть» или вариант),
     human_marked_wrong — из них чужих (их нет среди слов по времени)."""
     import recordings
@@ -326,12 +336,6 @@ def _by_time(data, place):
     loc = T._find_span(data, {k: v for k, v in place.items() if k != "word_ids"})
     return [] if loc is None else \
         [w.get("word_id") for w in (data["segments"][loc[0]].get("words") or [])[loc[1]:loc[2]]]
-
-
-def _repaired(place, found):
-    # отметка ремонта — главный признак: после ремонта правки слов законно переносят привязку (_relink_places)
-    return bool(place) and (bool(place.get(REPAIRED)) or bool(found["by_time"])
-                            and set(place.get("word_ids") or []) == set(found["by_time"]))
 
 
 def repair_plan(store, recording_id):
