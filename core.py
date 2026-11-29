@@ -492,6 +492,11 @@ def start_workflow(audio_path, policy=None, cloud_answer=None):
             start_transcription(request["source"], voices=bool(hints), workflow_job_id=job_id,
                                 workflow_context=request["context"], workflow_request_id=request_id,
                                 cloud_answer=cloud_answer, **extra)
+        except CloudQuestion as ex:
+            # папка документов сменилась между проверкой выше и запуском (ссылка перенаправлена): не запущено точно;
+            # запрос закрыт, вопрос — человеку, а не молчаливый «interrupted» (T276b-2)
+            workflow.mark_launch_interrupted(store, request_id)
+            raise CloudQuestion({**ex.question, "closed_request_id": request_id}) from None
         except Exception:
             workflow.mark_launch_interrupted(store, request_id)
             return {"request_id": request_id, "job_id": job_id, "state": "interrupted",

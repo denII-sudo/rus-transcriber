@@ -24,6 +24,9 @@ from pathlib import Path
 import cloudpaths
 
 SCOPES = ("folder", "client")
+# Клиенты, которых детектор опознаёт по имени: «для всех папок» — только для них. Неизвестный провайдер
+# SyncRootManager приходит с общим именем «облако»: общий ключ разрешил бы чужое облако без вопроса (T276b-1)
+KNOWN_CLIENTS = frozenset(name for _part, name in cloudpaths._CLIENTS + cloudpaths._NAME_HINTS)
 HOW_HUMAN = ("dialog", "terminal", "screen")
 
 _BACKUP_DONE = {}
@@ -67,12 +70,11 @@ def client_key(client):
     return (client or "").strip().casefold()
 
 
-def _where(info):
-    client = info.get("client")
+def _where(info, client):
     if info.get("basis") == "name":
         return (f"в папке, которая по имени похожа на облачную ({client}); если эта папка не синхронизируется, "
                 "можно ответить «да»")
-    return f"в облачной папке {client}" if client else "в облачной папке"
+    return f"в облачной папке {client}" if client else "в облачной папке (клиент облака не опознан)"
 
 
 def check(store, audio_path):
@@ -101,13 +103,15 @@ def check(store, audio_path):
     if kind != cloudpaths.CLOUD:
         return {"state": "ok"}
     client = info.get("client") or ""
+    if client not in KNOWN_CLIENTS:      # не опознан — ответ только для этой папки (T276b-1)
+        client = ""
     fkey = folder_key(folder)            # настоящая папка: та же папка через ссылку получает тот же ответ
     if store.cloud_decision("folder", fkey) is not None:
         return {"state": "ok"}
     if client and store.cloud_decision("client", client_key(client)) is not None:
         return {"state": "ok"}
     scopes = ["folder", "client"] if client else ["folder"]
-    text = (f"Запись лежит {_where(info)}. Документы записи (стенограмма, конспект) программа кладёт рядом с аудио, "
+    text = (f"Запись лежит {_where(info, client)}. Документы записи (стенограмма, конспект) программа кладёт рядом с аудио, "
             "в подпапку «<имя записи>.rus-transcriber», и клиент синхронизации выгрузит их в облако. Нужен ответ "
             "человека: класть документы рядом — для этой папки"
             + (f" или для всех папок {client}" if client else "")

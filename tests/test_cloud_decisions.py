@@ -277,6 +277,53 @@ class GateTests(Base):
                                         self.ans("client", "dialog", self.cloud_a))
         self.assertEqual(caught.exception.question["scopes"], ["folder"])
 
+    def test_t276b_1_unknown_providers_get_no_shared_client_answer(self):
+        # T276b-1: два разных неопознанных провайдера SyncRootManager приходят с общим именем «облако»;
+        # «для всех папок» им не предлагается и не принимается, ответ для папки одного не разрешает другой
+        unknown = {"kind": "cloud", "client": "облако", "basis": "sync_root"}
+        store = self.store()
+        with classify_as({self.cloud_a: unknown, self.other: unknown}):
+            with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("client", "dialog", self.cloud_a))
+            question = caught.exception.question
+            self.assertEqual((question["scopes"], question["client"]), (["folder"], ""))
+            self.assertNotIn("для всех папок", question["text"])
+            self.assertNotIn("для всех папок", "\n".join(cloud_decisions.summary_lines(question, "folder")))
+            cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("folder", "dialog", self.cloud_a))
+            with self.assertRaises(cloud_decisions.CloudQuestion):
+                cloud_decisions.require(store, self.other / "rec.wav")
+        self.assertIsNone(store.cloud_decision("client", "облако"))
+        self.assertEqual(self.count(store), 1)
+
+    def test_t276b_1_known_clients_keep_their_own_answer(self):
+        self.assertIn("OneDrive", cloud_decisions.KNOWN_CLIENTS)
+        self.assertIn("Яндекс Диск", cloud_decisions.KNOWN_CLIENTS)
+        self.assertNotIn("облако", cloud_decisions.KNOWN_CLIENTS)
+
+    @unittest.skipUnless(os.name == "nt", "короткие имена 8.3 — только Windows")
+    def test_short_8dot3_name_gets_the_same_folder_key(self):
+        # длинное и короткое (8.3) имя одной папки — один ключ: Path.resolve() на Windows отдаёт длинное имя
+        import ctypes
+        from ctypes import wintypes
+        long_dir = self.root / "Длинное имя папки записи"
+        long_dir.mkdir()
+        (long_dir / "rec.wav").write_bytes(b"RIFF")
+        get_short = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+        get_short.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        buf = ctypes.create_unicode_buffer(1024)
+        n = get_short(str(long_dir), buf, len(buf))
+        short = buf.value if 0 < n < len(buf) else ""
+        if not short or os.path.normcase(short) == os.path.normcase(str(long_dir)):
+            self.skipTest("на этом томе короткие имена 8.3 не создаются")
+        short_dir = Path(short)
+        self.assertNotEqual(os.path.normcase(str(short_dir)), os.path.normcase(str(long_dir)))
+        self.assertEqual(cloud_decisions.folder_key(cloud_decisions.documents_folder(short_dir / "rec.wav")),
+                         self.key(long_dir))
+        store = self.store()
+        with classify_as({long_dir.resolve(): CLOUD}):
+            cloud_decisions.require(store, long_dir / "rec.wav", self.ans("folder", "dialog", long_dir))
+            self.assertEqual(cloud_decisions.require(store, short_dir / "rec.wav"), ([], None))
+
     def test_name_basis_is_also_asked_with_note(self):
         with classify_as({self.cloud_a: {"kind": "cloud", "client": "Dropbox", "basis": "name"}}):
             with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
@@ -543,6 +590,40 @@ class EntryTests(Base):
                 self.run_core(lambda c: c.start_workflow(str(self.cloud_a / "rec.wav"), {}))
         create.assert_not_called()
 
+    def test_t276b_2_folder_changed_between_checks_is_a_question_not_interrupted(self):
+        # T276b-2: ссылка перенаправилась между проверкой в start_workflow и запуском — новый вопрос человеку,
+        # запрос закрыт, ничего не запущено (раньше общий except превращал вопрос в «interrupted» без вопроса)
+        import core
+        calls = []
+
+        def moving(audio_path):
+            calls.append(audio_path)
+            return (self.cloud_a if len(calls) == 1 else self.cloud_b).resolve()
+        with mock.patch.object(cloud_decisions, "documents_folder", side_effect=moving):
+            with self.assertRaises(core.CloudQuestion) as caught:
+                _, launch = self.run_core(lambda c: c.start_workflow(
+                    str(self.cloud_a / "rec.wav"), {}, cloud_answer=self.ans("folder", "screen", self.cloud_a)))
+        question = caught.exception.question
+        self.assertEqual(question["folder"], self.key(self.cloud_b))
+        request_id = question["closed_request_id"]
+        store = self.store()
+        self.assertEqual(store.db.execute("SELECT state FROM workflow_requests WHERE request_id=?",
+                                          (request_id,)).fetchone()[0], "interrupted")
+        self.assertIsNotNone(store.cloud_decision("folder", self.key(self.cloud_a)))  # ответ был о папке A
+        self.assertIsNone(store.cloud_decision("folder", self.key(self.cloud_b)))
+
+    def test_t276b_2_screen_gets_409_with_new_question(self):
+        import core
+        import server  # noqa: F401  (тот же путь, что у MCP: CloudQuestion, а не «interrupted»)
+        question = {"text": "Запись лежит в облачной папке OneDrive.", "client": "OneDrive",
+                    "scopes": ["folder", "client"], "folder": "key-b", "folder_path": r"C:\OneDrive\b",
+                    "closed_request_id": "r1"}
+        with mock.patch.object(core, "start_workflow", side_effect=core.CloudQuestion(question)):
+            import asyncio as _asyncio
+            out = json.loads(_asyncio.run(server.start_workflow(str(self.cloud_a / "rec.wav"))))
+        self.assertIn('cloud_documents="folder"', out["error"])
+        self.assertEqual(out["cloud_question"]["folder"], "key-b")
+
     def test_core_network_is_refused_before_launch(self):
         import core
         with mock.patch.object(cloudpaths, "classify", return_value={"kind": "network", "client": None,
@@ -759,7 +840,7 @@ class ScreenTests(Base):
         start_fn = block[:block.index("function showCloudQuestion")]
         self.assertNotIn('$("audio").value', start_fn)              # не текущее поле, а запись вопроса
         self.assertIn("body.cloud_ticket = ticket", start_fn)
-        self.assertIn("startRequest(audio, answer, q.ticket)", block)
+        self.assertIn("startRequest(audio, answer, q.ticket, gen)", block)
         self.assertIn('$("audio").addEventListener("input"', block)   # смена поля убирает старый вопрос
 
     def test_page_uses_own_buttons_not_browser_dialogs(self):
@@ -769,6 +850,88 @@ class ScreenTests(Base):
         for word in ("confirm(", "alert(", "prompt("):
             self.assertNotIn(word, block)
         self.assertIn('post("api/start/check"', block)
+
+    @unittest.skipUnless(shutil.which("node"), "нужен node: страница выполняется в node с подменой DOM")
+    def test_t276b_3_late_answers_after_field_change_are_not_shown(self):
+        # T276b-3: настоящий код кнопки запуска со страницы, в node; ответы сервера приходят после смены поля
+        page = (Path(__file__).resolve().parent.parent / "workflow.html").read_text(encoding="utf-8")
+        start = page.find("// Поколение поля записи")
+        if start < 0:                    # страница до T276b-3 (для прогона на старой голове)
+            start = page.index("async function startRequest")
+        block = page[start:page.index('$("refresh").onclick')]
+        harness = r"""
+class El {
+  constructor() { this.value = ""; this.checked = false; this.children = []; this.listeners = {}; this.textContent = "";
+    this.className = ""; this.onclick = null; this.type = ""; }
+  set innerHTML(v) { this.children = []; }
+  get innerHTML() { return ""; }
+  append(...n) { this.children.push(...n); }
+  addEventListener(t, f) { this.listeners[t] = f; }
+}
+const els = {};
+const $ = id => (els[id] ||= new El());
+const document = {createElement: () => new El()};
+function node(tag, text, cls) { const n = new El(); n.tag = tag; if (text) n.textContent = text; if (cls) n.className = cls; return n; }
+let said = "";
+function say(t) { said = t || ""; }
+function speakerHints() { return {}; }
+function openRequest() {}
+function loadRequests() {}
+const pending = [];
+const post = (path, body) => new Promise((resolve, reject) => pending.push({path, body, resolve, reject}));
+const tick = () => new Promise(r => setTimeout(r, 0));
+const buttons = () => { const box = $("cloud-question"); const bar = box.children.find(c => c.tag === "div");
+  return bar ? bar.children : []; };
+const typeInto = v => { $("audio").value = v; $("audio").listeners.input(); };
+const question = {text: "Запись лежит в облачной папке OneDrive.", client: "OneDrive", scopes: ["folder", "client"],
+  folder: "key-a", folder_path: "A", ticket: "T1"};
+BLOCK
+(async () => {
+  const out = {};
+  // 1: поздний ответ проверки о записи A после смены поля на B — вопрос не показан, запуска нет
+  typeInto("A.wav"); $("start").onclick(); await tick();
+  typeInto("B.wav");
+  pending.shift().resolve({cloud_question: question}); await tick(); await tick();
+  out.late_check = {shown: $("cloud-question").children.length, posts: pending.length, said};
+  // 2: поздний 409 после смены поля — новый вопрос не показан
+  typeInto("A.wav"); $("start").onclick(); await tick();
+  pending.shift().resolve({cloud_question: null}); await tick(); await tick();
+  const start = pending.shift();
+  typeInto("B.wav");
+  const err = new Error("нужен ответ"); err.data = {cloud_question: question};
+  start.reject(err); await tick(); await tick();
+  out.late_409 = {start_audio: start.body.audio, shown: $("cloud-question").children.length, said};
+  // 3: обычный путь — вопрос показан, кнопка «для этой папки» шлёт запись вопроса и билет
+  typeInto("A.wav"); $("start").onclick(); await tick();
+  pending.shift().resolve({cloud_question: question}); await tick(); await tick();
+  out.normal_buttons = buttons().length;
+  buttons()[0].onclick(); await tick();
+  const answer = pending.shift();
+  out.normal = {audio: answer.body.audio, cloud_answer: answer.body.cloud_answer, ticket: answer.body.cloud_ticket};
+  // 4: вопрос показан, поле сменилось — кнопок нет
+  typeInto("A.wav"); $("start").onclick(); await tick();
+  pending.shift().resolve({cloud_question: question}); await tick(); await tick();
+  typeInto("B.wav");
+  out.after_change_buttons = buttons().length;
+  console.log(JSON.stringify(out));
+})();
+""".replace("BLOCK", block)
+        script = Path(tempfile.mkdtemp(prefix="page-", dir=_TMP)) / "page.js"
+        script.write_text(harness, encoding="utf-8")
+        import subprocess
+        run = subprocess.run([shutil.which("node"), str(script)], capture_output=True, text=True, encoding="utf-8",
+                             timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = json.loads(run.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["late_check"]["shown"], 0)
+        self.assertEqual(out["late_check"]["posts"], 0)
+        self.assertIn("Поле записи изменилось", out["late_check"]["said"])
+        self.assertEqual(out["late_409"]["start_audio"], "A.wav")
+        self.assertEqual(out["late_409"]["shown"], 0)
+        self.assertIn("Поле записи изменилось", out["late_409"]["said"])
+        self.assertEqual(out["normal_buttons"], 3)
+        self.assertEqual(out["normal"], {"audio": "A.wav", "cloud_answer": "folder", "ticket": "T1"})
+        self.assertEqual(out["after_change_buttons"], 0)
 
 
 if __name__ == "__main__":
