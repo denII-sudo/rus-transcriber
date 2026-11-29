@@ -487,9 +487,7 @@ audio{width:100%;height:36px}
         if (s.pack_version !== undefined && (s.pack_version !== man.version || (s.pack_rev || 0) !== (man.pack_rev || 0))) await reloadManifest();
         man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; live = pick(Object.values(s.answers || {})); return merge(); },
       async answer(a) {
-        const r = await fetch("api/answer", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(a)});
-        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status);
-        return reloadAfter(this, j);
+        return reloadAfter(this, await post("api/answer", a));
       },
       async event(e) {
         const r = await fetch("api/event", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(e)});
@@ -504,9 +502,7 @@ audio{width:100%;height:36px}
         return j;
       },
       async apply() {
-        const r = await fetch("api/apply", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: man.version})});
-        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status);
-        return reloadAfter(this, j);
+        return reloadAfter(this, await post("api/apply", {version: man.version}));
       },
       async plan() {
         const r = await fetch("api/plan", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: man.version})});
@@ -525,6 +521,29 @@ audio{width:100%;height:36px}
     return j;
   }
   const RELOAD_FAILED = "Сохранено, но список ответов не обновился — обновите страницу";
+  // К29-3: сервер записывает до ответа, поэтому обрыв связи после записи оставляет результат неизвестным:
+  // это не «Не сохранилось». Отказ сервера (код не 2xx с текстом) обрывом не считается.
+  const LOST = "Связь с программой оборвалась";
+  async function post(url, body) {
+    let r, j;
+    try {
+      r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+      j = await r.json();
+    } catch (e) {
+      if (r && !r.ok) throw new Error(r.status);
+      throw Object.assign(new Error(LOST), {lost: true});
+    }
+    if (!r.ok) throw new Error(j.error || r.status);
+    return j;
+  }
+  // applied: true — «Применить», false — сохранение ответа; fresh — список ответов с сервера перечитан
+  function lostText(applied, fresh) {
+    const what = applied ? "применились ли ответы" : "сохранился ли ответ";
+    const look = applied ? " состояние карточек" : ", что показано на карточке";
+    const again = applied ? "" : ", и при необходимости ответьте ещё раз";
+    return `${LOST} — неизвестно, ${what}. ` +
+      (fresh ? `Список ответов обновлён: посмотрите${look}${again}.` : `Обновите страницу и посмотрите${look}.`);
+  }
   async function cloudApi() {
     const db = await claude.use("db");
     const assets = await claude.use("assets");
@@ -658,6 +677,8 @@ audio{width:100%;height:36px}
       // К-17: свой текст остаётся в поле; вариант или кнопку нужно выбрать заново
       // T257-4: отказ сервера важнее сбоя перечитывания — ответ не сохранён, «Сохранено» писать нельзя
       if (rejected && r.reloadFailed) flash(it.id, "Не принято: " + r.rejected[0].why + ". Список ответов не обновился — обновите страницу");
+      // К29-2: сервер сообщил, что ответ не записан, — «Сохранено» писать нельзя и при сбое перечитывания
+      else if (r.reloadFailed && acc && acc.stored === false) flash(it.id, "Не записано: " + (acc.note || "ответ не сохранён") + ". Список ответов не обновился — обновите страницу");
       else if (r.reloadFailed) flash(it.id, RELOAD_FAILED);
       else if (rejected && r.rejected[0].why === STALE) flash(it.id, a.text ? STALE_TEXT : STALE_CHOICE_TEXT);
       else if (rejected) flash(it.id, "Не принято: " + r.rejected[0].why);
@@ -667,6 +688,12 @@ audio{width:100%;height:36px}
       else if (a.kind === "revert") flash(it.id, "Отмена подготовлена: нажмите «Применить сохранённые ответы»");
       else flash(it.id, acc && acc.answer ? "Сохранено (ещё не применено): " + acc.answer : "Ответ записан");
     } catch (e) {
+      if (e.lost) {          // К29-3: ответ мог быть записан — взять список с сервера и сказать, что результат неизвестен
+        let fresh = true;
+        try { answers = await api.load(); render(); } catch (_) { fresh = false; }
+        flash(it.id, lostText(false, fresh));
+        return;
+      }
       // Н-А2: карточку могли перерисовать — сообщение в её нынешний элемент состояния, а не в снятый с экрана
       const why = "Не сохранилось: " + e.message;
       if (stateEl.isConnected) stateEl.textContent = why; else flash(it.id, why);
@@ -1082,7 +1109,13 @@ audio{width:100%;height:36px}
       box.style.whiteSpace = "pre-line";
       box.textContent = (lines.length ? lines.join("\n") : "Применять нечего: новых ответов нет. Карточки, где нужно ваше действие, — в списке «без ответа».") +
         (rep.reloadFailed ? "\nПрименено, но список ответов не обновился — обновите страницу." : ""); showAll = true; render(); }
-    catch (e) { box.textContent = "Не удалось применить: " + e.message; }
+    catch (e) {
+      if (e.lost) {          // К29-3: ответы могли быть применены — перечитать и сказать, что результат неизвестен
+        let fresh = true;
+        try { answers = await api.load(); render(); } catch (_) { fresh = false; }
+        box.textContent = lostText(true, fresh);
+      } else box.textContent = "Не удалось применить: " + e.message;
+    }
     finally { $("apply").disabled = false; }
   };
 
