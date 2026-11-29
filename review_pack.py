@@ -2365,6 +2365,22 @@ def _answer_state(answer, applied_sig, event, place_event=None):
     return "saved"
 
 
+def outcome_cause(remembered, stale):
+    """Э292-1: код причины отказа для первой строки (и для облака, которое уточнений не получает).
+    remembered — записанные уточнения этого ответа: код cause или (у отказа, записанного до кода) уточнение,
+    начатое прежним или нынешним текстом SOURCE_UNAVAILABLE (T295-2: сами уточнения в облако не уходят, только
+    вывод из них). Другие записанные уточнения — другая причина: stale её не подменяет (T295-1). Уточнений нет —
+    по stale: карточку без версии стенограммы в базе и сейчас не сверить (ответ поверх внесённого так не
+    проверяется — его вызывающий в stale не передаёт)."""
+    if remembered:
+        if remembered.get("cause"):
+            return remembered["cause"]
+        if any(str(x).startswith((SOURCE_UNAVAILABLE, PREV_SOURCE_UNAVAILABLE)) for x in remembered.get("detail") or []):
+            return SOURCE_UNAVAILABLE_CAUSE
+        return None
+    return SOURCE_UNAVAILABLE_CAUSE if stale else None
+
+
 def answer_states_of(store, man, outcome_details=True, stale=None):
     """{id: {state, why, card, ts, source}} по сохранённому состоянию пакета — то, что показывает страница.
     outcome_details — добавлять уточнения последнего «Применить» (К-22); облако их не получает: в них слова
@@ -2393,9 +2409,7 @@ def answer_states_of(store, man, outcome_details=True, stale=None):
         if not (remembered and remembered.get("ts") == answer.get("ts") and
                 remembered.get("source") == answer.get("source")):
             remembered = None
-        cause = (remembered or {}).get("cause")
-        if cause is None and aid in (stale or ()):
-            cause = SOURCE_UNAVAILABLE_CAUSE     # отказ, записанный до кода причины: карточку и сейчас не сверить
+        cause = outcome_cause(remembered, aid in (stale or ()) and aid not in applied)
         if remembered and outcome_details:
             details.extend(shown_detail(x) for x in remembered.get("detail") or [] if x)
         no_snapshot = aid in applied and aid not in snapshots
