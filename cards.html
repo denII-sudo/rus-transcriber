@@ -1045,7 +1045,9 @@ audio{width:100%;height:36px}
     el.append(tc, what, acts);
     const line = (cls, text) => { const x = document.createElement("span"); x.className = cls; x.textContent = text; el.append(x); return x; };
     if (row.context) {
-      const c = line("ctx", "в тексте будет: …" + (row.context.before ? row.context.before + " " : ""));
+      // К29-1: соседние слова — из текста до «Применить»; если их меняет другая карточка списка, строка так и говорит
+      const near = (row.near || []).length ? ` (соседние слова показаны до применения ${row.near.length > 1 ? "карточек" : "карточки"} ${row.near.join(", ")})` : "";
+      const c = line("ctx", "в тексте будет" + near + ": …" + (row.context.before ? row.context.before + " " : ""));
       const m = document.createElement("mark"); m.textContent = row.context.center || "∅"; c.append(m, (row.context.after ? " " + row.context.after : "") + "…");
     }
     (row.warnings || []).forEach(w => line("warn", "⚠ " + w));
