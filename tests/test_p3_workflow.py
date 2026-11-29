@@ -629,11 +629,47 @@ class WorkflowTests(unittest.TestCase):
         new = workflow.get(self.store, new_id)
         self.assertEqual(new["state"], "interrupted")
         self.assertTrue(new["launch_note"])
+        # T274d-3: уровни согласованы — ASR-run и его шаг тоже interrupted, не queued
+        self.assertEqual([run["state"] for run in new["runs"] if run["kind"] == "asr"], ["interrupted"])
+        self.assertEqual([row["state"] for row in self.store.db.execute(
+            "SELECT s.state FROM workflow_steps s JOIN workflow_runs r USING(run_id) "
+            "WHERE r.request_id=? AND r.kind='asr'", (new_id,))], ["interrupted"])
         reasons = [storage._loads(row["result_json"]).get("reason") for row in self.store.db.execute(
             "SELECT s.result_json FROM workflow_steps s JOIN workflow_runs r USING(run_id) "
             "WHERE r.request_id=? AND r.kind='asr'", (request_id,))]
         self.assertTrue(reasons and all(new_id in reason and "не запускалась" in reason for reason in reasons),
                         reasons)
+
+    def test_failed_start_does_not_overwrite_a_cancel_made_meanwhile(self):
+        """T274d-1, T274d-2: claim_start прошёл, человек успел отменить запрос, затем чтение упало — отмена
+        остаётся (failed, без «Запустить снова»), а сообщение называет настоящее состояние."""
+        orig_get = workflow.get
+        done = []
+
+        def get_after_cancel(store, request_id):
+            if not done:
+                done.append(True)
+                with mock.patch.object(workflow, "get", orig_get):
+                    workflow.abandon(store, workflow.abandon_snapshot(store, request_id))
+                raise storage.StorageError("synthetic read failure")
+            return orig_get(store, request_id)
+
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
+                mock.patch("settings.recording_backend", return_value="sqlite"), \
+                mock.patch.object(workflow, "get", side_effect=get_after_cancel), \
+                mock.patch.object(core, "start_transcription") as launch:
+            with self.assertRaises(core.WorkflowNotStarted) as caught:
+                core.start_workflow(self.source, {})
+            launch.assert_not_called()
+        request = workflow.get(self.store, caught.exception.request_id)
+        self.assertEqual(request["state"], "failed")
+        self.assertIsNone(request["launch_note"])
+        self.assertFalse(caught.exception.marked)
+        self.assertIn("«failed»", str(caught.exception))
+        self.assertNotIn("запуск не подтвердился", str(caught.exception))
+        self.assertFalse(workflow.mark_launch_interrupted(self.store, request["request_id"]))
+        self.assertEqual(workflow.get(self.store, request["request_id"])["state"], "failed")
 
     def test_launch_again_failed_history_fix_does_not_hide_the_message(self):
         """T274c-2: и запись исправленной причины не удалась — человек всё равно видит понятный отказ."""

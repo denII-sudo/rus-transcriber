@@ -247,17 +247,24 @@ def claim_start(store, request_id):
 
 
 def mark_launch_interrupted(store, request_id):
-    """Исход запуска worker неизвестен: запрос и выполняемый ASR — interrupted, повтора нет."""
+    """Исход запуска worker неизвестен: запрос и его ASR (ещё не начатый или выполняемый) — interrupted, повтора нет.
+
+    Только из ожидаемых состояний запроса (`queued`, `starting`, без записи): отмену человека и итог worker не
+    перезаписывает (T274d-1). -> True, если пометка сделана."""
     with store._transaction():
         now = storage._now()
-        store.db.execute("UPDATE workflow_requests SET state='interrupted', updated_at=? WHERE request_id=?",
-                         (now, request_id))
+        changed = store.db.execute(
+            "UPDATE workflow_requests SET state='interrupted', updated_at=? WHERE request_id=? "
+            "AND state IN ('queued', 'starting') AND recording_id IS NULL", (now, request_id)).rowcount
+        if not changed:
+            return False
         store.db.execute("UPDATE workflow_runs SET state='interrupted', updated_at=? "
-                         "WHERE request_id=? AND kind='asr' AND state='running'",
+                         "WHERE request_id=? AND kind='asr' AND state IN ('queued', 'running')",
                          (now, request_id))
         store.db.execute("UPDATE workflow_steps SET state='interrupted', updated_at=? WHERE run_id IN "
                          "(SELECT run_id FROM workflow_runs WHERE request_id=? AND kind='asr') "
-                         "AND state='running'", (now, request_id))
+                         "AND state IN ('queued', 'running')", (now, request_id))
+    return True
 
 
 def check_worker_result_allowed(store, request_id, context, source):
