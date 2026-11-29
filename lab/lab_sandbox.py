@@ -220,10 +220,12 @@ def stage_database(src_db, staging, attempts=5):
     for _ in range(attempts):
         db_bytes, db_state = _read_stable(src_db)
         wal_bytes, wal_state = _read_stable(wal) if wal.is_file() else (None, None)
-        # журнал, появившийся после проверки (wal_state is None), — тоже повод перечитать (T273-3)
-        if src_db.stat().st_mtime_ns == db_state[1] and \
+        # журнал, появившийся после проверки (wal_state is None), — тоже повод перечитать (T273-3).
+        # Сверка размера и времени: дописанный кадр журнала может не сдвинуть время изменения (CI на
+        # Windows, 29.11.2026), но всегда меняет размер -wal.
+        if _file_state(src_db) == db_state and \
                 (not wal.exists() if wal_state is None else
-                 (wal.is_file() and wal.stat().st_mtime_ns == wal_state[1])):
+                 (wal.is_file() and _file_state(wal) == wal_state)):
             break
     else:
         raise SandboxError("база записей меняется во время копирования: закройте программу и повторите")
