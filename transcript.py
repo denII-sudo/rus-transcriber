@@ -895,11 +895,45 @@ def _restore_patches(rows, patches):
     return result
 
 
+def undo_preview(json_path, aid, snapshot):
+    """T257-6: удастся ли отмена ответа сейчас — без записи. -> {"id", "reverted": True, "segments", "review"}
+    (стенограмма после отмены) или {"id", "conflict"} — как ответит undo_answer."""
+    data = load(json_path)
+    out = _undo_restore(data, aid, snapshot)
+    if "conflict" in out:
+        return out
+    return {"id": aid, "reverted": True, "segments": out["segments"], "review": out["review"]}
+
+
 @recording_locked
 def undo_answer(json_path, md_path, aid, snapshot):
     """Отменяет ответ, если его участок с тех пор не меняли (формат 3, К-В4) или — у прежних снимков (формат 2
     и полный) — если стенограмма после ответа не менялась вовсе."""
     data = load(json_path)
+    out = _undo_restore(data, aid, snapshot)
+    if "conflict" in out:
+        return out
+    segments, review, reverted = out["segments"], out["review"], out["reverted"]
+    data["segments"], data["review"] = segments, review
+    for edit in reverted:
+        if edit.get("by") == "human":
+            edit["original_by"] = edit["by"]
+            edit["by"] = "reverted"
+        edit["reverted"] = True
+    for item in data["review"]:
+        if item.get("id") == aid:
+            item["status"] = "open"
+            item.pop("note", None)
+    # Подсказки словаря, возникшие из отменённого ответа, больше не предлагаем.
+    data["vocab_suggestions"] = [v for v in data.get("vocab_suggestions") or []
+                                 if v.get("card") != aid]
+    data["review_done"] = review_finished(data)
+    save(data, json_path, md_path)
+    return {"id": aid, "reverted": True, "conspects": _refresh_conspects(json_path)}
+
+
+def _undo_restore(data, aid, snapshot):
+    """Общая проверка undo_answer и undo_preview: -> {"segments", "review", "reverted"} или {"id", "conflict"}."""
     later = {"id": aid, "conflict": "нет снимка или после ответа появились изменения"}
     if not isinstance(snapshot, dict) or not snapshot:
         return later
@@ -937,22 +971,7 @@ def undo_answer(json_path, md_path, aid, snapshot):
         except (ValueError, TypeError):
             return {"id": aid, "conflict": "повреждён структурный снимок"}
         reverted = edits[n:]              # стенограмма не менялась: после ответа правок, кроме его, нет
-    data["segments"], data["review"] = segments, review
-    for edit in reverted:
-        if edit.get("by") == "human":
-            edit["original_by"] = edit["by"]
-            edit["by"] = "reverted"
-        edit["reverted"] = True
-    for item in data["review"]:
-        if item.get("id") == aid:
-            item["status"] = "open"
-            item.pop("note", None)
-    # Подсказки словаря, возникшие из отменённого ответа, больше не предлагаем.
-    data["vocab_suggestions"] = [v for v in data.get("vocab_suggestions") or []
-                                 if v.get("card") != aid]
-    data["review_done"] = review_finished(data)
-    save(data, json_path, md_path)
-    return {"id": aid, "reverted": True, "conspects": _refresh_conspects(json_path)}
+    return {"segments": segments, "review": review, "reverted": reverted}
 
 
 @recording_locked

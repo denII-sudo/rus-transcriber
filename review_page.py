@@ -108,11 +108,23 @@ def answers_payload(json_path):
     store["card_conditions"] = P.card_conditions(json_path, man)
     # По ним страница узнаёт, что карточки заменены или дописаны, и перечитывает manifest.json.
     store["pack_version"], store["pack_rev"] = man.get("version"), man.get("pack_rev", 0)
+    store["transcript_mark"] = transcript_mark(json_path)
     if "_expected_versions" in store:
         # SQLite (Х1): события карточек странице не нужны, а у таблицы событий нет предела 2000
         store.pop("interaction_events", None)
         store.pop("interaction_events_dropped", None)
     return store
+
+
+def transcript_mark(json_path):
+    """T257-5: метка нынешней стенограммы для страницы — сменилась, значит список перед «Применить» устарел
+    (правка агента или человека вне карточек меняет его, не меняя ответов)."""
+    import transcript as T
+    try:
+        data = T.load(json_path)
+    except (OSError, ValueError):
+        return None
+    return [data.get("source_revision"), data.get("review_revision"), len(data.get("edits") or [])]
 
 
 def preview_answer(json_path, markdown, aid, text):
@@ -142,6 +154,10 @@ def preview_answer(json_path, markdown, aid, text):
 
 
 PLAN_WAITING = ("saved", "pending_new", "revert_pending", "skipped")
+# T257-2: ответ не вписался прошлым «Применить», но следующее «Применить» попробует снова (он в decisions или
+# free_answers) — в списке он тоже нужен; отрицание и подсказка стенограмму не меняют и строки не получают
+PLAN_RETRY = ("blocked_preflight", "apply_conflict", "source_conflict", "not_found", "not_applied",
+              "listen_mismatch", "pause_refused", "undo_conflict")
 CONTEXT_WORDS = 3
 
 
@@ -173,19 +189,24 @@ def apply_plan(json_path, markdown):
     store = P.answers_state(json_path, {"answers": {}})
     states = P.answer_states_of(store, man)
     applied = P._applied_map(store)
-    # пропуск, уже прошедший «Применить», в списке не нужен: его отметка применения та же
-    waiting = [it["id"] for it in man.get("items") or []
-               if (states.get(it["id"]) or {}).get("state") in PLAN_WAITING and it["id"] in store.get("answers", {})
-               and not ((states.get(it["id"]) or {}).get("state") == "skipped"
-                        and applied.get(it["id"]) == P._sig(store["answers"][it["id"]]))]
+    free = P.free_answers(json_path)
+    decisions, drep = P.decisions(json_path)
+    retry = {d.get("id") for d in decisions} | set(free)
+
+    def listed(aid):
+        state = (states.get(aid) or {}).get("state")
+        if aid not in store.get("answers", {}):
+            return False
+        if state == "skipped":      # пропуск, уже прошедший «Применить», в списке не нужен: отметка та же
+            return applied.get(aid) != P._sig(store["answers"][aid])
+        return state in PLAN_WAITING or (state in PLAN_RETRY and aid in retry)
+    waiting = [it["id"] for it in man.get("items") or [] if listed(it["id"])]
     if not waiting:
         return {"rows": []}
     data = T.load(json_path)
     places = {r.get("id"): r for r in data.get("review") or []}
     import recordings
     in_store = recordings.read_review_pack_state(json_path) is not None     # файловый режим: дособирает агент
-    free = P.free_answers(json_path)
-    decisions, _ = P.decisions(json_path)
     partners = {}
     for conflict in P.preflight_answers(json_path, markdown, decisions, free):
         for aid in conflict["cards"]:
@@ -225,6 +246,25 @@ def apply_plan(json_path, markdown):
                          "context": _context(data, place, center)})
             continue
         decision = next((d for d in decisions if d.get("id") == aid), None)
+        if decision is None and aid in drep.get("pending_new", []):
+            # T257-3: новый выбор поверх внесённого, а снимка для снятия прежнего нет — не впишется
+            rows.append({**row, "group": "blocked", "why": P.OUTCOME_REASONS["pending_new"]})
+            continue
+        if decision is not None and "_undo_snapshot" in decision:
+            # T257-6: отмена — удастся ли восстановление сейчас и что будет в тексте после неё
+            undo = T.undo_preview(json_path, aid, decision["_undo_snapshot"])
+            if not undo.get("reverted"):
+                why = undo.get("conflict") or ""
+                rows.append({**row, "group": "blocked", "why": P.UNDO_LATER_EDIT
+                             if decision["_undo_snapshot"] and why.startswith("нет снимка или после ответа") else why})
+                continue
+            after = {**data, "segments": undo["segments"], "review": undo["review"]}
+            back = next((r for r in undo["review"] if r.get("id") == aid), place)
+            was = " ".join(w.get("w", "") for w in P._place_words(data, place))
+            now = " ".join(w.get("w", "") for w in P._place_words(after, back))
+            rows.append({**row, "group": "change", "was_now": f"{was} → {now}",
+                         "context": _context(after, back, now)})
+            continue
         if decision is None:                      # ответ не меняет стенограмму (отрицание, «оставить как есть»)
             rows.append({**row, "group": "keep", "kind": "kept"})
             continue

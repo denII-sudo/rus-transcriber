@@ -1307,7 +1307,7 @@ def refresh_unapplicable_cards(jp, report):
         items = {it.get("id"): it for it in (review_pack.manifest(jp) or {}).get("items") or []}
         cards = [{**{k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
                      if items[aid].get(k) is not None}, "id": aid} for aid in ids if aid in items]
-        rep = review_pack.append_cards(jp, cards, actor="system")
+        rep = review_pack.append_cards(jp, cards, actor="system", only=set(ids))   # T257-1: только эти места
     except RuntimeError as ex:
         if str(ex) == review_pack.APPEND_FILES_REFUSAL:
             return report                                 # файловый режим: как прежде, дособирает агент

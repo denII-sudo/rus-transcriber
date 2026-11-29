@@ -243,5 +243,141 @@ class ApplyPlanTests(unittest.TestCase):
             self.assertTrue(needle in CARDS, needle)
 
 
+def plan_rows(jp, md):
+    import review_page
+    return {r["id"]: r for r in review_page.apply_plan(jp, md)["rows"]}
+
+
+def outcomes(rep):
+    return {r["id"]: r["outcome"] for r in rep.get("outcomes") or []}
+
+
+class T257RefreshOnlyFailedTests(cc.Base):
+    def test_pending_contradiction_card_is_not_rebuilt_by_refresh(self):
+        """T257-1: обновление после «Применить» дописывает только карточки неудавшихся ответов. Карточка
+        противоречия r4 устарела (замена не удалась), ответ человека на неё не вписан (ответ r3 на те же слова) —
+        refresh по r3 её не трогает: редакция и ответ остаются; ответ r3 — в истории его новой карточки."""
+        with files("sqlite", two_speakers()) as (jp, md, version):
+            self.answer_r4(jp, md, version)
+            core.edit_span_files(jp, md, 3.0, 3.0, "тут", note="первая", by="claude")
+            with mock.patch.object(review_pack, "contradiction_cards", side_effect=OSError("диск")):
+                core.edit_span_files(jp, md, 3.0, 3.0, "там", note="вторая", by="claude")
+            state = review_pack.answers_state(jp)
+            for it in state["manifest"]["items"]:
+                if it["id"] == "r3":
+                    it["word_ids"] = ["w5"]
+            review_pack._write_answers(jp, state)
+            before = self.card(jp, "r4")
+            self.choose(jp, version, "r4", "Принять новое")
+            self.save(jp, version, "r3", rev=self.card(jp, "r3")["rev"], option=0)
+            rep = core.apply_answers_files(jp, md)
+            self.assertEqual(outcomes(rep).get("r4"), "blocked_preflight")
+            self.assertEqual(outcomes(rep).get("r3"), "apply_conflict")
+            rep = core.refresh_unapplicable_cards(jp, rep)
+            self.assertEqual(rep.get("refreshed_cards"), ["r3"])
+            self.assertEqual(review_pack.card_rev(self.card(jp, "r4")), review_pack.card_rev(before))
+            self.assertIn("r4", review_pack.answers_state(jp)["answers"])
+            self.assertIn("answer", self.card(jp, "r3")["history"][-1])        # ответ r3 — в истории карточки
+        self.assertIn("ваш ответ не внесён и перенесён в историю карточки", CARDS)
+
+
+class T257PlanTests(unittest.TestCase):
+    def test_answer_blocked_by_preflight_stays_in_plan(self):
+        """T257-2: ответ, не вписанный из-за ответа другой карточки, следующее «Применить» вписывает — и список
+        его показывает."""
+        import test_answer_outcomes as ao
+        case = ao.AnswerOutcomeCase()
+        with ao.answer_files("sqlite") as (jp, md, version):
+            state = review_pack.answers_state(jp)
+            state["manifest"]["items"][1]["word_ids"] = ["w1"]
+            review_pack._write_answers(jp, state)
+            case.save(jp, version, option=0)
+            case.save(jp, version, aid="r2", option=0)
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)),
+                             {"r1": "blocked_preflight", "r2": "blocked_preflight"})
+            rows = plan_rows(jp, md)
+            self.assertEqual((rows["r1"]["group"], rows["r1"]["partners"]), ("blocked", ["r2"]))
+            case.save(jp, version, aid="r2", kind="skip", text="пропущено")
+            rows = plan_rows(jp, md)
+            self.assertEqual(rows["r1"]["group"], "change")
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "applied")
+
+    def test_new_choice_without_undo_snapshot_is_not_shown_as_kept(self):
+        """T257-3: новый выбор поверх внесённого ответа без снимка отмены не внесётся — «Не впишется», а не
+        «вы оставили прежнее»."""
+        import test_answer_outcomes as ao
+        case = ao.AnswerOutcomeCase()
+        with ao.answer_files("sqlite") as (jp, md, version):
+            case.save(jp, version, option=0)
+            core.apply_answers_files(jp, md)
+            state = review_pack.answers_state(jp)
+            (state.get("undo_snapshots") or {}).pop("r1", None)
+            review_pack._write_answers(jp, state)
+            case.save(jp, version, option=1)
+            row = plan_rows(jp, md)["r1"]
+            self.assertEqual(row["group"], "blocked")
+            self.assertEqual(row["why"], review_pack.OUTCOME_REASONS["pending_new"])
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "pending_new")
+
+    def test_revert_checks_restore_and_shows_previous_text(self):
+        """T257-6: отмена в «Изменится» — только если восстановление удастся, с прежним текстом; иначе
+        «Не впишется» с той же причиной, что даст «Применить»."""
+        import test_answer_outcomes as ao
+        case = ao.AnswerOutcomeCase()
+        with ao.answer_files("sqlite") as (jp, md, version):
+            case.save(jp, version, option=0)
+            core.apply_answers_files(jp, md)
+            case.save(jp, version, kind="revert")
+            before = transcript.load(jp)
+            row = plan_rows(jp, md)["r1"]
+            self.assertEqual(transcript.load(jp), before)                  # проверка отмены без записи
+            self.assertEqual((row["group"], row["was_now"]), ("change", "другое → тест"))
+            self.assertEqual(row["context"]["center"], "тест")
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "reverted")
+        with ao.answer_files("sqlite") as (jp, md, version):
+            case.save(jp, version, option=0)
+            core.apply_answers_files(jp, md)
+            transcript.edit_span(jp, md, 0.2, 0.5, "ручное", by="claude")
+            case.save(jp, version, kind="revert")
+            row = plan_rows(jp, md)["r1"]
+            self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.UNDO_LATER_EDIT))
+            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "undo_conflict")
+
+
+class T257InnerEdgeDupTests(six.Case):
+    def test_dup_next_to_matched_edge_word_is_warned(self):
+        """T257-7: «Борис: вот Анна: вот» — «Анна: вот» совпало с соседним словом и не вставлено; вставленное
+        «Борис: вот» встаёт рядом с ним — слово окажется дважды: предупреждение есть."""
+        with files("sqlite", two_speakers()) as (jp, md, version):
+            self.save(jp, version, text="Борис: вот Анна: вот")
+            rep = core.apply_answers_files(jp, md)
+            self.assertEqual(self.texts(jp).count("вот"), 2)
+            (card,) = [c for c in rep["free_text"]["cards"] if c["id"] == "r1"]
+            (warn,) = card["warnings"]
+            self.assertIn("последнее слово ответа «вот»", warn)
+
+
+class T257PageTests(unittest.TestCase):
+    def test_rejected_answer_is_not_reported_as_saved(self):
+        """T257-4: отказ сервера проверяется раньше сбоя перечитывания списка."""
+        rejected = CARDS.index("if (rejected && r.reloadFailed)")
+        self.assertLess(rejected, CARDS.index("else if (r.reloadFailed) flash(it.id, RELOAD_FAILED)"))
+
+    def test_plan_follows_transcript_and_ignores_late_answers(self):
+        """T257-5: подпись списка учитывает стенограмму; прежний список скрыт на время подсчёта; запоздавший
+        ответ отброшен; перед «Применить» список считается заново."""
+        import review_page
+        for needle in ("JSON.stringify(man.transcript_mark || null)", 'planSig = sig; $("plan-list").hidden = true',
+                       "if (seq !== planSeq) return;", "man.transcript_mark = s.transcript_mark"):
+            self.assertIn(needle, CARDS)
+        apply_at = CARDS.index('$("apply").onclick')
+        self.assertLess(CARDS.index("await refreshPlanNow();", apply_at), CARDS.index("if (!confirm(", apply_at))
+        self.assertIn("async function refreshPlanNow()", CARDS)
+        with files("sqlite") as (jp, md, version):
+            mark = review_page.answers_payload(jp)["transcript_mark"]
+            transcript.edit_span(jp, md, 2.5, 2.7, "иначе", by="claude")
+            self.assertNotEqual(review_page.answers_payload(jp)["transcript_mark"], mark)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -505,9 +505,10 @@ def _pause_answer(item, rep, flat, words, inside):
         rep["applied"] = [f"«{x}» — уже в стенограмме рядом с паузой, не вставлено" for _, x in known]
         # Н-9 (слово владельца 28.11: «вписать с предупреждением»): слово ответа на краю совпало с соседним
         # словом другого говорящего — вписываем, но человек видит, что слово окажется в стенограмме дважды.
+        # T257-7: соседом вставленных слов остаётся before[-1] / after[0] и тогда, когда часть ответа совпала со
+        # словами стенограммы у края (k, m > 0): эти слова не вставляются, вставленные встают рядом с ними
         warn = []
-        for edge, w in (("первое", before[-1] if before and k == 0 else None),
-                        ("последнее", after[0] if after and m == 0 else None)):
+        for edge, w in (("первое", before[-1] if before else None), ("последнее", after[0] if after else None)):
             tok = middle[0] if edge == "первое" else middle[-1]
             if w is None or not norm(tok[1]) or norm(tok[1]) != norm(w["w"]) or tok[0] == w["_spk"]:
                 continue

@@ -445,7 +445,7 @@ audio{width:100%;height:36px}
     rows.filter(o => !DONE.includes(o.outcome) && !QUIET.includes(o.outcome)).forEach(o =>
       action.push(`${cardName(o.id, o.card)}: ` +
         // Н-9, PR В: по месту уже новая редакция карточки (core._refresh_unapplicable_cards) — шаг один: ответить
-        ((rep.refreshed_cards || []).includes(o.id) ? "слова места изменились, ответ не внесён — по этому месту новая карточка, ответьте на неё" :
+        ((rep.refreshed_cards || []).includes(o.id) ? "слова места изменились, ваш ответ не внесён и перенесён в историю карточки — по этому месту новая карточка, ответьте на неё" :
         o.outcome === "apply_conflict" && o.detail ? `не применён: ${o.detail}` :
         // К-В3: отказ замены — без общей причины «отмена не выполнена»: человек менял ответ, а не отменял
         o.outcome === "undo_conflict" && o.detail && answers[o.id] && kindOf(answers[o.id]) !== "revert" ? o.detail :
@@ -481,7 +481,7 @@ audio{width:100%;height:36px}
       async load() { const r = await fetch("api/answers"); if (!r.ok) throw new Error(r.status); const s = await r.json();
         // карточки заменены или дописаны (pack_rev) или пакет пересобран (version): перечитать manifest.json
         if (s.pack_version !== undefined && (s.pack_version !== man.version || (s.pack_rev || 0) !== (man.pack_rev || 0))) await reloadManifest();
-        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; live = pick(Object.values(s.answers || {})); return merge(); },
+        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; live = pick(Object.values(s.answers || {})); return merge(); },
       async answer(a) {
         const r = await fetch("api/answer", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(a)});
         const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status);
@@ -652,7 +652,9 @@ audio{width:100%;height:36px}
       const rejected = r.rejected && r.rejected.length;
       render();
       // К-17: свой текст остаётся в поле; вариант или кнопку нужно выбрать заново
-      if (r.reloadFailed) flash(it.id, RELOAD_FAILED);
+      // T257-4: отказ сервера важнее сбоя перечитывания — ответ не сохранён, «Сохранено» писать нельзя
+      if (rejected && r.reloadFailed) flash(it.id, "Не принято: " + r.rejected[0].why + ". Список ответов не обновился — обновите страницу");
+      else if (r.reloadFailed) flash(it.id, RELOAD_FAILED);
       else if (rejected && r.rejected[0].why === STALE) flash(it.id, a.text ? STALE_TEXT : STALE_CHOICE_TEXT);
       else if (rejected) flash(it.id, "Не принято: " + r.rejected[0].why);
       else if (skip && typed) flash(it.id, SKIP_NOTE_TEXT);
@@ -962,13 +964,15 @@ audio{width:100%;height:36px}
   }
 
   // Н-9, PR В (эскиз 7, слово владельца 28.11): что сделает «Применить» — по сохранённым ответам, без записи.
-  let planSig = null, planTimer = null;
+  // T257-5: подпись — и по нынешней стенограмме (transcript_mark); пока список считается заново, прежний скрыт;
+  // запоздавший ответ (planSeq) не заменяет более новый
+  let planSig = null, planTimer = null, planSeq = 0;
   function schedulePlan() {
     if (!LOCAL || !api || !api.plan) return;
-    const sig = JSON.stringify(man.version) + JSON.stringify(man.pack_rev || 0) +
+    const sig = JSON.stringify(man.version) + JSON.stringify(man.pack_rev || 0) + JSON.stringify(man.transcript_mark || null) +
       JSON.stringify(Object.entries(answers).map(([id, a]) => [id, a && a.ts, stateOf({id}, a)]));
     if (sig === planSig) return;
-    planSig = sig; clearTimeout(planTimer); planTimer = setTimeout(showPlan, 300);
+    planSig = sig; $("plan-list").hidden = true; clearTimeout(planTimer); planTimer = setTimeout(showPlan, 300);
   }
   const placeReasons = (it) => (it.reasons || []).map(k => REASONS[k]).filter(Boolean).join(", ");
   function goToCard(id, edit) {
@@ -1018,10 +1022,17 @@ audio{width:100%;height:36px}
     else if (row.group === "blocked" && row.why) line("warn", `Не впишется: ${row.why}.`);
     return el;
   }
+  async function refreshPlanNow() {
+    if (!LOCAL || !api || !api.plan) return;
+    clearTimeout(planTimer);
+    try { answers = await api.load(); } catch (e) { /* список посчитается по прежним ответам */ }
+    await showPlan();
+  }
   async function showPlan() {
-    const box = $("plan-list");
+    const box = $("plan-list"), seq = ++planSeq;
     let plan;
-    try { plan = await api.plan(); } catch (e) { box.hidden = true; return; }
+    try { plan = await api.plan(); } catch (e) { if (seq === planSeq) box.hidden = true; return; }
+    if (seq !== planSeq) return;
     const rows = plan.rows || [];
     if (!rows.length) { box.hidden = true; box.replaceChildren(); return; }
     const by = (g) => rows.filter(r => g.includes(r.group));
@@ -1053,6 +1064,8 @@ audio{width:100%;height:36px}
   $("f-open").onclick = () => { showAll = false; $("f-open").setAttribute("aria-pressed", "true"); $("f-all").setAttribute("aria-pressed", "false"); render(); };
   $("f-all").onclick = () => { showAll = true; $("f-all").setAttribute("aria-pressed", "true"); $("f-open").setAttribute("aria-pressed", "false"); render(); };
   $("apply").onclick = async () => {
+    // T257-5: подтверждение — по списку, посчитанному сейчас, а не по показанному раньше (функция — у списка)
+    if (typeof refreshPlanNow === "function") await refreshPlanNow();
     if (!confirm("Применить сохранённые ответы к стенограмме? Ответ, который внести не получится, останется на карточке с причиной и следующим шагом.")) return;
     const box = $("apply-report"); box.hidden = false; box.textContent = "Применяю…"; $("apply").disabled = true;
     try { const rep = await api.apply(); const lines = reportLines(rep, man.items);

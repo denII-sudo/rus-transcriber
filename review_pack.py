@@ -1040,14 +1040,16 @@ def _append_plan(T, data, man, store, cards, only=None, stale=frozenset()):
     return plan, skipped
 
 
-def append_cards(json_path, cards, *, actor="model"):
+def append_cards(json_path, cards, *, actor="model", only=None):
     """Дописать порцию карточек в собранный пакет записи в базе (PR 17а): version прежняя, ответы, отметки
     применения, снимки отмены и события прежних карточек остаются. Место, у которого карточка уже есть, —
     skipped «уже в пакете», кроме карточек с неприменимым ответом (APPEND_REFRESH: новая редакция, как в
     upsert_cards) и ожидающих противоречий (дописываются сами, как в build). Клипы режутся до замка во временные
     <id>.<uuid>.part.mp3; под замком ответов карточка строится заново и сверяется с заготовкой: не совпала —
     skipped «место изменилось». Ревизия разбора не сравнивается. storage.Conflict («Применить» записало
-    стенограмму) — фаза под замком повторяется один раз. -> отчёт upsert_cards; None — пакет другой записи."""
+    стенограмму) — фаза под замком повторяется один раз. only — дописывать только эти карточки, без ожидающих
+    противоречий (T257-1: обновление после «Применить» трогает лишь места неудавшихся ответов).
+    -> отчёт upsert_cards; None — пакет другой записи."""
     import recordings
     import storage
     import transcript as T
@@ -1063,7 +1065,7 @@ def append_cards(json_path, cards, *, actor="model"):
     clips_rel = _pack_clips_dir(man, True)
     folder = pd / clips_rel
     src = Path(data.get("file") or "")
-    plan, skipped = _append_plan(T, data, man, answers_state(json_path), cards,
+    plan, skipped = _append_plan(T, data, man, answers_state(json_path), cards, only=only,
                                  stale=source_unavailable_ids(man, transcript_revisions(json_path)))
     parts = []
     try:
