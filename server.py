@@ -1560,4 +1560,6 @@ def list_jobs(limit: int = 10) -> str:
 
 
 if __name__ == "__main__":
+    import autobackup
+    autobackup.launch()     # первый запуск за рабочий день снимает копию базы (БД-4(б)); сбой не мешает серверу
     mcp.run()

@@ -144,6 +144,17 @@ details>summary{cursor:pointer;font-weight:bold;margin:6px 0}
   <div id="backup-report"></div>
 </section>
 
+<section id="autobackup" hidden>
+  <h2>Автоматический резерв базы</h2>
+  <div id="autobackup-text"></div>
+  <div id="autobackup-ask" hidden>
+    <label>Новый предел, ГБ: <input type="number" id="autobackup-gb" min="0.1" step="0.5" value="2"></label>
+    <button id="autobackup-raise">Поднять предел</button>
+    <button id="autobackup-thin">Проредить ещё раз</button>
+    <button id="autobackup-keep">Оставить как есть</button>
+  </div>
+</section>
+
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -977,8 +988,32 @@ $("backup").onclick = async () => {
   } catch (ex) { report.innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
   button.disabled = false;
 };
+async function loadAutobackup() {
+  // Автоматический резерв: последняя удача, неудача (держится до следующей удачи) и вопрос о пределе.
+  let s;
+  try { s = await call("api/autobackup/status"); } catch (ex) { return; }
+  const text = $("autobackup-text");
+  text.replaceChildren();
+  const copies = s.copies || [];
+  if (s.problem) text.append(node("p", s.problem, "bad"));
+  if (s.failure) text.append(node("p", "Последний шаг не удался: " + s.failure.text + ".", "bad"));
+  if (s.last_ok) text.append(node("p", `Последний удачный шаг: копия за ${s.last_ok.workday}; копий — ${copies.length}.`, "muted"));
+  if (s.question) text.append(node("p", s.question.text, "warn"));
+  $("autobackup-ask").hidden = !s.question;
+  $("autobackup").hidden = !(s.problem || s.failure || s.last_ok || s.question);
+}
+async function answerAutobackup(choice) {
+  try {
+    await post("api/autobackup/answer", {choice, limit_gb: Number($("autobackup-gb").value)});
+    await loadAutobackup();
+  } catch (ex) { $("autobackup-text").append(node("p", ex.message, "bad")); }
+}
+$("autobackup-raise").onclick = () => answerAutobackup("raise");
+$("autobackup-thin").onclick = () => answerAutobackup("thin");
+$("autobackup-keep").onclick = () => answerAutobackup("keep");
 $("conflicts-refresh").onclick = () => { conflictNote(""); loadConflicts(); };
 loadConflicts();
+loadAutobackup();
 loadRecordings();
 loadRequests();
 </script>

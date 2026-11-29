@@ -29,6 +29,7 @@ sys.path.insert(0, str(HERE))
 import paths  # noqa: E402,F401
 import core  # noqa: E402
 import core_screen  # noqa: E402  (список записей — напрямую, без переотдачи через core.py)
+import autobackup  # noqa: E402
 import llm_provider  # noqa: E402
 import storage  # noqa: E402
 
@@ -292,6 +293,8 @@ def make_server(port):
                         int(q.get("revision", "0"))))
                 if u == "api/backup/status":
                     return self._send(200, backup_job.status())
+                if u == "api/autobackup/status":
+                    return self._send(200, autobackup.status())
                 if u == "api/conflicts/all":
                     return self._send(200, core.list_all_conflicts())
                 if u == "api/conflicts":
@@ -346,6 +349,8 @@ def make_server(port):
                     if not destination or len(destination) > 300:
                         return self._send(400, {"error": "укажите путь к новому файлу резерва"})
                     return self._send(200, core.backup_store(destination))
+                if u == "api/autobackup/answer":
+                    return self._send(200, autobackup.answer(str(body.get("choice", "")), body.get("limit_gb")))
                 if u == "api/backup/start":
                     destination = str(body.get("destination", "")).strip()
                     if not destination or len(destination) > 300:
@@ -416,6 +421,7 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8766)
     ap.add_argument("--hours", type=float, default=6.0)
     a = ap.parse_args(argv)
+    autobackup.launch()
     srv, url, last = make_server(a.port)
     print(f"[экран] {url}", file=sys.stderr, flush=True)
 

@@ -42,6 +42,8 @@ EXTRA_CONFIG_TYPES = {
     "word_win_near_change": float,
     "review_missed": bool, "voices": bool, "voices_debug": bool, "review_local": bool,
     "save_hypotheses": bool,
+    # авторезерв базы (autobackup.py): предел в ГБ (2**30 байт; по умолчанию 1), выключатель (по умолчанию включён)
+    "db_backup_max_gb": float, "db_backup_auto": bool,
 }
 CONFIG_TYPES = {**{key: type(value) for key, value in DEFAULTS.items()}, **EXTRA_CONFIG_TYPES}
 

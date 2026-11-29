@@ -256,7 +256,16 @@ def run_database():
             db.close()
     except (OSError, ValueError, storage.StorageError) as ex:
         return {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:300]}
-    return {"ok": not problems, "quick_check": problems or "ok"}
+    out = {"ok": not problems, "quick_check": problems or "ok"}
+    try:
+        import autobackup
+        info = autobackup.status(paths.STATE_DB)
+        out["autobackup"] = {"copies": len(info["copies"]), "last_ok": info["last_ok"], "problem": info["problem"],
+                             "failure": info["failure"] and info["failure"]["text"],
+                             "question": info["question"] and info["question"]["text"]}
+    except (OSError, ValueError, KeyError) as ex:
+        out["autobackup"] = {"problem": f"{type(ex).__name__}"}
+    return out
 
 
 def run(version=None, tests=True, repo=True, morph=True):
