@@ -395,7 +395,8 @@ def copy_database(src_db, dest, staging):
     «bytes» — запасной путь, когда служебные файлы есть: штатное чтение в этом случае меняет
     рядом файл -shm (обновляет его содержимое, а при одном лишь -wal создаёт новый -shm),
     поэтому база и -wal читаются побайтно во временную папку песочницы, и резервная копия
-    делается уже оттуда."""
+    делается уже оттуда — тоже снимком (open_snapshot_readonly: при -wal рядом это обычное
+    mode=ro, журнал читается, основной файл и -wal не меняются), без открытия на запись."""
     storage = _import_repo_module("storage")
     if not _side_files(src_db):
         before = _file_state(src_db)
@@ -409,7 +410,7 @@ def copy_database(src_db, dest, staging):
         dest.unlink()                    # снимок мог оказаться несогласованным: делаем заново
     staged = stage_database(src_db, staging)
     try:
-        store = storage.open_store(staged)
+        store = storage.open_snapshot_readonly(staged)
         try:
             report = store.backup(dest)
         finally:

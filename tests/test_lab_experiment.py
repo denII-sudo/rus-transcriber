@@ -269,7 +269,7 @@ class PrepareAndRun(unittest.TestCase):
 
     def copied_user_name(self):
         import storage
-        store = storage.open_store_readonly(lab_sandbox.real(self.sandbox) / "source" / "state.sqlite3")
+        store = storage.open_snapshot_readonly(lab_sandbox.real(self.sandbox) / "source" / "state.sqlite3")
         try:
             return store.db.execute("SELECT display_name FROM local_users").fetchone()[0]
         finally:
@@ -278,7 +278,7 @@ class PrepareAndRun(unittest.TestCase):
     def test_closed_database_is_copied_by_standard_readonly(self):
         import storage
         self.assertEqual(sorted(p.name for p in self.data.glob("state.sqlite3*")), ["state.sqlite3"])
-        with mock.patch.object(storage, "open_store_readonly", wraps=storage.open_store_readonly) as spy:
+        with mock.patch.object(storage, "open_snapshot_readonly", wraps=storage.open_snapshot_readonly) as spy:
             self.prepare()
         self.assertTrue(any(lab_sandbox.real(c.args[0]) == lab_sandbox.real(self.data / "state.sqlite3")
                             for c in spy.call_args_list), "штатное чтение источника")
