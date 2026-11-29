@@ -14,7 +14,13 @@ confirm_mode=off запуск идёт, но ответ не записывае�
 запуска другая — вопрос заново (T276-2, T276-4). Папка документов — папка самого аудиофайла после разрешения ссылок:
 там их создаёт worker.py; путь ссылки до разрешения проверяется только на сетевой диск (O268-1). Человек видит путь
 папки в окне, в терминале и на экране (T276-3).
+
+«Для всех папок» — для одной учётной записи клиента, а не для всего клиента: личный и рабочий OneDrive (с
+библиотеками SharePoint) — разные облака, рабочее могут видеть коллеги (О276-1). Учётную запись знает только корень
+SyncRootManager (cloudpaths, `account`); в ключе ответа она хранится хэшем. Не определилась (папка найдена по среде,
+реестру клиента, Cloud Files API или по имени) — только «для этой папки» (О276-1, О276-2).
 """
+import hashlib
 import os
 import sys
 import uuid
@@ -66,8 +72,22 @@ def folder_key(folder):
     return os.path.normcase(str(folder))
 
 
-def client_key(client):
-    return (client or "").strip().casefold()
+def client_key(client, account):
+    """Ключ ответа «для всех папок»: клиент и хэш учётной записи (номер учётной записи в базу не попадает)."""
+    name = (client or "").strip().casefold()
+    digest = hashlib.sha256(f"{name}!{(account or '').strip().casefold()}".encode("utf-8")).hexdigest()[:16]
+    return f"{name}#{digest}"
+
+
+def client_label(client, account):
+    """Как назвать облако человеку: клиент и учётная запись (OneDrive — личная или рабочая, у других — без номера)."""
+    acc = (account or "").strip()
+    if client == "OneDrive":
+        if acc.casefold() == "personal":
+            return "OneDrive (личная учётная запись)"
+        if acc.casefold().startswith("business"):
+            return f"OneDrive (рабочая учётная запись {acc}, с её библиотеками SharePoint)"
+    return f"{client} (только эта учётная запись)"
 
 
 def _where(info, client):
@@ -105,19 +125,25 @@ def check(store, audio_path):
     client = info.get("client") or ""
     if client not in KNOWN_CLIENTS:      # не опознан — ответ только для этой папки (T276b-1)
         client = ""
+    account = info.get("account") or ""
+    ckey = ""
+    if client and account and info.get("basis") != "name":
+        # «для всех папок» — только одной учётной записи клиента; не определилась или признак по имени — нет (О276-1, -2)
+        ckey = client_key(client, account)
+        client = client_label(client, account)
     fkey = folder_key(folder)            # настоящая папка: та же папка через ссылку получает тот же ответ
     if store.cloud_decision("folder", fkey) is not None:
         return {"state": "ok"}
-    if client and store.cloud_decision("client", client_key(client)) is not None:
+    if ckey and store.cloud_decision("client", ckey) is not None:
         return {"state": "ok"}
-    scopes = ["folder", "client"] if client else ["folder"]
+    scopes = ["folder", "client"] if ckey else ["folder"]
     text = (f"Запись лежит {_where(info, client)}. Документы записи (стенограмма, конспект) программа кладёт рядом с аудио, "
             "в подпапку «<имя записи>.rus-transcriber», и клиент синхронизации выгрузит их в облако. Нужен ответ "
             "человека: класть документы рядом — для этой папки"
-            + (f" или для всех папок {client}" if client else "")
+            + (f" или для всех папок {client}" if ckey else "")
             + " — или не запускать (перенесите запись в локальную папку вне облака и запустите оттуда). "
             "Режима «без файлов рядом» пока нет.")
-    return {"state": "ask", "client": client, "basis": info.get("basis") or "", "folder": fkey,
+    return {"state": "ask", "client": client, "client_key": ckey, "basis": info.get("basis") or "", "folder": fkey,
             "folder_path": str(folder), "scopes": scopes, "text": text}
 
 
@@ -146,7 +172,7 @@ def require(store, audio_path, answer=None):
     if how not in HOW_HUMAN:
         raise CloudQuestion(state)
     ensure_table(store)
-    key = state["folder"] if scope == "folder" else client_key(state["client"])
+    key = state["folder"] if scope == "folder" else state["client_key"]
     store.record_cloud_decision(scope, key, state["client"], state["basis"], how)
     return [], state["folder"]
 

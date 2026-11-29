@@ -28,7 +28,8 @@ import cloudpaths  # noqa: E402
 import documents  # noqa: E402
 import storage  # noqa: E402
 
-CLOUD = {"kind": "cloud", "client": "OneDrive", "basis": "registry"}
+CLOUD = {"kind": "cloud", "client": "OneDrive", "basis": "sync_root", "account": "Personal"}
+PERSONAL = "OneDrive (личная учётная запись)"
 
 
 def classify_as(mapping, default=None):
@@ -203,7 +204,7 @@ class GateTests(Base):
             with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
                 cloud_decisions.require(self.store(), self.cloud_a / "rec.wav")
         question = caught.exception.question
-        self.assertEqual((question["client"], question["scopes"]), ("OneDrive", ["folder", "client"]))
+        self.assertEqual((question["client"], question["scopes"]), (PERSONAL, ["folder", "client"]))
         self.assertNotIn(str(self.root), question["text"])
         self.assertIn("OneDrive", question["text"])
         self.assertEqual(question["folder"], self.key(self.cloud_a))
@@ -241,7 +242,7 @@ class GateTests(Base):
             with self.assertRaises(cloud_decisions.CloudQuestion):
                 cloud_decisions.require(store, self.cloud_b / "rec.wav")
         row = store.cloud_decision("folder", cloud_decisions.folder_key(self.cloud_a.resolve()))
-        self.assertEqual((row["decision"], row["client"], row["how"]), ("files", "OneDrive", "dialog"))
+        self.assertEqual((row["decision"], row["client"], row["how"]), ("files", PERSONAL, "dialog"))
 
     def test_client_answer_covers_other_folders_of_that_client_only(self):
         store = self.store()
@@ -299,6 +300,95 @@ class GateTests(Base):
         self.assertIn("OneDrive", cloud_decisions.KNOWN_CLIENTS)
         self.assertIn("Яндекс Диск", cloud_decisions.KNOWN_CLIENTS)
         self.assertNotIn("облако", cloud_decisions.KNOWN_CLIENTS)
+
+    def test_o276_1_personal_answer_does_not_cover_business(self):
+        # О276-1: «для всех папок» о личном OneDrive не разрешает рабочий OneDrive (и его SharePoint) без вопроса
+        business = self.root / "Org" / "c"
+        business.mkdir(parents=True)
+        (business / "rec.wav").write_bytes(b"RIFF")
+        work = {"kind": "cloud", "client": "OneDrive", "basis": "sync_root", "account": "Business1"}
+        store = self.store()
+        with classify_as({self.cloud_a: CLOUD, self.cloud_b: CLOUD, business: work}):
+            cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("client", "dialog", self.cloud_a))
+            self.assertEqual(cloud_decisions.require(store, self.cloud_b / "rec.wav"), ([], None))   # та же учётная
+            with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                cloud_decisions.require(store, business / "rec.wav")
+        question = caught.exception.question
+        self.assertEqual(question["scopes"], ["folder", "client"])
+        self.assertIn("рабочая учётная запись Business1", question["text"])
+        self.assertEqual(self.count(store), 1)
+
+    def test_o276_1_account_not_determined_offers_only_folder(self):
+        # О276-1: учётная запись не определилась (папка по среде или реестру клиента, тег без корня, Cloud Files API) —
+        # только «для этой папки»; ответ «для всех» не принимается и не записывается
+        store = self.store()
+        for basis in ("client_folder", "tag", "cf_api"):
+            with self.subTest(basis=basis), \
+                    classify_as({self.cloud_a: {"kind": "cloud", "client": "OneDrive", "basis": basis}}):
+                with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                    cloud_decisions.require(store, self.cloud_a / "rec.wav")
+                self.assertEqual(caught.exception.question["scopes"], ["folder"])
+                self.assertNotIn("для всех папок", caught.exception.question["text"])
+                with self.assertRaises(cloud_decisions.CloudQuestion):
+                    cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("client", "dialog", self.cloud_a))
+        self.assertEqual(self.count(store), 0)
+
+    def test_o276_1_account_is_named_to_human_and_stored_hashed(self):
+        # О276-1: в вопросе — клиент и учётная запись без её номера; в базе — хэш; другая учётная запись — свой вопрос
+        yandex = {"kind": "cloud", "client": "Яндекс Диск", "basis": "sync_root", "account": "1234567890"}
+        other = dict(yandex, account="987654321")
+        store = self.store()
+        with classify_as({self.cloud_a: yandex, self.cloud_b: other}):
+            with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                cloud_decisions.require(store, self.cloud_a / "rec.wav")
+            question = caught.exception.question
+            self.assertIn("для всех папок Яндекс Диск (только эта учётная запись)", question["text"])
+            self.assertNotIn("1234567890", json.dumps(question, ensure_ascii=False))
+            cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("client", "terminal", self.cloud_a))
+            with self.assertRaises(cloud_decisions.CloudQuestion):
+                cloud_decisions.require(store, self.cloud_b / "rec.wav")
+        rows = store.db.execute("SELECT scope, key, client FROM cloud_decisions").fetchall()
+        self.assertEqual([tuple(r) for r in rows],
+                         [("client", cloud_decisions.client_key("Яндекс Диск", "1234567890"),
+                           "Яндекс Диск (только эта учётная запись)")])
+        self.assertNotIn("1234567890", str(tuple(rows[0])))
+        self.assertEqual(cloud_decisions.client_label("OneDrive", "Personal"), "OneDrive (личная учётная запись)")
+
+    def test_o276_2_name_basis_offers_only_folder(self):
+        # О276-2: папка «похожа на облачную по имени» — «для всех папок» не предлагается, даже если учётная запись задана
+        store = self.store()
+        for info in ({"kind": "cloud", "client": "OneDrive", "basis": "name"},
+                     {"kind": "cloud", "client": "OneDrive", "basis": "name", "account": "Personal"}):
+            with self.subTest(info=info), classify_as({self.cloud_a: info}):
+                with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                    cloud_decisions.require(store, self.cloud_a / "rec.wav")
+                self.assertEqual(caught.exception.question["scopes"], ["folder"])
+                with self.assertRaises(cloud_decisions.CloudQuestion):
+                    cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("client", "dialog", self.cloud_a))
+        self.assertEqual(self.count(store), 0)
+
+    @unittest.skipUnless(os.name == "nt", "детектор облака — только Windows")
+    def test_o276_1_real_detector_tells_accounts_apart(self):
+        # О276-1 с настоящим cloudpaths.classify: два корня SyncRootManager одного клиента с разными учётными записями
+        personal, work = self.root / "rootP" / "x", self.root / "rootW" / "y"
+        for folder in (personal, work):
+            folder.mkdir(parents=True)
+            (folder / "rec.wav").write_bytes(b"RIFF")
+        roots = [("OneDrive", str(personal.parent.resolve()), "Personal"),
+                 ("OneDrive", str(work.parent.resolve()), "Business1")]
+        store = self.store()
+        cloudpaths.clear_cache()
+        self.addCleanup(cloudpaths.clear_cache)
+        with mock.patch.object(cloudpaths, "_sync_roots", lambda: roots), \
+                mock.patch.object(cloudpaths, "_client_folders", lambda: []), \
+                mock.patch.object(cloudpaths, "_cf_sync_root", lambda directory: False):
+            with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                cloud_decisions.require(store, personal / "rec.wav")
+            self.assertIn("личная учётная запись", caught.exception.question["text"])
+            cloud_decisions.require(store, personal / "rec.wav", self.ans("client", "dialog", personal))
+            with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
+                cloud_decisions.require(store, work / "rec.wav")
+        self.assertIn("Business1", caught.exception.question["text"])
 
     @unittest.skipUnless(os.name == "nt", "короткие имена 8.3 — только Windows")
     def test_short_8dot3_name_gets_the_same_folder_key(self):
@@ -807,7 +897,7 @@ class ScreenTests(Base):
         self.assertEqual(start.call_count, 1)
         store = self.store()
         self.assertEqual(self.count(store), 1)
-        self.assertIsNone(store.cloud_decision("client", "onedrive"))
+        self.assertIsNone(store.cloud_decision("client", cloud_decisions.client_key("OneDrive", "Personal")))
 
     def test_t276_2_answer_for_record_a_is_not_applied_to_record_b(self):
         # T276-2: вопрос показан о записи в папке A, поле сменилось на запись B (другой клиент) — ответ не для B
