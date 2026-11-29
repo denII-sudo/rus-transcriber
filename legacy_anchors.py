@@ -29,8 +29,15 @@
   остаётся в истории карточки с пометкой «не применён», и человек отвечает заново.
 - ответ, подтвердивший не все слова места (неполная привязка), снимается так же (T270-1); внесённый и ждущий ответы
   карточки оба остаются в её истории (T270-2).
-- подтверждение — только человеком (не confirm_mode: off, T270-5) и на точный план: план изменился — ничего не
-  пишется (T270-3); сбой на записи останавливает ремонт с отчётом, записи до неё целы и отремонтированы целиком (T270-4).
+- подтверждение — только человеком (не confirm_mode: off, T270-5) и на точный план вместе с ревизиями записей:
+  запись изменилась (новый ответ, отмена, правка) — ничего не пишется (T270-3), и резерв поэтому — состояние до
+  ремонта (T270b-1);
+- карточка снятого ответа не собралась заново — ответ не снимается, место не трогается (T270b-2);
+- ремонт идёт по записям, общей транзакции на всю базу нет (T270-4, решение: критерий «по одной записи»): каждая
+  запись — одной транзакцией, целиком или никак. Сбой или обрыв процесса посередине оставляет уже отремонтированные
+  записи отремонтированными, остальные не тронутыми; повторный запуск доделывает (исправленные места в плане —
+  «готово»). Файлы записи пишутся из очереди базы: не дописанные при обрыве допишет sync_recording_documents или
+  экран. Вернуть всю базу к состоянию до ремонта — резерв.
 """
 import copy
 
@@ -262,6 +269,9 @@ LEFT_NO_SNAPSHOT = ("ответ человека внесён на чужие с
                     "пор меняли — решает человек")
 LEFT_PARTIAL_NO_SNAPSHOT = ("ответ человека подтвердил не все слова места, а снять его нельзя: нет снимка отмены или "
                             "участок с тех пор меняли — решает человек")
+# T270b-2: снятый ответ уходит в историю новой редакции карточки; не собралась — ответ не снимается, место не трогается
+LEFT_CARD_NOT_REBUILT = ("карточку места не удалось собрать заново по верным словам, а без новой редакции снятый ответ "
+                         "человека пропал бы из её истории — место не тронуто, решает человек")
 # T270-3: план под замком записи не совпал с подтверждённым — ничего не записано
 PLAN_CHANGED = ("запись изменилась после того, как ремонт показали на подтверждение: план ремонта стал другим. "
                 "Ничего не записано; запустите ремонт заново — он покажет новый план")
@@ -352,6 +362,9 @@ def repair_plan(store, recording_id):
         return plan
     words_then = _by_id(store.get_revision(recording_id, "transcript", 1)["payload"])
     current = store.get_current(recording_id)
+    # T270-3: план — для этих ревизий записи; новый ответ, отмена или правка дают новую ревизию разбора или стенограммы
+    plan["revisions"] = {"source_revision": current["transcript"]["revision"],
+                         "review_revision": current["review"]["revision"]}
     words_now = _by_id(current["transcript"]["payload"])
     review = current["review"]["payload"]
     places = [r for r in review.get("review") or [] if isinstance(r, dict) and r.get("id") in mismatches]
@@ -416,8 +429,11 @@ def _undo_marks(jp, md, aid, snapshot):
 
 
 def plan_fingerprint(plan):
-    """Что именно делает ремонт записи — для сверки с подтверждённым (T270-3) и отпечатка подтверждения."""
-    return {"recording_id": plan["recording_id"], "fix": {aid: sorted(ids) for aid, ids in plan["fix"].items()},
+    """Что именно делает ремонт записи — для сверки с подтверждённым (T270-3) и отпечатка подтверждения. Ревизии
+    записи входят в отпечаток: ответы, снимки отмены и карточки хранятся в ревизии разбора, и любое их изменение после
+    показа плана (даже при тех же местах и словах) — другой план."""
+    return {"recording_id": plan["recording_id"], "revisions": plan.get("revisions"),
+            "fix": {aid: sorted(ids) for aid, ids in plan["fix"].items()},
             "reopen": sorted(plan["reopen"]), "cards": sorted(plan["cards"]),
             "left": sorted(row["id"] for row in plan["left"])}
 
@@ -448,52 +464,84 @@ def _repair_recording(store, recording_id, actor, confirmed=None):
         if expected != {"source_revision": initial["source_revision"],
                         "review_revision": initial["review_revision"]}:
             raise storage.Conflict("recording changed while repairing")
+        if confirmed is not None and expected != plan.get("revisions"):
+            raise PlanChanged(PLAN_CHANGED)      # T270-3: запись изменилась между планом под замком и её чтением
         context = recordings.operation_context(store, actor)
-        fix, cards = dict(plan["fix"]), list(plan["cards"])
-        with recordings.operation_scope(store, actor), recordings.answer_draft(jp, initial, state, context) as draft:
-            for aid in plan["reopen"]:
-                snapshot = draft["state"]["undo_snapshots"][aid]
-                if not T.undo_answer(jp, md, aid, snapshot).get("reverted") and not _undo_marks(jp, md, aid, snapshot):
-                    fix.pop(aid)
-                    cards = [x for x in cards if x != aid]
-                    out["left"].append({"id": aid, "why": LEFT_NO_SNAPSHOT})
-                    continue
-                # ответ человека не стирается: он больше не внесён и уходит в историю новой редакции карточки. Отметку
-                # внесения и копию внесённого ответа (если поверх ждёт другой) снимает upsert_cards с reverted —
-                # так в истории остаются оба ответа (T270-2); без новой редакции они снимаются ниже
+
+        def prepare(spared):
+            """Подготовить ревизию ремонта (в черновике, без записи), не трогая места spared."""
+            res = {"fixed": [], "reopened": [], "cards": [], "left": []}
+            fix = {aid: ids for aid, ids in plan["fix"].items() if aid not in spared}
+            cards = [aid for aid in plan["cards"] if aid not in spared]
+            with recordings.operation_scope(store, actor), recordings.answer_draft(jp, initial, state, context) as draft:
+                for aid in plan["reopen"]:
+                    if aid in spared:
+                        continue
+                    snapshot = draft["state"]["undo_snapshots"][aid]
+                    if not T.undo_answer(jp, md, aid, snapshot).get("reverted") and \
+                            not _undo_marks(jp, md, aid, snapshot):
+                        fix.pop(aid)
+                        cards = [x for x in cards if x != aid]
+                        res["left"].append({"id": aid, "why": LEFT_NO_SNAPSHOT})
+                        continue
+                    # ответ человека не стирается: он больше не внесён и уходит в историю новой редакции карточки.
+                    # Отметку внесения и копию внесённого ответа (если поверх ждёт другой) снимает upsert_cards с
+                    # reverted — так в истории остаются оба ответа (T270-2)
+                    pack = draft["state"]
+                    if isinstance(pack.get("outcome_details"), dict):
+                        pack["outcome_details"].pop(aid, None)
+                    res["reopened"].append(aid)
+                if fix:
+                    data = T.load(jp)
+                    for place in data.get("review") or []:
+                        if place.get("id") in fix:
+                            place["word_ids"] = list(fix[place["id"]])
+                            place[REPAIRED] = True
+                    T.save(data, jp, md)
+                    res["fixed"] = list(fix)
+                if cards:
+                    items = {it.get("id"): it for it in (P.manifest(jp) or {}).get("items") or []}
+                    questions = [{**{k: items[aid][k] for k in _CARD_FIELDS if items[aid].get(k) is not None},
+                                  "id": aid} for aid in cards if aid in items]
+                    rep = P.upsert_cards(jp, questions, why=CARD_WHY, actor=actor, reverted=res["reopened"])
+                    res["cards"] = [row["id"] for row in rep.get("replaced") or []]
+                    if rep.get("skipped"):
+                        res["cards_skipped"] = rep["skipped"]
+                # T270b-2: снятый ответ, чья карточка не получила новой редакции, — без истории он пропал бы со
+                # страницы (и копия внесённого под ждущим ответом тоже): такое место ремонт не трогает
+                lost = {aid for aid in res["reopened"] if aid in cards and aid not in res["cards"]}
+                if lost:
+                    return None, lost
                 pack = draft["state"]
-                if isinstance(pack.get("outcome_details"), dict):
-                    pack["outcome_details"].pop(aid, None)
-                out["reopened"].append(aid)
-            if fix:
-                data = T.load(jp)
-                for place in data.get("review") or []:
-                    if place.get("id") in fix:
-                        place["word_ids"] = list(fix[place["id"]])
-                        place[REPAIRED] = True
-                T.save(data, jp, md)
-                out["fixed"] = list(fix)
-            if cards:
-                items = {it.get("id"): it for it in (P.manifest(jp) or {}).get("items") or []}
-                questions = [{**{k: items[aid][k] for k in _CARD_FIELDS if items[aid].get(k) is not None}, "id": aid}
-                             for aid in cards if aid in items]
-                rep = P.upsert_cards(jp, questions, why=CARD_WHY, actor=actor, reverted=out["reopened"])
-                out["cards"] = [row["id"] for row in rep.get("replaced") or []]
-                if rep.get("skipped"):
-                    out["cards_skipped"] = rep["skipped"]
-            pack = draft["state"]
-            for aid in out["reopened"]:
-                if aid in out["cards"]:
-                    continue
-                # новой редакции нет: снятый ответ остаётся ответом карточки, но больше не внесён
-                for field in ("applied_answers", "undo_snapshots"):
-                    if isinstance(pack.get(field), dict):
-                        pack[field].pop(aid, None)
-                (pack.get("answers", {}).get(aid) or {}).pop("applied_answer", None)
-            # пакет не менялся (нет снятых ответов и новых карточек; у записи может не быть пакета вовсе) — его поля
-            # в данных записи уже прежние: слияние с состоянием пакета не нужно
-            candidate = (recordings.merge_answer_draft(draft["data"], draft["state"]) if draft["state"] != state
-                         else draft["data"])
+                for aid in res["reopened"]:
+                    if aid in res["cards"]:
+                        continue
+                    # карточки места в пакете нет: снятый ответ остаётся ответом пакета, но больше не внесён
+                    for field in ("applied_answers", "undo_snapshots"):
+                        if isinstance(pack.get(field), dict):
+                            pack[field].pop(aid, None)
+                    (pack.get("answers", {}).get(aid) or {}).pop("applied_answer", None)
+                # пакет не менялся (нет снятых ответов и новых карточек; у записи может не быть пакета вовсе) — его
+                # поля в данных записи уже прежние: слияние с состоянием пакета не нужно
+                res["candidate"] = (recordings.merge_answer_draft(draft["data"], draft["state"])
+                                    if draft["state"] != state else draft["data"])
+            return res, set()
+
+        spared = set()
+        while True:          # каждый проход щадит больше мест: не дольше, чем мест в плане
+            res, lost = prepare(spared)
+            if res is not None:
+                break
+            spared |= lost
+        for aid in sorted(spared):
+            out["left"].append({"id": aid, "why": LEFT_CARD_NOT_REBUILT})
+        out["left"].extend(res["left"])
+        out.update(fixed=res["fixed"], reopened=res["reopened"], cards=res["cards"])
+        if res.get("cards_skipped"):
+            out["cards_skipped"] = res["cards_skipped"]
+        candidate = res["candidate"]
+        if not res["fixed"]:
+            return out
 
         def verify(transaction_store):
             head = recordings.recording_head(transaction_store, recording_id)
@@ -530,6 +578,8 @@ def confirmation_lines(totals, backup_dir):
             f"Карточек с новой редакцией по верным словам: {totals['cards']}.",
             f"Мест, которые ремонт не трогает (их решает человек): {totals['left']}.",
             f"Перед ремонтом — резерв базы в папке {backup_dir}.",
+            "Записи ремонтируются по одной, каждая — целиком или никак. Если ремонт прервётся, исправленные записи "
+            "останутся исправленными, остальные — нетронутыми; повторный запуск доделает остальное.",
             "Правка записывается как действие агента; ответы человека за него не вносятся."]
 
 
@@ -539,9 +589,10 @@ def repair_store(recording_ids=None, *, apply=False, approve=None, actor="model"
     apply: approve(lines, args) — подтверждение человека (confirm.require: 'dialog' или 'terminal'; бросает
     confirm.NotConfirmed). Ответ 'off' (подтверждение выключено) ремонт не разрешает — NotConfirmed(OFF_REFUSED)
     (T270-5). args — отпечаток точного плана: по нему одобряется ремонт в терминале, и тот же план сверяется перед
-    резервом и под замком каждой записи — другой план ничего не пишет (T270-3). Затем резерв базы в db-backups (не
-    удался — ничего не пишется), затем по записи одной ревизией. Сбой на записи останавливает ремонт: записи до неё
-    отремонтированы целиком, она и следующие не тронуты — report["stopped"], повторный запуск доделает (T270-4)."""
+    резервом и под замком каждой записи — другой план (в том числе та же запись в другой ревизии) ничего не пишет
+    (T270-3). Затем резерв базы в db-backups (не удался — ничего не пишется), затем по записи одной ревизией. Сбой на
+    записи останавливает ремонт: записи до неё отремонтированы целиком, она и следующие не тронуты — report["stopped"],
+    повторный запуск доделает (T270-4: транзакция — на запись, не на всю базу)."""
     import confirm
     import recordings
     from datetime import datetime, timezone

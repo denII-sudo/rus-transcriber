@@ -850,6 +850,83 @@ class RepairReview(Case):
             self.assertNotIn("r1", state.get("applied_answers") or {})
             self.assertEqual(self.place(jp, "r1")["status"], "open")
 
+    def test_card_not_rebuilt_keeps_both_answers(self):
+        """T270b-2: внесённое «Другое» на чужих словах и ждущее поверх «как есть»; карточку по верным словам собрать не
+        удалось. Прежде ответ снимался, копия внесённого из ждущего ответа удалялась, а в историю не попадала: ремонт
+        не трогает такое место, оба ответа на месте; другое место записи ремонтируется."""
+        real = review_pack._card
+
+        def card(T, data, it, q):
+            return (None, "нужно 1–4 варианта") if it.get("id") == "r1" else real(T, data, it, q)
+        with record() as (jp, md, version, _db, _rid):
+            self.as_before_fix(jp, md, version, "r1", option=1)
+            self.answer(jp, version, "r1", option=0)
+            before = review_pack.answers_state(jp)
+            words = transcript.load(jp)["segments"]
+            with mock.patch.object(review_pack, "_card", side_effect=card):
+                rep, _shown = repair()
+            result = rep["results"][0]
+            self.assertEqual(result["fixed"], ["r2"])
+            self.assertEqual(result["reopened"], [])
+            self.assertIn({"id": "r1", "why": LA.LEFT_CARD_NOT_REBUILT}, result["left"])
+            after = review_pack.answers_state(jp)
+            self.assertEqual(after["answers"]["r1"], before["answers"]["r1"])
+            self.assertEqual(after["answers"]["r1"]["applied_answer"]["option"], 1)
+            self.assertEqual(after["applied_answers"]["r1"], before["applied_answers"]["r1"])
+            self.assertIn("r1", after["undo_snapshots"])
+            self.assertEqual(transcript.load(jp)["segments"][0], words[0], "снят ответ на месте, которое не тронуто")
+            self.assertFalse(self.place(jp, "r1").get(LA.REPAIRED))
+            self.assertTrue(self.place(jp, "r2").get(LA.REPAIRED))
+            self.assertEqual(self.card(jp, "r1")["rev"], 1)
+
+    def test_new_answer_while_asking_writes_nothing(self):
+        """T270-3 (по коду Terra 149d29b): пока человек отвечал, на карточке снимаемого ответа появился ждущий ответ —
+        места и слова плана те же, но запись другая: ни резерва, ни ремонта."""
+        with record() as (jp, md, version, db, rid):
+            self.as_before_fix(jp, md, version, "r1", option=1)
+            before = head(db, rid)
+
+            def approve(_lines, _args):
+                self.answer(jp, version, "r1", option=0)
+                return "dialog"
+            with self.assertRaises(LA.PlanChanged):
+                repair(approve=approve)
+            self.assertEqual(backups(db), [])
+            self.assertEqual(head(db, rid)["source_revision"], before["source_revision"])
+            self.assertFalse(report(db, rid)["repaired"])
+            self.assertIn("applied_answer", review_pack.answers_state(jp)["answers"]["r1"])
+
+    def test_new_answer_after_backup_writes_nothing(self):
+        """T270b-1: ответ появился после резерва, до записи под замком — ремонт не пишет (резерв — состояние перед
+        ремонтом, а не до этого ответа)."""
+        with record() as (jp, md, version, db, rid):
+            self.as_before_fix(jp, md, version, "r1", option=1)
+            real, calls = LA.repair_plan, []
+
+            def plan(store, recording_id):
+                calls.append(recording_id)
+                if len(calls) == 3:       # показ, сверка перед резервом, под замком
+                    self.answer(jp, version, "r1", option=0)
+                return real(store, recording_id)
+            with mock.patch.object(LA, "repair_plan", side_effect=plan):
+                rep, _shown = repair()
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(backups(db)), 1)
+            self.assertIn(LA.PLAN_CHANGED, rep["stopped"]["error"])
+            self.assertEqual(rep["results"], [])
+            self.assertFalse(report(db, rid)["repaired"])
+            state = review_pack.answers_state(jp)
+            self.assertEqual(state["answers"]["r1"]["option"], 0)
+            self.assertIn("r1", state["applied_answers"])
+
+    def test_confirmation_names_per_record_criterion(self):
+        """T270-4 (решение — критерий «по одной записи»): окно подтверждения говорит человеку, что общей транзакции нет."""
+        with record() as (_jp, _md, _version, _db, _rid):
+            _rep, shown = repair()
+        text = " ".join(shown[0])
+        self.assertIn("ремонтируются по одной, каждая — целиком или никак", text)
+        self.assertIn("повторный запуск доделает", text)
+
     def test_change_while_asking_writes_nothing(self):
         """T270-3, сценарий 3: пока человек отвечал, слова места правили — план другой: ни резерва, ни ремонта."""
         with record() as (jp, md, _version, db, rid):
