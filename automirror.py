@@ -55,6 +55,9 @@ FAILURES = {
     "delete": "не удалось удалить вытесняемую копию на другом диске (файл занят или защищён) — она осталась",
     "changed": "одна из копий на другом диске изменилась после записи (не совпала контрольная сумма): она отложена "
                "в подпапку suspect, старые копии там в этот раз не удалялись. Диск мог её испортить — нужна помощь",
+    "unknown_base": "не удалось проверить, от той ли базы копии на другом диске: в их описи этого нет, а файлы баз "
+                    "там программа не открывает. Копирование туда остановлено, ничего не удалено; укажите другую "
+                    "папку или попросите помощи",
     "error": "неожиданный сбой копирования на другой диск",
 }
 WARNINGS = {
@@ -167,6 +170,19 @@ def _owner(folder, manifest):
     return manifest["mirror_owner"]
 
 
+def _base_of(folder, manifest, entry):
+    """store_id базы копии на другом диске, не открывая там SQLite (вопрос 8): из её сводки, иначе — по той же
+    копии (SHA-256) в auto, где файл читать можно. Не нашлось — None: неизвестно (G-7)."""
+    known = autobackup._store_id(entry)
+    if known or entry is None:
+        return known
+    for own in manifest["copies"]:
+        if own["sha256"] == entry["sha256"] and not own.get("pending"):
+            return autobackup.copy_store_id(folder, manifest, own)
+    return next((autobackup._store_id(own) for own in manifest.get("previous") or []
+                 if own.get("sha256") == entry["sha256"]), None)
+
+
 def _save(folder, update):
     status = folder.load_status()
     mirror = status.get("mirror") if isinstance(status.get("mirror"), dict) else {}
@@ -210,6 +226,8 @@ def run(folder, config, now=None, tz=None):
             raise Failure("foreign")
         theirs["owner"] = owner
         changed = False
+        if (folder.load_status().get("mirror") or {}).get("forget_missing") and theirs.pop("missing", None):
+            mirror.save_manifest(theirs)          # G-3: «Понятно» о пропавших копиях, данное при отключённом диске
         try:
             autobackup.recover(mirror, theirs, now)
         except autobackup.Failure as failure:     # T269c-1, T269c-4: опись доведена, порча — человеку
@@ -217,7 +235,9 @@ def run(folder, config, now=None, tz=None):
                 raise
             changed = True
         newest = autobackup._newest(theirs)
-        bases = autobackup.copy_store_id(mirror, theirs, newest), autobackup._store_id(source)
+        bases = _base_of(folder, manifest, newest), autobackup._store_id(source)
+        if newest is not None and bases[1] and not bases[0]:
+            raise Failure("unknown_base")         # G-7: неизвестно, чья копия — не заменять и не ротировать
         if all(bases) and bases[0] != bases[1]:   # M-1: там копии прежней базы — из ротации, как в auto по ответу
             autobackup.retire_copies(mirror, theirs)
             newest = None
@@ -264,7 +284,7 @@ def run(folder, config, now=None, tz=None):
         failure = {"kind": "changed", "at": at} if changed else None
         _save(folder, {"last_success": {"at": at, "workday": today}, "last_failure": failure,
                        "unavailable_since": None, "warnings": warnings or None, "verified_workday": None,
-                       "verified": {"workday": today, "place": place},
+                       "verified": {"workday": today, "place": place}, "forget_missing": None,
                        "missing": [{"workday": item.get("workday")} for item in theirs.get("missing") or ()] or None,
                        "previous": [{"workday": item.get("workday"), "unconfirmed": True}
                                     for item in theirs.get("previous") or () if item.get("unconfirmed")] or None,
@@ -287,9 +307,8 @@ def run(folder, config, now=None, tz=None):
     return {"mirror": "failed", "kind": kind}
 
 
-def reset_thinning(config, forget_missing=False):
-    """Ответ «проредить ещё раз»: новый проход и в подпапке на другом диске, если она доступна. forget_missing —
-    ответ «Понятно» о пропавших копиях: вместо этого убрать записи о них."""
+def reset_thinning(config):
+    """Ответ «проредить ещё раз»: новый проход и в подпапке на другом диске, если она доступна."""
     value = configured(config)
     if value is None:
         return
@@ -297,10 +316,7 @@ def reset_thinning(config, forget_missing=False):
     if not mirror.manifest_path.is_file():
         return
     manifest = mirror.load_manifest()
-    if forget_missing:
-        manifest.pop("missing", None)
-    else:
-        manifest["thin_done"], manifest["thin_pointer"] = False, 1
+    manifest["thin_done"], manifest["thin_pointer"] = False, 1
     mirror.save_manifest(manifest)
 
 

@@ -1565,6 +1565,50 @@ class DailyTests(unittest.TestCase):
             self.assertEqual((result["state"], result.get("kind")), ("failed", "other_base"))
         self.assertEqual((self.copy_hashes(), len(self.names())), (before, 3))
 
+    def test_unreadable_newest_copy_does_not_switch_the_check_off(self):
+        """G-1: опись без store_id, база пересоздана, файл свежей копии не читается — сверка идёт по следующей
+        читаемой копии; не читается ни одна — шага и ротации нет, человеку строка; прежние копии целы."""
+        start = date(2030, 3, 4)
+        for number in range(3):
+            self.write(local(start + timedelta(days=number), 10, 0))
+            self.launch(local(start + timedelta(days=number), 12, 0))
+        self.without_store_id()
+        before = self.copy_hashes()
+        self.recreate_base()
+        self.write(local(start + timedelta(days=3), 10, 0))
+        real = storage.open_snapshot_readonly
+
+        def only_older(path):
+            if Path(path).name == "state-2030-03-06.sqlite3":
+                raise OSError("не читается")
+            return real(path)
+        for opener, kind in ((mock.Mock(side_effect=OSError("не читается")), "unknown_base"), (only_older, "other_base")):
+            with mock.patch.object(storage, "open_snapshot_readonly", opener):
+                result = self.launch(local(start + timedelta(days=3), 12, 0))
+            self.assertEqual((result["state"], result.get("kind")), ("failed", kind))
+            self.assertEqual((self.copy_hashes(), len(self.names())), (before, 3), kind)
+            if kind == "unknown_base":
+                self.assertTrue(any("не удалось проверить, та ли это база" in line
+                                    for line in autobackup.status_view()["lines"]))
+
+    def test_held_file_while_moving_previous_copies_is_named(self):
+        """G-6: перенос копии прежней базы отказал (файл держит другая программа) — причина названа, ничего не
+        удалено; следующий запуск доводит перенос."""
+        _, before = self.other_base(copies=1)
+        with mock.patch.object(autobackup.os, "rename", side_effect=PermissionError(32, "держит")):
+            with mock.patch.object(autobackup, "start_daily") as step, self.assertRaisesRegex(storage.Busy, "занят"):
+                autobackup.answer("new_base")
+            step.assert_not_called()
+            result = self.launch(local(date(2030, 3, 5), 13, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "move"))
+        self.assertEqual(self.copy_hashes(), before)
+        self.assertTrue(any("занят другой программой" in line for line in autobackup.status_view()["lines"]))
+        self.assertEqual(self.launch(local(date(2030, 3, 5), 14, 0))["state"], "added")
+        manifest = self.manifest()
+        self.assertEqual(self.copy_hashes(self.folder.path / manifest["previous"][0]["folder"]), before)
+        self.assertNotIn("unconfirmed", manifest["previous"][0])
+        self.assertNotIn("question", self.folder.load_status())
+
     def test_answer_is_refused_while_the_manifest_is_unfinished(self):
         """Ответ «это новая база» при незаконченном шаге в описи не принимается: ничего не переносится."""
         _, before = self.other_base()
@@ -1578,11 +1622,21 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(autobackup.status_view()["question"]["kind"], "other_base")
         self.assertTrue(self.folder.try_lock(), "замок после отказа свободен")
         self.folder.unlock()
+        del manifest["copies"][1]["deleting"]                           # G-4: удерживаемый .replaced-* не мешает
+        manifest["aside_pending"] = [{"name": "state-2030-03-04.sqlite3.replaced-" + "0" * 32, "size": 1,
+                                      "sha256": "0" * 64}]
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            self.assertEqual(autobackup.answer("new_base")["answered"], "new_base")
+        after = self.manifest()
+        self.assertEqual((len(after["previous"]), after["aside_pending"]), (3, manifest["aside_pending"]))
+        self.assertEqual(self.copy_hashes(self.folder.path / after["previous"][0]["folder"]), before)
 
     def test_move_of_previous_copies_is_checked_and_shown_by_the_files_in_place(self):
         """Перенос в previous-*: копии, которой не оказалось на месте, — строка человеку; при занятом имени копия
         уходит под запасное имя (сироты в auto нет, чужой файл цел); число «лежат отдельно» — по файлам на месте."""
         _, before = self.other_base()
+        gone = (self.folder.path / "state-2030-03-04.sqlite3").read_bytes()
         (self.folder.path / "state-2030-03-04.sqlite3").unlink()        # пропала до переноса
         kept = self.folder.path / "previous-abababab"
         kept.mkdir()
@@ -1605,6 +1659,17 @@ class DailyTests(unittest.TestCase):
         (kept / spare).unlink()
         lines = autobackup.status_view()["lines"]
         self.assertTrue(any("копии прежней базы (1) лежат" in line for line in lines), lines)
+        stray = self.folder.path / "state-2030-03-04.sqlite3"           # G-2: файл вернули не туда — только строка
+        stray.write_bytes(gone)
+        self.assertEqual(self.launch(local(date(2030, 3, 7), 13, 0))["state"], "added")
+        self.assertEqual((stray.read_bytes(), self.names()), (gone, ["state-2030-03-07.sqlite3"]))
+        self.assertTrue(any("которого нет в описи" in line for line in autobackup.status_view()["lines"]))
+        os.rename(stray, kept / stray.name)                             # вернули в подпапку — пометка и строка сняты
+        self.launch(local(date(2030, 3, 7), 14, 0))
+        self.assertFalse(any(entry.get("unconfirmed") for entry in self.manifest()["previous"]))
+        lines = autobackup.status_view()["lines"]
+        self.assertFalse(any("нет на месте" in line for line in lines), lines)
+        self.assertTrue(any("копии прежней базы (2) лежат" in line for line in lines), lines)
 
     def test_copy_changed_before_the_move_is_moved_and_reported(self):
         """Перенос в previous-*: файл копии не совпал с описью (SHA-256) — перенесён, не удалён, человеку строка."""

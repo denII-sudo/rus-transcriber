@@ -131,6 +131,11 @@ FAILURES = {
                   "или подложили). Новые копии не делаются, прежние не тронуты. Если базу заменили намеренно — "
                   "ответьте ниже «Это новая база»: прежние копии будут перенесены в отдельную подпапку папки резервов "
                   "(программа их не удаляет), и резерв продолжится. Если нет — нужна помощь",
+    "unknown_base": "не удалось проверить, та ли это база, с которой сделаны автоматические копии: в описи копий "
+                    "этого нет, а файлы копий не читаются или изменились. Новые копии не делаются, прежние не "
+                    "тронуты и не удаляются; нужна помощь",
+    "move": "копии прежней базы не удалось перенести в отдельную подпапку: файл занят другой программой. Ничего не "
+            "удалено, новые копии пока не делаются; перенос повторится при следующем запуске",
     "error": "неожиданный сбой авторезерва",
 }
 FUTURE_MARGIN = timedelta(hours=1)                # запись позже «сейчас» больше чем на это — часы были сбиты
@@ -520,6 +525,19 @@ def retire_copies(folder, manifest):
     _move_retired(folder, manifest)
 
 
+def known_store_id(folder, manifest):
+    """store_id базы копий описи: по самой свежей копии, у которой он известен или читается из сверенного файла
+    (G-1). Копии есть, а не известен ни у одной — Failure("unknown_base"): при неизвестной базе шага и ротации нет."""
+    copies = sorted((entry for entry in manifest["copies"] if not entry.get("pending")), key=_order, reverse=True)
+    for entry in copies:
+        known = copy_store_id(folder, manifest, entry)
+        if known:
+            return known
+    if copies:
+        raise Failure("unknown_base")
+    return None
+
+
 PREVIOUS_RE = re.compile(r"^previous-[0-9a-f]{8}$")
 
 
@@ -549,21 +567,44 @@ def _move_retired(folder, manifest):
         source, places = folder.path / entry["name"], _retired_places(folder, entry)
         free = next((place for place in places if not os.path.lexists(place)), None)
         if free is not None and source.is_file() and not _is_link(source):
-            os.rename(source, free)
+            try:
+                os.rename(source, free)
+            except OSError as exc:                # G-6: файл держит другая программа — намерение остаётся в описи
+                raise Failure("move") from exc
         if not any(place.is_file() and not _is_link(place) and _sha256(place) == entry["sha256"] for place in places):
             entry["unconfirmed"] = True
     del manifest["retiring"]
     folder.save_manifest(manifest)
 
 
-def unconfirmed_line(manifest, where="Автоматический резерв базы"):
-    """Строка человеку: перенос копий прежней базы не подтвердился (нет на месте, не та) — или None."""
-    days = sorted({str(entry.get("workday")) for entry in (manifest or {}).get("previous") or []
-                   if entry.get("unconfirmed")})
+def _confirm_retired(folder, manifest):
+    """G-2: копию прежней базы вернули в её подпапку (обычный файл, SHA-256 как в описи) — пометка снимается.
+    -> изменилась ли опись."""
+    changed = False
+    for entry in manifest.get("previous") or []:
+        if entry.get("unconfirmed") and PREVIOUS_RE.match(str(entry.get("folder"))) and \
+                (NAME_RE.match(entry["name"]) or ASIDE_RE.match(entry["name"])) and \
+                any(place.is_file() and not _is_link(place) and _sha256(place) == entry["sha256"]
+                    for place in _retired_places(folder, entry)):
+            del entry["unconfirmed"]
+            changed = True
+    return changed
+
+
+def unconfirmed_line(manifest, where="Автоматический резерв базы", folder=None):
+    """Строка человеку: перенос копий прежней базы не подтвердился (нет на месте, не та) — или None. folder — сказать
+    и о файле под именем такой копии, лежащем в папке резервов вне описи (G-2): программа его не трогает."""
+    entries = [entry for entry in (manifest or {}).get("previous") or [] if entry.get("unconfirmed")]
+    days = sorted({str(entry.get("workday")) for entry in entries})
     if not days:
         return None
+    listed = {entry["name"] for entry in manifest.get("copies") or []}
+    stray = folder is not None and any(entry["name"] not in listed and (folder.path / entry["name"]).is_file()
+                                       for entry in entries if NAME_RE.match(str(entry.get("name"))))
     return (f"{where}: копии прежней базы за {', '.join(days)} после переноса в отдельную подпапку нет на месте, или "
-            "она не совпала с описью. Программа ничего не удаляла; проверьте папку резервов — нужна помощь.")
+            "она не совпала с описью. Программа ничего не удаляла; проверьте папку резервов — нужна помощь." +
+            (" В самой папке резервов лежит файл под именем такой копии, которого нет в описи: программа его не "
+             "трогает и копией не считает — перенесите его в подпапку previous-… к остальным." if stray else ""))
 
 
 def previous_line(folder, manifest):
@@ -650,6 +691,7 @@ def recover(folder, manifest, now=None):
             _set_aside_one(folder, manifest, entry)
             spoiled = True
     changed = _return_missing(folder, manifest) or changed
+    changed = _confirm_retired(folder, manifest) or changed
     for entry in list(manifest["suspect"]):     # O-4: сбой между удалением промежуточной отложенной и описью
         if entry.get("deleting"):
             if (folder.suspect_path / entry["name"]).exists():
@@ -965,7 +1007,7 @@ def _decide(folder, path, now, tz, config):
     try:
         live = last_write(store.db)
         newest = _newest(manifest)
-        known = copy_store_id(folder, manifest, newest)   # M-1: копии описи — от другой базы; решает человек (answer)
+        known = known_store_id(folder, manifest)  # M-1: копии описи — от другой базы; решает человек (answer)
         other = bool(known) and known != store.db.execute("SELECT store_id FROM store_meta").fetchone()[0]
         if other != _asked_other_base(status):    # вопрос появился или отпал (прежнюю базу вернули на место)
             status.pop("question", None)
@@ -1259,11 +1301,15 @@ def answer(choice, limit_gb=None, path=None):
             if not _asked_other_base(status):
                 raise ValueError("вопроса о другой базе сейчас нет")
             manifest = folder.load_manifest()
-            if manifest.get("retiring") or manifest["aside_pending"] or any(
-                    entry.get(key) for entry in manifest["copies"]
-                    for key in ("pending", "replacing", "deleting", "setting_aside")):
+            # aside_pending (.replaced-*, который держит другая программа) переносу копий описи не мешает (G-4)
+            if manifest.get("retiring") or any(entry.get(key) for entry in manifest["copies"]
+                                               for key in ("pending", "replacing", "deleting", "setting_aside")):
                 raise storage.Busy("опись резервов в незаконченном состоянии — перезапустите программу и повторите")
-            retire_copies(folder, manifest)
+            try:
+                retire_copies(folder, manifest)
+            except Failure as failure:            # G-6: перенос доведёт следующий запуск
+                raise storage.Busy("файл копии занят другой программой — перенос не закончен, повторится при "
+                                   "следующем запуске программы") from failure
             status.pop("question", None)
             if (status.get("last_failure") or {}).get("kind") == "other_base":
                 status.pop("last_failure")
@@ -1286,7 +1332,8 @@ def answer(choice, limit_gb=None, path=None):
         try:
             import automirror
             import settings
-            automirror.reset_thinning(settings.load_config(), forget_missing=forget)
+            if not forget:
+                automirror.reset_thinning(settings.load_config())
         except (OSError, storage.StorageError):
             pass                                  # другой диск отключён: его вопрос повторится при следующем шаге
         status = folder.load_status()
@@ -1294,6 +1341,8 @@ def answer(choice, limit_gb=None, path=None):
             status.pop("question", None)
         if isinstance(status.get("mirror"), dict):
             status["mirror"].pop("missing" if forget else "question", None)
+            if forget:
+                status["mirror"]["forget_missing"] = True     # G-3: опись на другом диске — при следующем шаге туда
         folder.save_status(status)
         return {"answered": choice}
     finally:
@@ -1330,7 +1379,8 @@ def status_view(path=None, now=None, tz=None):
     except (OSError, ValueError, ManifestError):
         known = None
     gone = missing_line(known)
-    lines.extend(line for line in (gone, unconfirmed_line(known), previous_line(folder, known)) if line)
+    lines.extend(line for line in (gone, unconfirmed_line(known, folder=folder), previous_line(folder, known))
+                 if line)
     if known is not None and _repeated_losses(_suspects_since_clean(known)):
         lines.append("Автоматический резерв базы: потеря данных повторилась — отложенная копия меньше предыдущей "
                      "отложенной. Копии до и после каждой потери сохранены в папке подозрительных; проверьте записи и "

@@ -463,7 +463,11 @@ class MirrorTests(unittest.TestCase):
         with mock.patch("settings.load_config", return_value=self.config):
             autobackup.answer("forget_missing")
         self.assertFalse(any("нет на месте" in line for line in self.lines(moment)))
+        self.assertIn("missing", self.mirror_manifest(), "G-3: ответ не ходит на другой диск (он может быть отключён)")
+        self.launch(moment)                                             # следующий шаг туда применяет ответ
         self.assertNotIn("missing", self.mirror_manifest())
+        self.assertNotIn("forget_missing", self.mirror_status())
+        self.assertFalse(any("нет на месте" in line for line in self.lines(moment)))
 
     def test_copies_of_the_previous_base_leave_the_rotation_on_the_other_disk_too(self):
         """M-1: после ответа «это новая база» копии прежней базы и на другом диске уходят в previous-*, целые."""
@@ -493,6 +497,33 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual([c["sha256"] for c in manifest["copies"]], [self.auto_manifest()["copies"][0]["sha256"]])
         kept = self.mirror / manifest["previous"][0]["folder"]
         self.assertEqual({p.name: storage._file_sha256(p) for p in kept.iterdir()}, before)
+
+    def test_copies_of_an_unknown_base_on_the_other_disk_are_not_opened_replaced_or_thinned(self):
+        """G-7: у копий на другом диске нет store_id и в auto таких копий нет — SQLite там не открывается (вопрос 8),
+        копирование останавливается со строкой человеку, файлы целы."""
+        monday = date(2030, 3, 4)
+        for number in range(2):
+            self.write(local(monday + timedelta(days=number), 10, 0))
+            self.launch(local(monday + timedelta(days=number), 12, 0))
+        before = {p.name: storage._file_sha256(p) for p in self.mirror.iterdir() if p.name.startswith("state-")}
+        theirs = self.mirror_manifest()
+        for entry in theirs["copies"]:
+            del entry["summary"]["store_id"]
+        (self.mirror / "manifest.json").write_text(json.dumps(theirs), encoding="utf-8")
+        manifest = self.auto_manifest()                                 # в auto этих копий уже нет
+        for entry in manifest["copies"]:
+            (self.folder.path / entry["name"]).unlink()
+        manifest["copies"] = []
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.write(local(monday + timedelta(days=1), 20, 0))
+        moment = local(monday + timedelta(days=2), 12, 0)
+        with mock.patch.object(storage, "open_snapshot_readonly", wraps=storage.open_snapshot_readonly) as opened:
+            result = self.launch(moment)
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "unknown_base"), result)
+        self.assertFalse([call for call in opened.call_args_list if self.mirror in Path(call.args[0]).parents])
+        self.assertEqual({p.name: storage._file_sha256(p) for p in self.mirror.iterdir()
+                          if p.name.startswith("state-")}, before)
+        self.assertTrue(any("от той ли базы копии на другом диске" in line for line in self.lines(moment)))
 
     def test_question_of_the_other_disk_and_thin_answer(self):
         self.write(local(date(2030, 3, 4), 10, 0))
