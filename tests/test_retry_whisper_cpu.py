@@ -113,13 +113,13 @@ class RetryWhisperOnCpuTests(unittest.TestCase):
 class ScriptedCpu:
     """CPU-исполнитель с заданными результатами; `fail` — исключение из transcribe_texts."""
 
-    def __init__(self, texts, diags, fail=None):
-        self.texts, self.diags, self.fail = texts, diags, fail
+    def __init__(self, texts, diags, fail=None, copy_diags=True):
+        self.texts, self.diags, self.fail, self.copy_diags = texts, diags, fail, copy_diags
 
     def transcribe_texts(self, pieces, diagnostics=None, progress=None):
         if self.fail is not None:
             raise self.fail
-        diagnostics.extend(copy.deepcopy(self.diags))
+        diagnostics.extend(copy.deepcopy(self.diags) if self.copy_diags else self.diags)
         return list(self.texts)
 
 
@@ -232,16 +232,17 @@ class RetryWhisperOnCpuCoverageTests(unittest.TestCase):
         a1 = {"result": "error", "backend": "x", "batch": [0, 2], "error_type": "T", "note": 1}
         a2 = {"result": "ok", "backend": "y", "batch": [1], "extra": "z"}
         a3 = {"result": "ok", "backend": "y", "batch": [2, 1, 0]}
-        cpu = ScriptedCpu(["а", "б", "в"], [{"state": "ok", "attempts": [a1, a2]},
-                                           {"state": "ok", "attempts": [a2]},
-                                           {"state": "ok", "attempts": [a3]}])
+        cpu_diags = [{"state": "ok", "attempts": [a1, a2]}, {"state": "ok", "attempts": [a2]},
+                     {"state": "ok", "attempts": [a3]}]
+        snapshot = copy.deepcopy(cpu_diags)
+        cpu = ScriptedCpu(["а", "б", "в"], cpu_diags, copy_diags=False)   # те же объекты: порча была бы видна
         texts, diag, before = self.run_retry(lambda cfg: (cpu, None))
         self.assert_state(texts, diag, before, replaced={
             1: ("а", "ok", [{**a1, "backend": "onnx-cpu:CPU", "batch": [1, 4]},
                             {**a2, "backend": "onnx-cpu:CPU", "batch": [3]}]),
             3: ("б", "ok", [{**a2, "backend": "onnx-cpu:CPU", "batch": [3]}]),
             4: ("в", "ok", [{**a3, "backend": "onnx-cpu:CPU", "batch": [4, 3, 1]}])})
-        self.assertEqual(cpu.diags[0]["attempts"][0]["batch"], [0, 2])   # исходные данные не испорчены
+        self.assertEqual(cpu_diags, snapshot)   # попытки CPU не изменены: перевод batch идёт в копиях
 
     # 5. итог через whisper_pass
     def test_whisper_pass_words_and_capture_match_source_and_cpu_texts(self):
@@ -273,6 +274,32 @@ class RetryWhisperOnCpuCoverageTests(unittest.TestCase):
         self.assertEqual(recs[1]["attempts"], [{"result": "ok", "backend": "onnx-cpu:CPU", "batch": [1]}])
         self.assertEqual(recs[2]["attempts"], [error_added("KeyError")])
         self.assertNotIn("asr3_errors", quality)
+    # onnx-cpu — уже сам CPU: повтор тем же движком не делается
+    def test_whisper_pass_does_not_retry_when_first_engine_is_onnx_cpu(self):
+        made = []
+
+        class CpuFake:
+            name = "fake-cpu"
+
+            def transcribe_texts(self, pieces, progress=None, diagnostics=None):
+                diagnostics.extend({"index": i, "state": s, "attempts": []}
+                                   for i, s in enumerate(["ok", "error"]))
+                return ["альфа один", "бета два"]
+
+        def make_asr(cfg):
+            made.append(cfg["asr_backend"])
+            return CpuFake(), None
+
+        plan = {"model": "onnx-community/whisper-large-v3-turbo", "mode": "all", "max_repeat": 3,
+                "chunks": [{"a": k, "b": k + 1, "own": (k, k + 1)} for k in range(2)],
+                "selected": [0, 1], "pieces": [b"0", b"1"]}
+        quality, capture = {"asr_diagnostics": {}, "asr_run": {"models": {}}}, {}
+        result = worker.whisper_pass(plan, [], {"asr_third_device": "CPU"}, FakeStatus(), quality,
+                                     make_asr, lambda lo, hi, name: None, {}, capture)
+        self.assertEqual(made, ["onnx-cpu"])        # второго создания CPU-исполнителя (повтора) не было
+        self.assertEqual(result, ["альфа", "один", "бета", "два"])
+        recs = quality["asr_diagnostics"]["whisper"]["chunks"]
+        self.assertEqual([(r["state"], r["attempts"]) for r in recs], [("ok", []), ("error", [])])
 
 
 if __name__ == "__main__":
