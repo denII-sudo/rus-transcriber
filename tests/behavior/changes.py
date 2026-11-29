@@ -108,6 +108,8 @@ def main(argv=None):
     ap.add_argument("--pr", action="store_true", help="проверять раздел описания PR (в CI — по событию)")
     a = ap.parse_args(argv)
     in_pr = a.pr or os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")        # журнал CI — UTF-8 при любой кодовой странице консоли
     rows, summary = [], [f"### Behavior changes ({a.base} → {a.head})", ""]
     for status, sid in changed(a.base, a.head):
         path = f"{GOLDEN_DIR}{sid}.txt"
