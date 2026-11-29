@@ -1358,6 +1358,29 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.copy_hashes(kept), before, "ротация новой базы прежние копии не трогает")
         self.assertNotIn("last_failure", self.folder.load_status())
 
+    def test_question_about_another_base_goes_when_the_previous_base_is_back(self):
+        """M-1: прежнюю базу вернули на место — вопрос и неудача сняты, кнопка не уведёт годные копии."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        saved = self.base / "saved"
+        saved.mkdir()
+        for item in self.base.glob("state.sqlite3*"):
+            shutil.copy2(item, saved / item.name)
+        self.recreate_base()
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual(self.launch(local(monday + timedelta(days=2), 9, 0)).get("kind"), "other_base")
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self.main) + suffix).unlink(missing_ok=True)
+        for item in saved.iterdir():
+            shutil.copy2(item, self.base / item.name)
+        dbguard._forget_all()
+        self.assertNotEqual(self.launch(local(monday + timedelta(days=2), 10, 0))["state"], "failed")
+        status = self.folder.load_status()
+        self.assertNotIn("question", status)
+        self.assertNotIn("last_failure", status)
+        self.assertEqual(self.names(), ["state-2030-03-04.sqlite3"])
+
     def test_crash_while_moving_previous_copies_is_completed(self):
         """M-1: обрыв посреди переноса прежних копий — следующий запуск доводит; новая копия с тем же именем дня
         не путается с прежней."""
@@ -1428,6 +1451,9 @@ class DailyTests(unittest.TestCase):
         update.assert_called_once_with(db_backup_max_gb=2.0)
         with self.assertRaises(ValueError):
             autobackup.answer("delete-everything")
+        with self.assertRaises(ValueError):
+            autobackup.answer("new_base")                              # без вопроса о другой базе копии не уводятся
+        self.assertNotIn("previous", self.manifest())
 
     def test_self_check_lines(self):
         self.write(local(date(2030, 3, 4), 10, 0))
