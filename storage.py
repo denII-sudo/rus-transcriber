@@ -1153,6 +1153,7 @@ class Store:
         with staged.open("xb"):
             pass
         try:
+            _stage(on_stage, "copy")
             target = _connect(staged, "rw")
             try:
                 self.db.backup(target)

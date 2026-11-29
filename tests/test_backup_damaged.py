@@ -539,5 +539,6 @@ class WarningIsShownTests(BackupCase):
         self.assertIn("спрошу при следующем запуске", seen["sameQuestion"], "тот же вопрос — ответ человека виден")
         self.assertEqual(seen["again"], seen["first"], "новый вопрос — снова кнопки")
 
+
 if __name__ == "__main__":
     unittest.main()
