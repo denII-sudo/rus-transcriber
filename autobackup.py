@@ -899,7 +899,7 @@ def self_check_report(path=None, now=None, tz=None):
                 out["lines"].append(f"Автоматического резерва базы нет ни одного, хотя база менялась (последняя "
                                     f"запись — за {workday(live, tz)}). Перезапустите программу; если не поможет — "
                                     "нужна помощь.")
-        except (storage.StorageError, OSError, ValueError):
+        except (storage.StorageError, sqlite3.Error, OSError, ValueError):   # не прочиталась: скажет dbguard
             pass
     if path.is_file() and view["copies"]:
         try:
@@ -916,7 +916,7 @@ def self_check_report(path=None, now=None, tz=None):
                     out["lines"].append(f"Автоматического резерва нет уже {gap} дн. с изменениями базы: последняя "
                                         f"копия — за {newest['workday']}. Перезапустите программу; если не поможет — "
                                         "нужна помощь.")
-        except (storage.StorageError, OSError, ValueError):
+        except (storage.StorageError, sqlite3.Error, OSError, ValueError):   # не прочиталась: скажет dbguard
             pass
     out["ok"] = True                              # авторезерв не делает самопроверку проваленной: строки — для человека
     return out
