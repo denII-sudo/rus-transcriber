@@ -7,15 +7,18 @@
 обработка, запись в базу, стенограмма и места для разбора.
 
 Как устроено:
-- `World(ctx, group)` — папки групп, задач и база записей сценария внутри `ctx.root` (вне общей папки данных).
+- `World(ctx, group)` — папка данных сценария `ctx.root/data` (все пути папки данных в модулях программы, база,
+  группы, задачи) и временная папка `ctx.root/temp` (`TEMP`, `TMP`, `tempfile`), с какой бы папкой ни был
+  импортирован `paths`.
 - `world.voice(name, like=None, sim=None)` — вектор голоса: свой базисный вектор или похожий на другой голос
   с заданным сходством (тёзка, «уплывший» голос).
 - `world.recording(name, turns)` — запись: реплики `Turn(s, e, voice, label, text)`; `voice` — кто говорит на
   самом деле (по нему считает `FakeEmbedder`), `label` — что скажет разметка pyannote. Звук — тон в репликах,
   тишина между ними (16 кГц для программы и WAV рядом для страницы карточек).
 - `world.vocab(...)`, `world.profile({...})` — словарь и голосовой профиль группы.
-- `world.run(rec, names=..., ...)` — `worker.main` с аргументами командной строки -> `Run`: ссылка
-  `recording:<id>`, итог задачи, качество, вызов разметки (границы числа голосов), файлы стенограммы.
+- `world.run(rec, "--names", "Анна,Борис", "--group", world.group)` — `worker.main` с аргументами командной
+  строки как есть (группу помощник не дописывает) -> `Run`: ссылка `recording:<id>`, итог задачи, качество, вызов
+  разметки (границы числа голосов), файлы стенограммы, группа, которую взял worker.
 - `world.profile_lines()`, `world.snapshot()`/`changed()` — профиль текстом для эталона и «voices.json изменён».
 - `world.launched(core.start_transcription, …)` — аргументы worker, которые поставил бы настоящий запуск
   (`core.launch` подменён); их можно передать в `world.run`.
@@ -146,39 +149,77 @@ class _Annotation:
             yield _Segment(s, e), None, lbl
 
 
-Run = namedtuple("Run", "job status quality diarize jp md argv log")
+Run = namedtuple("Run", "job status quality diarize jp md argv log group")
 Run.__doc__ = ("Итог `World.run`: `job` — `recording:<id>` (принимают функции `core`), `status` — данные задачи, "
                "`quality` — сведения worker о голосах, `diarize` — с какими границами вызвана разметка, "
-               "`jp`/`md` — выгрузки стенограммы, `argv` — аргументы worker, `log` — его вывод (ход, журнал).")
+               "`jp`/`md` — выгрузки стенограммы, `argv` — аргументы worker, `log` — его вывод (ход, журнал), "
+               "`group` — группа, которую worker записал в стенограмму.")
+
+
+def redirect_data_paths(ctx, data):
+    """Все пути под прежней папкой данных (`paths.DATA_DIR`) в загруженных модулях программы — в `data`: сами
+    `paths.*` и их копии вида `JOBS = paths.JOBS` (`core.JOBS`, `confirm.LOG`…), кто бы и когда их ни загрузил.
+    -> отсортированный список подменённых имён `модуль.ИМЯ`."""
+    import sys
+    old = Path(paths.DATA_DIR)
+    done = []
+    for mod_name, mod in sorted(sys.modules.items()):
+        file = getattr(mod, "__file__", None)
+        if not file or Path(file).resolve().parent != kit.PROJECT:
+            continue                                     # только модули программы (корень проекта)
+        for name, value in list(vars(mod).items()):
+            if isinstance(value, Path) and (value == old or old in value.parents):
+                ctx.enter(mock.patch.object(mod, name, data / value.relative_to(old)))
+                done.append(f"{mod_name}.{name}")
+    if "paths.DATA_DIR" not in done:
+        raise AssertionError("paths.DATA_DIR не подменён")
+    return done
 
 
 class World:
-    """Папки и подмены одного сценария. Все пути — внутри `ctx.root`; общая папка данных не меняется."""
+    """Папки и подмены одного сценария. Все пути — внутри `ctx.root`: папка данных сценария `data` (все пути
+    `paths`, производные от папки данных, и их копии `core.JOBS`, `confirm.*`) и временная папка `temp` (`TEMP`,
+    `TMP`, `tempfile`). Так — независимо от того, с какой папкой данных `paths` был импортирован раньше (T296-1)."""
 
     def __init__(self, ctx, group="g"):
+        import os
+        import tempfile
+        import confirm  # noqa: F401 — загрузить до подмены: их копии путей (`confirm.LOG`, `core.JOBS`) подменяются
+        import core  # noqa: F401
         import settings
         self.ctx, self.group = ctx, group
         self.root = Path(ctx.root)
         self.recordings, self.embedded, self._vectors = {}, [], {}
-        ctx.enter(mock.patch.object(paths, "GROUPS", self.root / "groups"))
-        ctx.enter(mock.patch.object(paths, "JOBS", self.root / "jobs"))
-        (self.root / "jobs").mkdir(parents=True, exist_ok=True)
-        kit.isolated_db(ctx, self.root / "data")
+        self.data, self.temp = self.root / "data", self.root / "temp"
+        self.redirected = redirect_data_paths(ctx, self.data)
+        for folder in (paths.GROUPS, paths.JOBS, paths.BENCH, self.temp):
+            folder.mkdir(parents=True, exist_ok=True)
+        ctx.enter(mock.patch.dict(os.environ, {"TEMP": str(self.temp), "TMP": str(self.temp),
+                                               "RUS_TRANSCRIBER_DATA": str(self.data)}))
+        ctx.enter(mock.patch.object(tempfile, "tempdir", str(self.temp)))
         DB.open_db().close()
         ctx.enter(mock.patch.object(settings, "recording_backend", return_value="sqlite"))
 
     # ---------- голоса и записи ----------
     def voice(self, name, like=None, sim=None):
-        """Вектор голоса `name`. Первый вызов с `like` и `sim` задаёт голос, похожий на `like` со сходством `sim`."""
-        if name not in self._vectors:
-            own = len(self._vectors)
-            if own >= DIM:
-                raise ValueError(f"больше {DIM} голосов в одном сценарии")
-            base = np.zeros(DIM)
-            base[own] = 1.0
-            if like is not None:
-                base = sim * self.voice(like) + math.sqrt(max(0.0, 1 - sim * sim)) * base
-            self._vectors[name] = base / np.linalg.norm(base)
+        """Вектор голоса `name`. Первый вызов с `like` и `sim` задаёт голос, похожий на `like` со сходством `sim`
+        (`like` создаётся раньше, если его ещё нет: у каждого голоса своя координата, T296-2). Повторный вызов с
+        другим `like`/`sim` — ошибка: голос уже задан."""
+        if (like is None) != (sim is None) or (sim is not None and not -1.0 <= sim <= 1.0):
+            raise ValueError("like и sim задаются вместе, сходство от −1 до 1")
+        if name in self._vectors:
+            if like is not None and abs(float(self._vectors[name] @ self.voice(like)) - sim) > 1e-6:
+                raise ValueError(f"голос {name} уже задан с другим сходством к {like}")
+            return self._vectors[name]
+        anchor = self.voice(like) if like is not None else None
+        own = len(self._vectors)
+        if own >= DIM:
+            raise ValueError(f"больше {DIM} голосов в одном сценарии")
+        base = np.zeros(DIM)
+        base[own] = 1.0
+        if anchor is not None:
+            base = sim * anchor + math.sqrt(max(0.0, 1 - sim * sim)) * base
+        self._vectors[name] = base / np.linalg.norm(base)
         return self._vectors[name]
 
     def recording(self, name, turns):
@@ -285,13 +326,12 @@ class World:
 
     def run(self, rec, *argv, low=(), cfg=None):
         """`worker.main` по записи `rec` с аргументами `argv` (например `--names`, `Анна,Борис`, `--group`, `g`).
-        Группа сценария добавляется сама, если не указана. -> Run."""
+        Аргументы передаются как есть: группу сценарий называет сам (`"--group", w.group`) или берёт из
+        `launched` — помощник её не дописывает (T296-3). Какую группу worker взял — `Run.group`. -> Run."""
         import backends
         import tmpfiles
         import worker
         argv = list(argv)
-        if "--group" not in argv:
-            argv += ["--group", self.group]
         calls = {}
         raw = [(t.s, t.e, t.label) for t in rec.turns]
 
@@ -331,7 +371,9 @@ class World:
             try:
                 worker.main()
             except BaseException as ex:
-                raise AssertionError(f"worker упал: {type(ex).__name__}: {ex}\n{log.getvalue()[-3000:]}") from ex
+                error = statuses[-1].data.get("error") if statuses else None
+                raise AssertionError(f"worker упал: {type(ex).__name__}: {ex}; ошибка задачи: {error}\n"
+                                     f"{log.getvalue()[-3000:]}") from ex
         data = statuses[-1].data
         if data.get("state") != "done":
             raise AssertionError(f"worker не закончил: {data.get('state')} {data.get('error')}\n"
@@ -339,7 +381,8 @@ class World:
         job = f"recording:{data['recording_id']}"
         import core
         jp, md = core.job_json(job)
-        return Run(job, data, load(jp).get("quality") or {}, calls, jp, md, argv, log.getvalue())
+        doc = load(jp)
+        return Run(job, data, doc.get("quality") or {}, calls, jp, md, argv, log.getvalue(), doc.get("group"))
 
     def launched(self, start, *args, **kwargs):
         """Аргументы worker, с которыми запуск `start(*args, **kwargs)` (например `core.start_transcription`)
