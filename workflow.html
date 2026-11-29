@@ -72,6 +72,7 @@ details>summary{cursor:pointer;font-weight:bold;margin:6px 0}
     <p class="muted">Если снять отметку, голоса только сопоставляются с профилями, профиль не меняется.</p>
   </fieldset>
   <button id="start">Запустить обработку</button>
+  <div id="cloud-question"></div>
 </section>
 
 <section id="recordings">
@@ -997,14 +998,44 @@ function speakerHints() {
   return {count_mode: mode, count: mode === "unknown" ? 0 : Number($("who-count").value), participants: people,
     stray_voices: $("who-stray").checked, group: $("who-group").value.trim(), enroll_profile: $("who-enroll").checked};
 }
+async function startRequest(cloudAnswer) {
+  const body = {audio: $("audio").value, require_conspect: $("conspect").checked,
+    allow_cloud_model: $("conspect").checked, goal: $("goal").value, question_budget: Number($("budget").value),
+    speaker_hints: speakerHints()};
+  if (cloudAnswer) body.cloud_answer = cloudAnswer;
+  const d = await post("api/start", body);
+  $("cloud-question").innerHTML = "";
+  say(`Запрос сохранён: ${d.request_id}. Обработка идёт в фоне; обновляйте состояние.` +
+    (d.warnings && d.warnings.length ? " Внимание: " + d.warnings.join(" ") : ""));
+  openRequest(d.request_id); loadRequests();
+}
+// БД-8б (а): запись в облачной папке — вопрос своими кнопками страницы (окна браузера не используются); ответ
+// проверяет и записывает сервер, без него запуска нет
+function showCloudQuestion(q) {
+  const box = $("cloud-question");
+  box.innerHTML = "";
+  box.append(node("p", "Обработка ещё не запущена. " + q.text, "warn"));
+  const bar = node("div", "", "bar");
+  const choice = (label, answer) => {
+    const b = node("button", label);
+    b.type = "button";
+    b.onclick = async () => { try { await startRequest(answer); } catch (ex) { say(ex.message, true); } };
+    bar.append(b);
+  };
+  choice("Класть документы рядом — для этой папки", "folder");
+  if ((q.scopes || []).includes("client")) choice(`Класть документы рядом — для всех папок ${q.client}`, "client");
+  const no = node("button", "Не запускать");
+  no.type = "button";
+  no.onclick = () => { box.innerHTML = ""; say("Обработка не запущена."); };
+  bar.append(no);
+  box.append(bar);
+}
 $("start").onclick = async () => {
   try {
-    const d = await post("api/start", {audio: $("audio").value, require_conspect: $("conspect").checked,
-      allow_cloud_model: $("conspect").checked, goal: $("goal").value, question_budget: Number($("budget").value),
-      speaker_hints: speakerHints()});
-    say(`Запрос сохранён: ${d.request_id}. Обработка идёт в фоне; обновляйте состояние.` +
-      (d.warnings && d.warnings.length ? " Внимание: " + d.warnings.join(" ") : ""));
-    openRequest(d.request_id); loadRequests();
+    $("cloud-question").innerHTML = "";
+    const c = await post("api/start/check", {audio: $("audio").value});
+    if (c.cloud_question) { showCloudQuestion(c.cloud_question); return; }
+    await startRequest(null);
   } catch (ex) { say(ex.message, true); }
 };
 $("refresh").onclick = loadRequests;

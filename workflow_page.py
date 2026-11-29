@@ -307,10 +307,21 @@ def make_server(port):
                 if not isinstance(body, dict):
                     raise ValueError("ожидается объект запроса")
                 last[0] = time.time()
+                if u == "api/start/check":
+                    # БД-8б (а): только чтение — нужен ли ответ человека о документах в облачной папке
+                    audio = str(body.get("audio", "")).strip()
+                    if not audio or len(audio) > 300:
+                        return self._send(400, {"error": "укажите путь к записи"})
+                    return self._send(200, {"cloud_question": core.cloud_question(audio)})
                 if u == "api/start":
                     audio = str(body.get("audio", "")).strip()
                     if not audio or len(audio) > 300:
                         return self._send(400, {"error": "укажите путь к записи"})
+                    # ответ человека кнопкой экрана; проверка здесь, а не только на странице: без ответа запуска нет
+                    answer = body.get("cloud_answer")
+                    if answer is not None and answer not in ("folder", "client"):
+                        raise ValueError("cloud_answer: folder или client")
+                    cloud_answer = {"scope": answer, "how": "screen"} if answer else None
                     for key in ("require_conspect", "allow_cloud_model"):
                         if type(body.get(key)) is not bool:
                             raise ValueError(f"{key}: требуется логическое значение")
@@ -320,7 +331,10 @@ def make_server(port):
                             "require_conspect", "allow_cloud_model", "participation",
                             "goal", "question_budget", "speaker_hints") if key in body
                     })
-                    return self._send(200, core.start_workflow(audio, policy))
+                    try:
+                        return self._send(200, core.start_workflow(audio, policy, cloud_answer=cloud_answer))
+                    except core.CloudQuestion as ex:
+                        return self._send(409, {"error": str(ex), "cloud_question": ex.question})
                 if u == "api/backup":
                     destination = str(body.get("destination", "")).strip()
                     if not destination or len(destination) > 300:
