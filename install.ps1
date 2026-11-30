@@ -520,25 +520,31 @@ function Find-ClaudeConfig {
 }
 
 # Прошлая версия установщика могла по ошибке создать файл в корне Claude-Data. Файл (и его резервные копии
-# *.bak-*) удаляется, только если в нём одна запись mcpServers и в ней нет серверов, кроме этой программы;
-# файл с другими серверами или другими ключами, нечитаемый файл и копии с чужими записями не трогаются.
-# Вызывается в шаге 3, после всех проверок и отказов, когда установщик уже пишет на диск.
+# *.bak-*) удаляется, только если в нём один ключ mcpServers и в нём ровно одна запись — этой программы; пустой или
+# null-объект, другие серверы и другие ключи, нечитаемый файл и копии с чужим содержимым не трогаются (в выводе
+# сказано, что оставлено). Вызывается в шаге 3 после подготовки runtime: отказ раньше не удаляет ничего.
 function Test-OnlyOurServer([string]$Path, [string]$ServerName) {
     try {
         $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
         $keys = @($j.PSObject.Properties.Name)
-        if ($keys.Count -ne 1 -or $keys[0] -ne "mcpServers") { return $false }
-        $servers = @(); if ($j.mcpServers) { $servers = @($j.mcpServers.PSObject.Properties | ForEach-Object { $_.Name }) }
-        return (@($servers | Where-Object { $_ -ne $ServerName }).Count -eq 0)
+        if ($keys.Count -ne 1 -or $keys[0] -ne "mcpServers" -or -not $j.mcpServers) { return $false }
+        $servers = @($j.mcpServers.PSObject.Properties | ForEach-Object { $_.Name })
+        return ($servers.Count -eq 1 -and $servers[0] -ceq $ServerName)
     } catch { return $false }
 }
 function Remove-StrayClaudeConfig([string]$Stray, [string]$ServerName) {
     if (-not (Test-Path -LiteralPath $Stray -PathType Leaf)) { return }
-    if (-not (Test-OnlyOurServer $Stray $ServerName)) { return }
-    Remove-Item -LiteralPath $Stray -Force
     $folder = Split-Path $Stray -Parent
-    foreach ($copy in @(Get-ChildItem -LiteralPath $folder -File -Filter ((Split-Path $Stray -Leaf) + ".bak-*") -ErrorAction SilentlyContinue)) {
+    $copies = @(Get-ChildItem -LiteralPath $folder -File -Filter ((Split-Path $Stray -Leaf) + ".bak-*") -ErrorAction SilentlyContinue)
+    if (-not (Test-OnlyOurServer $Stray $ServerName)) {
+        Write-Host "  файл настроек $Stray оставлен: в нём не только запись $ServerName (или он не читается); его резервные копии тоже оставлены" -ForegroundColor DarkGray
+        return
+    }
+    Remove-Item -LiteralPath $Stray -Force
+    Write-Host "  удалён лишний файл настроек $Stray (в нём была только запись $ServerName)" -ForegroundColor DarkGray
+    foreach ($copy in $copies) {
         if (Test-OnlyOurServer $copy.FullName $ServerName) { Remove-Item -LiteralPath $copy.FullName -Force -ErrorAction SilentlyContinue }
+        else { Write-Host "  резервная копия $($copy.FullName) оставлена: в ней не только запись $ServerName" -ForegroundColor DarkGray }
     }
 }
 
@@ -1015,7 +1021,6 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 
 Step "3/11" "Папка программы, права доступа и частный Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion)"
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
-if (-not $AcceptanceCopyOnly) { Remove-StrayClaudeConfig (Join-Path $env:LOCALAPPDATA "Claude-Data\claude_desktop_config.json") $Name }
 if (-not $insideProfile) {
     # вне профиля Windows по умолчанию дала бы право изменения всем пользователям — закрываем
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -1038,6 +1043,7 @@ if ($AcceptanceCopyOnly) {
         Write-Host "  уже стоит и проверен (версии и хэш sqlite3.dll совпадают)" -ForegroundColor Green
     }
 }
+if (-not $AcceptanceCopyOnly) { Remove-StrayClaudeConfig (Join-Path $env:LOCALAPPDATA "Claude-Data\claude_desktop_config.json") $Name }
 
 Step "4/11" "Копирование файлов программы"
 # buildinfo.py работает только на стандартной библиотеке: берётся Python из runtime (в режиме приёмки runtime нет — python из PATH).
