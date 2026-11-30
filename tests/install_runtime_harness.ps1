@@ -17,12 +17,18 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens,
 Check "installer parses" (-not $errs)
 $wanted = @("WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Get-FreezePins",
-            "Move-ToBackup", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks", "Test-PythonRuns", "Fail")
+            "Move-ToBackup", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks", "Test-IsLink", "Test-ProgramRuns", "Backup-ProgramCode", "Restore-ProgramCode",
+            "Get-MissingFromFreeze", "Fail")
 $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
 $script:Rollbacks = New-Object System.Collections.ArrayList
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
+foreach ($v in @('$CodeBackupDirs', '$CodeBackupExt')) {
+    $st = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq $v }, $true))
+    Check "install.ps1 sets $v" ($st.Count -eq 1)
+    if ($st.Count -eq 1) { Set-Variable -Name $v.TrimStart('$') -Value (Invoke-Expression $st[0].Right.Extent.Text) }
+}
 $specStmt = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$RuntimeSpec' }, $true))
 Check "runtime spec found" ($specStmt.Count -eq 1)
 $RealSpec = $null
@@ -179,23 +185,81 @@ Add-Rollback "B" $p2 "$p2.bak-1"
 $done = @(Invoke-Rollbacks)
 Check "rollbacks: all that can be restored are restored, the failing one is skipped" (($done -join ",") -eq "B,A" -and (Test-Path "$p1\old.txt") -and (Test-Path "$p2\old.txt") -and $script:Rollbacks.Count -eq 0)
 
-# после отката проверяется, что вернувшееся окружение запускается
-Check "runs: real python runs" (Test-PythonRuns $pyReal)
-Check "runs: missing file and a file that is not python do not" (-not (Test-PythonRuns (Join-Path $base "none\python.exe")) -and -not (Test-PythonRuns $fake))
-$rv = Join-Path $base "rbvenv"; New-Item -ItemType Directory "$rv.bak-1\Scripts" -Force | Out-Null; Set-Content "$rv.bak-1\Scripts\python.exe" "not python"
-$script:Rollbacks.Clear(); Add-Rollback ".venv" $rv "$rv.bak-1"
+# ---------- ссылки, запуск программы, копия кода, перенос пакетов ----------
+$lnk = Join-Path $base "lnk"; New-Item -ItemType Directory $lnk | Out-Null
+$lt = Join-Path $lnk "target"; New-Item -ItemType Directory $lt | Out-Null; $lj = Join-Path $lnk "junction"
+cmd /c mklink /J "$lj" "$lt" | Out-Null
+Check "link: junction is a link, plain folder, file and missing path are not" ((Test-IsLink $lj) -and -not (Test-IsLink $lt) -and -not (Test-IsLink (Join-Path $lnk "none")))
+cmd /c rmdir "$lj" | Out-Null
+
+function New-Program([string]$Dir, [string]$ServerCode) {
+    New-Item -ItemType Directory $Dir -Force | Out-Null
+    & $pyReal -m venv --without-pip (Join-Path $Dir ".venv")
+    Set-Content (Join-Path $Dir "server.py") $ServerCode
+}
+$tmpBefore = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter "rt-check-*" -ErrorAction SilentlyContinue).Count
+$dataBefore = $env:RUS_TRANSCRIBER_DATA
+$pg = Join-Path $base "prog-ok"; New-Program $pg "import os; assert os.environ['RUS_TRANSCRIBER_DATA']"
+Check "program: a venv python that imports server.py runs, with its own temporary data folder" (Test-ProgramRuns $pg)
+$pb = Join-Path $base "prog-bad"; New-Program $pb "raise SystemExit(3)"
+Check "program: a server.py that fails is not running" (-not (Test-ProgramRuns $pb))
+Check "program: no .venv is not running" (-not (Test-ProgramRuns (Join-Path $base "none")))
+Check "program: check leaves no temporary folder and restores the data variable" ((@(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter "rt-check-*" -ErrorAction SilentlyContinue).Count -eq $tmpBefore) -and ($env:RUS_TRANSCRIBER_DATA -eq $dataBefore))
+
+$pc = Join-Path $base "prog-code"; New-Item -ItemType Directory $pc | Out-Null
+foreach ($d in @("tools", "docs", "tests")) { New-Item -ItemType Directory (Join-Path $pc $d) | Out-Null }
+Set-Content "$pc\server.py" "old server"; Set-Content "$pc\README.md" "old readme"; Set-Content "$pc\build-info.json" "{}"
+Set-Content "$pc\tools\a.py" "old tool"; Set-Content "$pc\docs\g.md" "old guide"; Set-Content "$pc\tests\t.py" "old test"
+Set-Content "$pc\my-recording.mp3" "audio"
+$cb = Join-Path $base "code-backup"
+Backup-ProgramCode $pc $cb
+Check "code backup: program files and folders copied, user audio not" ((Test-Path "$cb\server.py") -and (Test-Path "$cb\build-info.json") -and (Test-Path "$cb\tools\a.py") -and (Test-Path "$cb\docs\g.md") -and -not (Test-Path "$cb\my-recording.mp3"))
+Check "code backup: an existing backup folder is refused" (Throws { Backup-ProgramCode $pc $cb })
+# «обновление»: новый код, новый файл корня, новый файл в tools, пропавший guide, новая папка examples
+Set-Content "$pc\server.py" "NEW server"; Set-Content "$pc\newmod.py" "new module"; Set-Content "$pc\tools\newtool.py" "new tool"
+Remove-Item "$pc\docs\g.md"; New-Item -ItemType Directory "$pc\examples" | Out-Null; Set-Content "$pc\examples\x.txt" "new example"
+Set-Content "$pc\user_notes.py" "user file made later"
+Restore-ProgramCode $pc $cb @("server.py", "newmod.py", "README.md")
+Check "code restore: old files back, files added by the new version removed" ((Get-Content "$pc\server.py") -eq "old server" -and (Get-Content "$pc\docs\g.md") -eq "old guide" -and -not (Test-Path "$pc\newmod.py") -and -not (Test-Path "$pc\tools\newtool.py") -and -not (Test-Path "$pc\examples\x.txt") -and (Get-Content "$pc\tools\a.py") -eq "old tool")
+Check "code restore: user audio and a root file outside the list stay" ((Test-Path "$pc\my-recording.mp3") -and (Test-Path "$pc\user_notes.py"))
+$lc = Join-Path $base "prog-linkcode"; New-Item -ItemType Directory "$lc\tools" -Force | Out-Null; Set-Content "$lc\server.py" "x"; Remove-Item "$lc\tools"
+cmd /c mklink /J "$lc\tools" "$lt" | Out-Null
+Check "code backup: a link in tools is refused and its target untouched" ((Throws { Backup-ProgramCode $lc (Join-Path $base "code-backup-link") }) -and (Test-Path $lt))
+cmd /c rmdir "$lc\tools" | Out-Null
+
+$mf = @(Get-MissingFromFreeze @("Extra_Pkg==1.0", "numpy==2.3.5", "gigaam @ https://example.invalid/m.zip#sha256=ab", "onnxruntime-directml==1.2", "pip==25.0", "old-url @ https://example.invalid/o.whl", "-e git+https://x#egg=x", "# c") @("numpy==2.3.6", "gigaam @ https://example.invalid/m.zip", "pip==26.0"))
+Check "missing packages: only what the new environment lacks, with the old lines; pip and onnxruntime builds are not carried" (($mf -join "|") -eq "Extra_Pkg==1.0|old-url @ https://example.invalid/o.whl")
+
+# после отката проверяется итоговая пара: код + .venv; сначала всё возвращается, потом запуск
+$pr = Join-Path $base "prog-roll"; New-Program $pr "print('old ok')"
+$prCode = Join-Path $base "prog-roll-code"; New-Item -ItemType Directory $prCode | Out-Null; Copy-Item "$pr\server.py" "$prCode\server.py"
+$prVenv = "$pr\.venv.bak-1"; [IO.Directory]::Move("$pr\.venv", $prVenv)
+New-Item -ItemType Directory "$pr\.venv" | Out-Null; Set-Content "$pr\server.py" "this is not python ((("; Set-Content "$pr\newmod.py" "x"
+$script:Rollbacks.Clear(); $script:ProgramDir = $pr
+Add-Rollback "код программы" $pr $prCode "code" @("server.py", "newmod.py")
+Add-Rollback ".venv" "$pr\.venv" $prVenv
 $rbOut = (Invoke-Rollbacks 6>&1 | Out-String)
-Check "rollback of .venv says that the restored python does not run" ($rbOut -match "запускается: НЕТ")
-$rv2 = Join-Path $base "rbvenv2"; & $pyReal -m venv --without-pip "$rv2.bak-1"
-$script:Rollbacks.Clear(); Add-Rollback ".venv" $rv2 "$rv2.bak-1"
+Check "rollback: after code and .venv are back the previous program is checked and runs" (($rbOut -match "запускается \(проверка: импорт server.py прежним Python\): да") -and ((Get-Content "$pr\server.py") -eq "print('old ok')") -and -not (Test-Path "$pr\newmod.py"))
+$pn = Join-Path $base "prog-roll-bad"; New-Program $pn "print('x')"
+$pnCode = Join-Path $base "prog-roll-bad-code"; New-Item -ItemType Directory $pnCode | Out-Null; Set-Content "$pnCode\server.py" "raise SystemExit(5)"
+$pnVenv = "$pn\.venv.bak-1"; [IO.Directory]::Move("$pn\.venv", $pnVenv); New-Item -ItemType Directory "$pn\.venv" | Out-Null
+$script:Rollbacks.Clear(); $script:ProgramDir = $pn
+Add-Rollback "код программы" $pn $pnCode "code" @("server.py")
+Add-Rollback ".venv" "$pn\.venv" $pnVenv
 $rbOut2 = (Invoke-Rollbacks 6>&1 | Out-String)
-Check "rollback of .venv reports a restored python that runs" ($rbOut2 -match "запускается: да")
+Check "rollback: a previous program that does not start is reported as not confirmed" ($rbOut2 -match "ОТКАТ НЕ ПОДТВЕРЖДЁН")
+$script:ProgramDir = $null
+
+# чужая папка распаковки SQLite в кэше не удаляется (своя папка с уникальным именем)
+$dl2 = Join-Path $base "dl2"; $foreign = Join-Path $dl2 ("sqlite-" + $spec.SqliteVersion + "-unpacked"); New-Item -ItemType Directory $foreign -Force | Out-Null; Set-Content (Join-Path $foreign "mine.txt") "keep"
+$built2 = $true; try { Build-PrivateRuntime (Join-Path $base "rt2.new") $dl2 $spec } catch { $built2 = $false }
+Check "build: a folder that was already in the download cache is left alone, ours is removed" ($built2 -and (Test-Path (Join-Path $foreign "mine.txt")) -and @(Get-ChildItem $dl2 -Directory -Filter "sqlite-*-unpacked-*").Count -eq 0)
 
 # ---------- Fail возвращает прежнее состояние до выхода ----------
 $q = Join-Path $base "failcase"; New-Item -ItemType Directory $q | Out-Null
 $qa = Join-Path $q ".venv"; New-Item -ItemType Directory "$qa.bak-1" | Out-Null; Set-Content "$qa.bak-1\old.txt" "old"; New-Item -ItemType Directory $qa | Out-Null
 $child = Join-Path $q "child.ps1"
-$funcs = ($defs | Where-Object { @("Fail", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks") -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n"
+$funcs = ($defs | Where-Object { @("Fail", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks", "Restore-ProgramCode", "Test-IsLink", "Test-ProgramRuns", "Remove-DirNoFollow") -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n"
 Set-Content $child ('$script:Rollbacks = New-Object System.Collections.ArrayList' + "`n" + $funcs + "`n" + 'Add-Rollback ".venv" "' + $qa + '" "' + $qa + '.bak-1"' + "`n" + 'Fail "test failure"' + "`n" + 'exit 0') -Encoding UTF8
 $shell = (Get-Process -Id $PID).Path
 $null = & $shell -NoProfile -ExecutionPolicy Bypass -File $child 2>&1

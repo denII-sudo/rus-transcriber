@@ -159,6 +159,42 @@ class InstallerOrderTests(unittest.TestCase):
         self.assertLess(release, self.at('Step "8/11"'))
         self.assertLess(self.at("Remove-Item Env:PIP_CONSTRAINT", self.at('Step "7/11"')), release)
 
+    def test_links_are_refused_before_anything_is_replaced(self):
+        step3 = self.at('Step "3/11"')
+        links = self.at("Test-IsLink $p", step3)
+        self.assertLess(self.at("foreach ($p in @($runtimeDir", step3), links)
+        self.assertLess(links, self.at("Test-RuntimeOk $runtimeDir $RuntimeSpec", step3))
+        self.assertLess(links, self.at("Build-PrivateRuntime", step3))
+        self.assertLess(links, self.at("Move-ToBackup", step3))
+
+    def test_old_code_is_saved_before_files_are_copied_and_comes_back_with_the_rollback(self):
+        step4 = self.at('Step "4/11"')
+        backup = self.at("Backup-ProgramCode $Target $codeBak", step4)
+        rollback = self.at('Add-Rollback "код программы" $Target $codeBak "code" $rootFiles', backup)
+        self.assertLess(rollback, self.at("Sync-NameCase $Source $Target -Only $rootFiles", step4))
+        self.assertLess(rollback, self.at('Step "5/11"'))
+        # откат кода записан раньше откатов runtime и .venv, поэтому возвращается последним и проверка запуска идёт после всех
+        self.assertLess(self.at('Add-Rollback "runtime"'), step4)
+
+    def test_packages_the_installer_does_not_install_itself_are_carried_over_before_the_comparison(self):
+        step7 = self.at('Step "7/11"')
+        carry = self.at("Get-MissingFromFreeze $freezeBefore", step7)
+        pip = self.at("pip install --no-deps @missing", carry)
+        self.assertLess(pip, self.at("Compare-PipFreeze $freezeBefore", pip))
+        self.assertLess(pip, self.at("$script:Rollbacks.Clear()", pip))
+
+    def test_the_rollback_checks_the_whole_pair_after_everything_is_restored(self):
+        block = self.text[self.at("function Invoke-Rollbacks"):self.at("# ---------- где лежит конфиг приложения")]
+        self.assertLess(block.index("Restore-ProgramCode"), block.index("Test-ProgramRuns"))
+        self.assertLess(block.index("$script:Rollbacks.Clear()"), block.index("Test-ProgramRuns"))
+        self.assertIn("ОТКАТ НЕ ПОДТВЕРЖДЁН", block)
+
+    def test_the_sqlite_unpack_folder_is_unique_and_only_ours_is_removed(self):
+        block = self.text[self.at("function Build-PrivateRuntime"):self.at("function Get-VenvState")]
+        self.assertIn("NewGuid", block[block.index("$sqlTmp ="):block.index("$sqlTmp =") + 200])
+        # перед распаковкой папка не удаляется (её имя уникально), убирается только своя — после распаковки и при ошибке
+        self.assertLess(block.index("Expand-ZipEntries $sqlZip $sqlTmp"), block.index("Remove-DirNoFollow $sqlTmp"))
+
     def test_fail_returns_the_old_state_before_exit(self):
         fail = self.text[self.at("function Fail($msg)"):self.at("function Check($what)")]
         self.assertLess(fail.index("Invoke-Rollbacks"), fail.index("exit 1"))
