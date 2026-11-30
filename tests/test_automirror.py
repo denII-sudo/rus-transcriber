@@ -760,6 +760,28 @@ class MirrorTests(unittest.TestCase):
         self.assert_lost_copy_shown(lines)
         self.assertFalse(any("2030-03-01" in line for line in lines), lines)
 
+    def test_written_lost_copy_stays_shown_if_its_return_is_not_saved(self):
+        """T294-22: пропавшую сохраняемую копию вернули на место — пометка снята в памяти, но запись описи другого диска
+        не удалась. В записанной описи пропажа и пауза удалений остаются — и на экране строка о них не пропадает."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        current = self.auto_manifest()["copies"][0]["summary"]["store_id"]
+        mirror, theirs, aside = self.kept_mirror_aside(current)
+        body = aside.read_bytes()
+        aside.unlink()
+        autobackup.finish_deletions(mirror, theirs, current, base_of=lambda item: current)
+        self.assertTrue(autobackup.deletions_paused(self.mirror_manifest()))
+        aside.write_bytes(body)                   # вернули на место
+
+        def refused(folder, manifest):
+            raise OSError("запись описи не удалась")
+        with mock.patch.object(automirror.MirrorFolder, "save_manifest", refused):
+            result = self.launch(local(monday, 13, 0))
+        self.assertEqual(result["mirror"], "failed", result)
+        self.assertTrue(autobackup.deletions_paused(self.mirror_manifest()), "в записанной описи пауза осталась")
+        self.assert_lost_copy_shown(self.lines())
+
     def test_foreign_manifest_is_not_shown_after_its_owner_check_fails(self):
         """T294-21: опись подпапки — чужая (владелец не совпал): шаг отказывает, и её сведения на экран не попадают."""
         monday = date(2030, 3, 4)

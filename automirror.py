@@ -204,6 +204,31 @@ def _pending_view(theirs):
             "kept": autobackup.kept_asides(theirs) or None}
 
 
+def _foreign(theirs, owner):
+    """Опись подпапки другого диска — не этой папки auto (чужой владелец или копии без владельца)."""
+    return theirs.get("owner") not in (None, owner) or (theirs.get("owner") is None and bool(theirs["copies"]))
+
+
+def _shown_on_failure(mirror, theirs, owner):
+    """T294-22: для экрана после сбоя шага — объединение описи в памяти (записанное в этом проходе могло не дойти до
+    диска) и записанной на диске (снятое в памяти могло не записаться), если её удалось перечитать и владелец сверен
+    заново; не удалось — только память. Строка о пропаже или паузе, которая есть в записанной описи, не пропадает."""
+    views = [_pending_view(theirs)]
+    try:
+        written = mirror.load_manifest()
+        if not _foreign(written, owner):          # T294-21: чужую подложенную опись не показывать
+            views.append(_pending_view(written))
+    except Exception:                             # T294-20: диск отключился, опись испорчена — шаг всё равно не бросает
+        pass
+    shown = {}
+    for key in views[0]:
+        items = []
+        for view in views:
+            items.extend(item for item in view[key] or () if item not in items)
+        shown[key] = items or None
+    return shown
+
+
 def _save(folder, update):
     status = folder.load_status()
     mirror = status.get("mirror") if isinstance(status.get("mirror"), dict) else {}
@@ -244,7 +269,7 @@ def run(folder, config, now=None, tz=None):
         mirror.prepare()
         theirs = mirror.load_manifest()
         owner = _owner(folder, manifest)
-        if theirs.get("owner") not in (None, owner) or (theirs.get("owner") is None and theirs["copies"]):
+        if _foreign(theirs, owner):
             raise Failure("foreign")
         theirs["owner"] = owner
         owned = True
@@ -334,9 +359,9 @@ def run(folder, config, now=None, tz=None):
         kind = "error"
     if staged is not None:
         storage._remove_unpublished(staged)       # свой незаконченный файл этого шага
-    # T294-10, T294-19…21: шаг сорвался после записи в опись (перенос не подтвердился, пропала копия, пауза удалений) —
-    # видно и это; опись — та, что прочитана и сверена по владельцу в этом проходе (из памяти, с диска не перечитывается)
-    shown = _pending_view(theirs) if owned else {}
+    # T294-10, T294-19…22: шаг сорвался после записи в опись (перенос не подтвердился, пропала копия, пауза удалений) —
+    # видно и это; опись — сверенная по владельцу в этом проходе вместе с записанной на диске
+    shown = _shown_on_failure(mirror, theirs, owner) if owned else {}
     try:
         _save(folder, {"last_failure": {"kind": kind, "at": at}, "unavailable_since": None, **shown})
     except (OSError, storage.StorageError):
