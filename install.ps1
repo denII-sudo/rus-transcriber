@@ -300,19 +300,24 @@ function Test-FileHash([string]$Path, [string]$Algorithm, [string]$Expected) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     return ((Get-FileHash -LiteralPath $Path -Algorithm $Algorithm).Hash -ieq $Expected)
 }
-# Скачивание во временный файл рядом и переименование: обрыв не оставляет похожего на целый файла.
+# Скачивание во временный файл рядом и переименование: обрыв не оставляет похожего на целый файла; готовый файл
+# с тем же именем не перезаписывается (Move-Item без -Force).
 function Get-WebFile([string]$Url, [string]$Dest) {
     $part = "$Dest.part-" + [guid]::NewGuid().ToString("N")
     $wc = New-Object Net.WebClient
-    try { $wc.DownloadFile($Url, $part); Move-Item -LiteralPath $part -Destination $Dest -Force -ErrorAction Stop }
+    try { $wc.DownloadFile($Url, $part); Move-Item -LiteralPath $part -Destination $Dest -ErrorAction Stop }
     catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw }
     finally { $wc.Dispose() }
 }
-# Файл с проверкой хэша: уже лежащий с верным хэшем не скачивается заново; чужой по хэшу не остаётся лежать.
+# Файл с проверкой хэша: уже лежащий с верным хэшем не скачивается заново. Уже лежащий с другим хэшем не заменяется и
+# не удаляется (откуда он, неизвестно): отказ. Удаляется только файл, который скачан сейчас и не прошёл проверку.
 function Get-VerifiedFile([string]$Url, [string]$Dest, [string]$Algorithm, [string]$Expected) {
     Assert-NoInstallLinks $Dest
     New-Item -ItemType Directory -Path (Split-Path $Dest -Parent) -Force -ErrorAction Stop | Out-Null
-    if (Test-FileHash $Dest $Algorithm $Expected) { return }
+    if (Test-Path -LiteralPath $Dest) {
+        if (Test-FileHash $Dest $Algorithm $Expected) { return }
+        throw "В папке загрузок уже есть файл $Dest, но его хэш $Algorithm не совпал с закреплённым. Установщик его не заменяет и не удаляет: переименуйте или удалите его сами и запустите установку снова."
+    }
     Get-WebFile $Url $Dest
     if (-not (Test-FileHash $Dest $Algorithm $Expected)) {
         Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue
@@ -514,15 +519,27 @@ function Find-ClaudeConfig {
     return @($result | Select-Object -Unique)
 }
 
-# прошлая версия установщика могла по ошибке создать файл в корне Claude-Data — убираем, если там только наша запись
-# (в режиме приёмки настоящий профиль не трогаем)
-$stray = Join-Path $env:LOCALAPPDATA "Claude-Data\claude_desktop_config.json"
-if (-not $AcceptanceCopyOnly -and (Test-Path $stray)) {
+# Прошлая версия установщика могла по ошибке создать файл в корне Claude-Data. Файл (и его резервные копии
+# *.bak-*) удаляется, только если в нём одна запись mcpServers и в ней нет серверов, кроме этой программы;
+# файл с другими серверами или другими ключами, нечитаемый файл и копии с чужими записями не трогаются.
+# Вызывается в шаге 3, после всех проверок и отказов, когда установщик уже пишет на диск.
+function Test-OnlyOurServer([string]$Path, [string]$ServerName) {
     try {
-        $j = Get-Content $stray -Raw -Encoding UTF8 | ConvertFrom-Json
+        $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
         $keys = @($j.PSObject.Properties.Name)
-        if ($keys.Count -eq 1 -and $keys[0] -eq "mcpServers") { Remove-Item $stray -Force; Remove-Item "$stray.bak-*" -Force -ErrorAction SilentlyContinue }
-    } catch { }
+        if ($keys.Count -ne 1 -or $keys[0] -ne "mcpServers") { return $false }
+        $servers = @(); if ($j.mcpServers) { $servers = @($j.mcpServers.PSObject.Properties | ForEach-Object { $_.Name }) }
+        return (@($servers | Where-Object { $_ -ne $ServerName }).Count -eq 0)
+    } catch { return $false }
+}
+function Remove-StrayClaudeConfig([string]$Stray, [string]$ServerName) {
+    if (-not (Test-Path -LiteralPath $Stray -PathType Leaf)) { return }
+    if (-not (Test-OnlyOurServer $Stray $ServerName)) { return }
+    Remove-Item -LiteralPath $Stray -Force
+    $folder = Split-Path $Stray -Parent
+    foreach ($copy in @(Get-ChildItem -LiteralPath $folder -File -Filter ((Split-Path $Stray -Leaf) + ".bak-*") -ErrorAction SilentlyContinue)) {
+        if (Test-OnlyOurServer $copy.FullName $ServerName) { Remove-Item -LiteralPath $copy.FullName -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Edit-ClaudeConfig($path, [scriptblock]$change) {
@@ -998,6 +1015,7 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 
 Step "3/11" "Папка программы, права доступа и частный Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion)"
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
+if (-not $AcceptanceCopyOnly) { Remove-StrayClaudeConfig (Join-Path $env:LOCALAPPDATA "Claude-Data\claude_desktop_config.json") $Name }
 if (-not $insideProfile) {
     # вне профиля Windows по умолчанию дала бы право изменения всем пользователям — закрываем
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value

@@ -157,6 +157,20 @@ class InstallerOrderTests(unittest.TestCase):
         fail = self.text[self.at('function Fail'):self.at('function Check')]
         self.assertIn('exit 1', fail)
 
+    def test_stray_claude_config_is_removed_only_after_the_refusals_and_only_for_our_entry(self):
+        """T303-110: файл настроек в корне Claude-Data трогается не раньше шага 3, то есть после отказа чужой .venv."""
+        install = self.text[self.at('# ================================ УСТАНОВКА'):]
+        call = "Remove-StrayClaudeConfig (Join-Path $env:LOCALAPPDATA"
+        self.assertEqual(self.text.count(call), 1)
+        self.assertEqual(self.text.count("Claude-Data\\claude_desktop_config.json"), 1)     # только этот вызов
+        self.assertGreater(self.text.index(call), self.text.index("$venvState = Get-InstallEnvironment $Target $RuntimeSpec"))
+        self.assertGreater(self.text.index(call), self.at('Step "3/11"'))
+        self.assertLess(self.text.index(call), self.at('Step "4/11"'))
+        self.assertIn("if (-not $AcceptanceCopyOnly) { " + call, self.text)
+        self.assertNotIn("Remove-Item $stray", self.text)
+        self.assertNotIn("Remove-Item \"$stray.bak-*\"", self.text)
+        self.assertGreater(install.index("Step \"3/11\""), install.index("Get-InstallEnvironment"))
+
     def test_runtime_is_ready_before_copying_and_venv_is_ready_before_pip(self):
         build = self.at('Initialize-PrivateRuntime $runtimeDir $runtimeDownloads $RuntimeSpec', self.at('Step "3/11"'))
         copy = self.at('Step "4/11"', build)

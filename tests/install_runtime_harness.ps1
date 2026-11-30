@@ -17,7 +17,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens,
 Check "installer parses" (-not $errs)
 $wanted = @("WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
-            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv")
+            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv", "Test-OnlyOurServer",
+            "Remove-StrayClaudeConfig")
 $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
@@ -215,6 +216,46 @@ if (Test-Path "$venv\pyvenv.cfg") {
 $dl2 = Join-Path $base "dl2"; $foreign = Join-Path $dl2 ("sqlite-" + $spec.SqliteVersion + "-unpacked"); New-Item -ItemType Directory $foreign -Force | Out-Null; Set-Content (Join-Path $foreign "mine.txt") "keep"
 $built2 = $true; try { Build-PrivateRuntime (Join-Path $base "rt2.new") $dl2 $spec } catch { $built2 = $false }
 Check "build: a folder that was already in the download cache is left alone, ours is removed" ($built2 -and (Test-Path (Join-Path $foreign "mine.txt")) -and @(Get-ChildItem $dl2 -Directory -Filter "sqlite-*-unpacked-*").Count -eq 0)
+
+# T303-111: готовый файл с ожидаемым именем и другим хэшем не заменяется и не удаляется (откуда он, неизвестно)
+$dl3 = Join-Path $base "dl3"; New-Item -ItemType Directory $dl3 | Out-Null
+$mine = Join-Path $dl3 "python.$($spec.PythonVersion).nupkg"; [IO.File]::WriteAllBytes($mine, [byte[]](9, 8, 7))
+$mineHash = (Get-FileHash $mine -Algorithm SHA512).Hash
+$why = ""; try { Get-VerifiedFile $spec.PythonUrl $mine "SHA512" $spec.PythonSha512 } catch { $why = $_.Exception.Message }
+Check "cache: an existing file with another hash is refused with a Russian message" ($why -match "не заменяет" -and $why -match [regex]::Escape($mine))
+Check "cache: that file stays untouched, no temporary download" ((Get-FileHash $mine -Algorithm SHA512).Hash -eq $mineHash -and -not (Get-ChildItem $dl3 -Filter "*.part-*"))
+$built3 = $true; try { Build-PrivateRuntime (Join-Path $base "rt3.new") $dl3 $spec } catch { $built3 = $false }
+Check "cache: the runtime build refuses and leaves the foreign file and no half-built folder" (-not $built3 -and (Get-FileHash $mine -Algorithm SHA512).Hash -eq $mineHash -and -not (Test-Path (Join-Path $base "rt3.new")))
+$existingDest = Join-Path $dl3 "taken.bin"; [IO.File]::WriteAllBytes($existingDest, [byte[]](1, 2))
+Check "cache: the downloader itself never overwrites an existing file" ((Throws { Get-WebFile $uri $existingDest }) -and (Get-Item $existingDest).Length -eq 2 -and -not (Get-ChildItem $dl3 -Filter "taken.bin.part-*"))
+
+# T303-110: прежний «лишний» файл настроек убирается только с записью этой программы; чужие серверы и ключи, нечитаемые файлы
+# и копии с чужими записями остаются. Вызывается настоящая функция из install.ps1.
+function New-StrayCase([string]$Folder, [string]$Main, [hashtable]$Copies) {
+    New-Item -ItemType Directory $Folder -Force | Out-Null
+    $f = Join-Path $Folder "claude_desktop_config.json"
+    [IO.File]::WriteAllText($f, $Main)
+    foreach ($k in $Copies.Keys) { [IO.File]::WriteAllText("$f.bak-$k", $Copies[$k]) }
+    return $f
+}
+$ours = '{"mcpServers":{"rus-transcriber":{"command":"x"}}}'
+$other = '{"mcpServers":{"rus-transcriber":{"command":"x"},"notes":{"command":"y"}}}'
+$f1 = New-StrayCase (Join-Path $base "stray1") $ours @{ a = $ours; b = $other; c = "не JSON"; d = '{"mcpServers":{}}' }
+Remove-StrayClaudeConfig $f1 "rus-transcriber"
+Check "stray: a file with only this program's entry is removed" (-not (Test-Path $f1))
+Check "stray: its copies with only this program's entry (or none) are removed" (-not (Test-Path "$f1.bak-a") -and -not (Test-Path "$f1.bak-d"))
+Check "stray: copies with other servers or unreadable ones stay" ((Test-Path "$f1.bak-b") -and (Test-Path "$f1.bak-c"))
+$f2 = New-StrayCase (Join-Path $base "stray2") $other @{ a = $ours }
+Remove-StrayClaudeConfig $f2 "rus-transcriber"
+Check "stray: a file with another server stays with its copies" ((Test-Path $f2) -and (Test-Path "$f2.bak-a") -and ([IO.File]::ReadAllText($f2) -eq $other))
+$f3 = New-StrayCase (Join-Path $base "stray3") '{"mcpServers":{"rus-transcriber":{"command":"x"}},"theme":"dark"}' @{ a = $ours }
+Remove-StrayClaudeConfig $f3 "rus-transcriber"
+Check "stray: a file with another top-level key stays with its copies" ((Test-Path $f3) -and (Test-Path "$f3.bak-a"))
+$f4 = New-StrayCase (Join-Path $base "stray4") "{ сломанный" @{ a = $ours }
+Remove-StrayClaudeConfig $f4 "rus-transcriber"
+Check "stray: an unreadable file stays with its copies" ((Test-Path $f4) -and (Test-Path "$f4.bak-a"))
+Remove-StrayClaudeConfig (Join-Path $base "stray-none\claude_desktop_config.json") "rus-transcriber"
+Check "stray: no file, nothing happens" $true
 
 $results | Format-Table -AutoSize | Out-String -Width 200
 if ($global:Diag) { $global:Diag }
