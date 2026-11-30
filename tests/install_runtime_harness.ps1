@@ -204,7 +204,7 @@ if (Test-Path "$venv\pyvenv.cfg") {
         Initialize-PrivateVenv $venv (Join-Path $base "unused\python.exe") $state
         Check "update: keeps existing .venv and its packages" (([IO.File]::ReadAllText("$venv\pyvenv.cfg") -eq $cfg) -and
             (Get-Content "$venv\Lib\site-packages\existing.txt") -eq "keep")
-    } catch { Check "update: $($_.Exception.Message)" $false }
+    } catch { Check "update: must not try to create the existing .venv" $false }
     # Несовпадение версии штатно останавливает следующий запуск до замены runtime, кода и пакетов.
     Check "update: wrong SQLite refused, existing environment and DLL kept" ((Throws {
         Get-InstallEnvironment $program (Copy-Spec $spec @{ SqliteVersion = "0.0.1" })
