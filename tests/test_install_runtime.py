@@ -238,6 +238,31 @@ class InstallerOrderTests(unittest.TestCase):
         self.assertTrue(msg.index("1)") < msg.index("2)") < msg.index("$rtHint"))
         self.assertIn("$codeBak", msg)
 
+    def test_manual_rollback_never_tells_to_delete_files_outside_the_copy(self):
+        msg = self.text[self.at("Вернуться назад вручную"):self.at("Вернуться назад вручную") + 900]
+        msg = msg[:msg.index("-ForegroundColor")]
+        self.assertIn("не удаляйте", msg)
+        for bad in ("удалите файлы", "удалить файлы", "новой версии, которых"):
+            self.assertNotIn(bad, msg, bad)
+        # то же в документах: удаляются только .venv и runtime, а не «лишние» файлы кода
+        for doc in ("docs/guide-install.md", "docs/development-and-installation.md"):
+            text = (ROOT / doc).read_text(encoding="utf-8")
+            self.assertNotIn("удалить файлы новой версии", text, doc)
+            self.assertNotIn("которых в копии нет — их можно удалить", text, doc)
+
+    def test_build_info_is_always_in_the_copy_and_in_the_return(self):
+        always = self.text[self.at("$CodeBackupAlways = @("):][:60]
+        self.assertIn('"build-info.json"', always)
+        backup = self.text[self.at("function Backup-ProgramCode"):self.at("function Restore-ProgramCode")]
+        restore = self.text[self.at("function Restore-ProgramCode"):self.at("function Get-ProgramBackupSummary")]
+        self.assertIn("$CodeBackupAlways -contains $f.Name", backup)
+        self.assertIn("$NewRootFiles = @($NewRootFiles) + $CodeBackupAlways", restore)
+
+    def test_partial_copy_that_cannot_be_removed_is_reported_as_left_in_place(self):
+        block = self.text[self.at("function Backup-ProgramCode"):self.at("function Restore-ProgramCode")]
+        self.assertIn("Неполная копия осталась", block)
+        self.assertLess(block.index("$removed = $false"), block.index("Неполная копия осталась"))
+
     def test_fail_returns_the_old_state_before_exit(self):
         fail = self.text[self.at("function Fail($msg)"):self.at("function Check($what)")]
         self.assertLess(fail.index("Invoke-Rollbacks"), fail.index("exit 1"))

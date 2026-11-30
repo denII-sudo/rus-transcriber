@@ -524,6 +524,9 @@ function Test-ProgramRuns([string]$Program) {
 }
 $CodeBackupDirs = @("tools", "tests", "examples", "docs")
 $CodeBackupExt = @(".py", ".html", ".tsv", ".ps1")
+# Файлы корня, которые пишет сам установщик (после копирования) и которых нет в списке поставки: в копии и при возврате всегда
+# (иначе после сбоя откат вернул бы прежний код с новым build-info.json); если прежнего не было, новый при откате удаляется.
+$CodeBackupAlways = @("build-info.json")
 # SHA-256 файла (.NET: Get-FileHash в Windows PowerShell 5.1 зависит от автозагрузки модулей).
 function Get-Sha256Hex([string]$Path) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -548,9 +551,10 @@ function Get-CodeTree([string]$Root) {
     }
     return @{ files = $files.ToArray(); links = $links.ToArray() }
 }
-# Копия прежнего кода программы в $BackupDir: файлы корня с расширениями .py .html .tsv .ps1 (включая ваши) и файлы корня из
-# списка поставки $KnownRoot (README, build-info.json: без них откат оставил бы описание новой версии), все файлы папок tools,
-# tests, examples, docs. Записи пользователя (аудио, стенограммы) не копируются. До копирования: ссылки на любом уровне — отказ,
+# Копия прежнего кода программы в $BackupDir: файлы корня с расширениями .py .html .tsv .ps1 (включая ваши), файлы корня из
+# списка поставки $KnownRoot (README и др.), build-info.json (всегда, см. $CodeBackupAlways) и всё содержимое папок tools,
+# tests, examples, docs (пользовательских записей там быть не должно; если есть — они тоже копируются). Прочие файлы корня
+# (аудио, стенограммы, ваши .md и .json) не копируются. До копирования: ссылки на любом уровне — отказ,
 # место ≥ размер + запас $Reserve. После копирования копия сверяется с источником (число файлов, размер каждого); при любой
 # ошибке или расхождении копия удаляется и бросается исключение — программа к этому моменту не изменена.
 function Backup-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$KnownRoot = @(), [long]$Reserve = 67108864) {
@@ -558,7 +562,7 @@ function Backup-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$Kno
     $Program = $Program.TrimEnd("\")
     $items = New-Object System.Collections.ArrayList
     foreach ($f in @((New-Object IO.DirectoryInfo $Program).GetFiles())) {
-        if (-not (($CodeBackupExt -contains $f.Extension.ToLowerInvariant()) -or ($KnownRoot -contains $f.Name))) { continue }
+        if (-not (($CodeBackupExt -contains $f.Extension.ToLowerInvariant()) -or ($KnownRoot -contains $f.Name) -or ($CodeBackupAlways -contains $f.Name))) { continue }
         if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$($f.FullName) — ссылка (junction/symlink)." }
         [void]$items.Add(@{ src = $f.FullName; rel = $f.Name; size = $f.Length })
     }
@@ -595,8 +599,10 @@ function Backup-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$Kno
         }
     } catch {
         $why = $_.Exception.Message
-        try { Remove-DirNoFollow $BackupDir } catch { $why += " (неполную копию $BackupDir удалить не удалось)" }
-        throw "$why. Копия удалена, программа не изменена."
+        $removed = $true
+        try { Remove-DirNoFollow $BackupDir } catch { $removed = $false }
+        if ($removed) { throw "$why. Копия удалена, программа не изменена." }
+        throw "$why. Неполная копия осталась: $BackupDir, удалите вручную; ничего не изменено."
     }
 }
 # Возвращает код из копии и сверяет результат: файлы новой версии (из $NewRootFiles и в папках tools, tests, examples, docs),
@@ -604,6 +610,7 @@ function Backup-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$Kno
 # и SHA-256. Любая ошибка или расхождение — исключение (откат не удался); «возвращено» пишется только после успешной сверки.
 function Restore-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$NewRootFiles) {
     $Program = $Program.TrimEnd("\"); $BackupDir = $BackupDir.TrimEnd("\")
+    $NewRootFiles = @($NewRootFiles) + $CodeBackupAlways
     $bk = Get-CodeTree $BackupDir
     if (-not $bk.files.Count) { throw "Копия $BackupDir пуста или не читается." }
     $want = @{}
@@ -1232,10 +1239,10 @@ if ($AcceptanceCopyOnly) {
     Write-Host "  режим приёмки: частный Python пропущен"
 } else {
     Write-Host "  runtime: $runtimeDir (NuGet python $($RuntimeSpec.PythonVersion), sqlite3.dll $($RuntimeSpec.SqliteVersion) с sqlite.org)"
-    # ссылка (junction/symlink) вместо runtime, runtime.new или .venv — отказ до любых изменений при любом состоянии runtime:
+    # ссылка (junction/symlink) вместо runtime, runtime.new или .venv — отказ до замены кода и окружения при любом состоянии runtime:
     # пакеты и замена шли бы сквозь ссылку в чужую папку
     foreach ($p in @($runtimeDir, "$runtimeDir.new", (Join-Path $Target ".venv"))) {
-        if (Test-IsLink $p) { Fail "$p — ссылка (junction/symlink): заменять её и ставить через неё пакеты установщик не будет. Ничего не изменено." }
+        if (Test-IsLink $p) { Fail "$p — ссылка (junction/symlink): заменять её и ставить через неё пакеты установщик не будет. Код и окружение не заменены." }
     }
     $script:ProgramDir = $Target
     if (Test-RuntimeOk $runtimeDir $RuntimeSpec) {
@@ -1792,7 +1799,7 @@ if ($venvBak) {
     Write-Host "  Установщик её не удаляет: удалите папку сами, когда убедитесь, что всё работает (она занимает около 1–2 ГБ)."
     $rtHint = ""
     if ($runtimeBak) { $rtHint = "; 3) удалите $runtimeDir и переименуйте $runtimeBak в runtime" }
-    Write-Host "  Вернуться назад вручную (приложение ИИ-агента закрыто; порядок как у автоматического отката): 1) удалите $Target\.venv и переименуйте резерв $venvBak в .venv; 2) скопируйте содержимое $codeBak поверх папки программы и удалите файлы новой версии, которых нет в копии (или запустите install.ps1 прежней версии из клона)$rtHint." -ForegroundColor DarkGray
+    Write-Host "  Вернуться назад вручную (приложение ИИ-агента закрыто; порядок как у автоматического отката): 1) удалите $Target\.venv и переименуйте резерв $venvBak в .venv; 2) скопируйте содержимое $codeBak поверх папки программы (только то, что есть в копии; файлы, которых в копии нет, не удаляйте — среди них могут быть ваши)$rtHint." -ForegroundColor DarkGray
 }
 $pbSummary = Get-ProgramBackupSummary (Join-Path $Target "cache\program-backup")
 if ($pbSummary.count) {

@@ -24,7 +24,7 @@ $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.Functi
 Check "helpers found" ($defs.Count -eq $wanted.Count)
 $script:Rollbacks = New-Object System.Collections.ArrayList
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
-foreach ($v in @('$CodeBackupDirs', '$CodeBackupExt')) {
+foreach ($v in @('$CodeBackupDirs', '$CodeBackupExt', '$CodeBackupAlways')) {
     $st = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq $v }, $true))
     Check "install.ps1 sets $v" ($st.Count -eq 1)
     if ($st.Count -eq 1) { Set-Variable -Name $v.TrimStart('$') -Value (Invoke-Expression $st[0].Right.Extent.Text) }
@@ -243,6 +243,40 @@ Set-Content "$pc\user_notes.txt" "user file made later"
 Restore-ProgramCode $pc $cb @("server.py", "newmod.py", "README.md", "build-info.json")
 Check "code restore: old files back (also README), files added by the new version removed" ((Get-Content "$pc\server.py") -eq "old server" -and (Get-Content "$pc\README.md") -eq "old readme" -and (Get-Content "$pc\docs\g.md") -eq "old guide" -and -not (Test-Path "$pc\newmod.py") -and -not (Test-Path "$pc\tools\newtool.py") -and -not (Test-Path "$pc\examples\x.txt") -and (Get-Content "$pc\tools\a.py") -eq "old tool")
 Check "code restore: user audio and a file outside the lists stay" ((Test-Path "$pc\my-recording.mp3") -and (Test-Path "$pc\user_notes.txt") -and (Test-Path "$pc\other.md"))
+
+# build-info.json пишет сам установщик после копирования файлов и в списке поставки (buildinfo.py --list-root) его нет:
+# копия и возврат должны покрывать его сами. Здесь — настоящий список от buildinfo.py, а не явно переданный
+$repoRoot = Split-Path -Parent (Resolve-Path -LiteralPath $Script).Path
+$rf = @(& $pyReal -B (Join-Path $repoRoot "buildinfo.py") --source $repoRoot --target $pc --list-root | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+Check "real list: buildinfo.py gives the program files and not build-info.json" ($rf.Count -gt 3 -and ($rf -contains "README.md") -and ($rf -notcontains "build-info.json"))
+$bj = Join-Path $base "prog-manifest"; New-CodeTree $bj; Set-Content "$bj\build-info.json" '{"old": true}'
+$bjb = Join-Path $base "code-backup-manifest"
+Backup-ProgramCode $bj $bjb $rf
+Check "manifest: with the real list the copy has the previous build-info.json" ((Test-Path "$bjb\build-info.json") -and ((Get-Content "$bjb\build-info.json" -Raw).Trim() -eq '{"old": true}'))
+Set-Content "$bj\build-info.json" '{"new": true}'; Set-Content "$bj\server.py" "NEW server"
+$script:Rollbacks.Clear(); $script:ProgramDir = $null
+Add-Rollback "код программы" $bj $bjb "code" $rf
+$bjOut = (Invoke-Rollbacks 6>&1 | Out-String)
+Check "manifest: a failure after the new build-info.json was written brings the previous one back with the code" (((Get-Content "$bj\build-info.json" -Raw).Trim() -eq '{"old": true}') -and ((Get-Content "$bj\server.py") -eq "old server") -and $bjOut -notmatch "ОТКАТ НЕ ПОДТВЕРЖДЁН")
+$bn = Join-Path $base "prog-nomanifest"; New-CodeTree $bn; Remove-Item "$bn\build-info.json"
+$bnb = Join-Path $base "code-backup-nomanifest"
+Backup-ProgramCode $bn $bnb $rf
+Set-Content "$bn\build-info.json" '{"new": true}'
+Restore-ProgramCode $bn $bnb $rf
+Check "manifest: if the previous installation had none, the new one is removed on rollback" (-not (Test-Path "$bn\build-info.json"))
+Set-Content "$bj\build-info.json" '{"new": true}'
+$msgM = ""; try { Restore-ProgramCode $bj $bjb @("server.py") } catch { $msgM = $_.Exception.Message }
+Check "manifest: the comparison after the return covers it (restored and equal, no error)" ($msgM -eq "" -and ((Get-Content "$bj\build-info.json" -Raw).Trim() -eq '{"old": true}'))
+
+# неполную копию удалить не удалось — сообщение это говорит, а не «Копия удалена»
+$sk = Join-Path $base "prog-stuck"; New-CodeTree $sk
+$skb = Join-Path $base "code-backup-stuck"
+function Remove-DirNoFollow { throw "blocked" }
+$script:CorruptCopy = "code-backup-stuck"
+$msgS = ""; try { Backup-ProgramCode $sk $skb @() } catch { $msgS = $_.Exception.Message }
+$script:CorruptCopy = ""
+foreach ($d in ($defs | Where-Object { $_.Name -eq "Remove-DirNoFollow" })) { . ([scriptblock]::Create($d.Extent.Text)) }
+Check "code backup: if the partial copy cannot be removed the message says where it stayed and does not say it was removed" ($msgS -match "Неполная копия осталась" -and $msgS -match [regex]::Escape($skb) -and $msgS -notmatch "Копия удалена" -and (Test-Path $skb))
 
 # ссылка на любом уровне внутри docs — отказ до копирования, копия не создаётся, программа не тронута
 $lc = Join-Path $base "prog-linkcode"; New-CodeTree $lc
