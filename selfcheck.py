@@ -322,15 +322,14 @@ def run_runtime():
         out["sqlite_dll_sha256"] = None
     if tuple(sys.version_info[:2]) != RUNTIME_PYTHON_MINOR:
         out["warnings"].append(
-            f"Python {out['python']}: программа рассчитана на Python {out['expected']['python']}; "
-            "запустите установщик (install.ps1), он поставит частный Python 3.13 в папку программы.")
+            f"Python {out['python']}: программа рассчитана на Python {out['expected']['python']} из частного runtime.")
     if version != RUNTIME_SQLITE:
         out["warnings"].append(
-            f"SQLite {version}: программа рассчитана на {RUNTIME_SQLITE} из частного runtime; "
-            "запустите установщик (install.ps1).")
+            f"SQLite {version}: программа рассчитана на {RUNTIME_SQLITE} из частного runtime.")
     if not out["private_runtime"] and (HERE / ".venv").exists():
         out["warnings"].append(
-            "окружение .venv построено не на частном Python программы (папка runtime): запустите установщик (install.ps1).")
+            "окружение .venv построено не на частном Python программы (папка runtime); "
+            "для разового перехода обратитесь к владельцу проекта.")
     return out
 
 

@@ -38,7 +38,7 @@ class RunRuntimeTests(unittest.TestCase):
         r = self.run_runtime(minor=(REAL_MINOR[0], REAL_MINOR[1] + 1))
         self.assertEqual(len(r["warnings"]), 1)
         self.assertIn("Python", r["warnings"][0])
-        self.assertIn("install.ps1", r["warnings"][0])
+        self.assertIn("частного runtime", r["warnings"][0])
 
     def test_other_sqlite_warns(self):
         r = self.run_runtime(sqlite_version="0.0.1")
@@ -55,7 +55,7 @@ class RunRuntimeTests(unittest.TestCase):
         outside = self.run_runtime()
         self.assertFalse(outside["private_runtime"])
         self.assertEqual(len(outside["warnings"]), 1)           # .venv есть, а Python не из runtime
-        self.assertIn("runtime", outside["warnings"][0])
+        self.assertIn("для разового перехода обратитесь к владельцу проекта", outside["warnings"][0])
 
     def test_clone_without_venv_does_not_warn_about_runtime(self):
         self.assertFalse(self.run_runtime()["private_runtime"])

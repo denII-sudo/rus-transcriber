@@ -62,12 +62,21 @@ Check "B refuses while running (code 1)" ($r.code -eq 1)
 Check "B program intact" (Test-Path "$($s.t)/server.py")
 Check "B data intact" (Test-Path "$($s.dd)/groups/g/voices.json")
 
-# C: полное удаление
-$s = New-Sandbox "c"; $r = Run $s @("-Yes", "-RemoveData", "-RemoveConfigBackups")
+# C: полное удаление с пользовательскими файлами внутри runtime и прежних резервов
+$s = New-Sandbox "c"
+New-Item -ItemType Directory "$($s.t)/cache/program-backup", "$($s.t)/cache/pip-freeze" | Out-Null
+Set-Content "$($s.t)/runtime/Lib/user.transcript.json" "{}"
+Set-Content "$($s.t)/runtime.bak-1/Lib/old.sqlite3" "db"
+Set-Content "$($s.t)/cache/program-backup/private.txt" "keep"
+Set-Content "$($s.t)/cache/pip-freeze/before.txt" "keep"
+$r = Run $s @("-Yes", "-RemoveData", "-RemoveConfigBackups")
 Check "C exit 0" ($r.code -eq 0)
 Check "C program code removed" (-not (Test-Path "$($s.t)/server.py") -and -not (Test-Path "$($s.t)/tests"))
-Check "C venv and cache removed (incl. package wav)" (-not (Test-Path "$($s.t)/.venv") -and -not (Test-Path "$($s.t)/cache"))
-Check "C private runtime and the backups of runtime and .venv removed (incl. package wav)" (-not (Test-Path "$($s.t)/runtime") -and -not (Test-Path "$($s.t)/runtime.bak-1") -and -not (Test-Path "$($s.t)/runtime.new") -and -not (Test-Path "$($s.t)/.venv.bak-1") -and -not (Test-Path "$($s.t)/.venv.failed-1"))
+Check "C venv and model cache removed (incl. package wav)" (-not (Test-Path "$($s.t)/.venv") -and -not (Test-Path "$($s.t)/cache/hf"))
+Check "C private runtime and old runtime/venv backups kept" ((Test-Path "$($s.t)/runtime/Lib/user.transcript.json") -and
+    (Test-Path "$($s.t)/runtime.bak-1/Lib/old.sqlite3") -and (Test-Path "$($s.t)/runtime.new/Lib/sample.wav") -and
+    (Test-Path "$($s.t)/.venv.bak-1/lib/sample.wav") -and (Test-Path "$($s.t)/.venv.failed-1/lib/sample.wav"))
+Check "C old backups in cache kept" ((Test-Path "$($s.t)/cache/program-backup/private.txt") -and (Test-Path "$($s.t)/cache/pip-freeze/before.txt"))
 Check "C user audio in program kept" (Test-Path "$($s.t)/my-recording.mp3")
 Check "C transcript in program kept" (Test-Path "$($s.t)/my-recording.transcript.json")
 Check "C sidecar folder kept" (Test-Path "$($s.t)/meeting.rus-transcriber/meeting.md")

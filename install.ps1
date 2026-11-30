@@ -14,13 +14,12 @@
 
   Python: программа работает только на Python 3.13 с SQLite 3.54.1. Установщик сам кладёт их в
   <папка программы>\runtime (NuGet-пакет python и sqlite3.dll с sqlite.org, хэши закреплены в $RuntimeSpec);
-  системный Python не нужен и не меняется. Если .venv построена на другом Python, она уходит в резерв
-  .venv.bak-<метка> (переименованием, установщик её не удаляет), строится новая с теми же версиями пакетов,
-  а при ошибке до шага 8 прежнее состояние возвращается само.
+  системный Python не нужен и не меняется. Если .venv построена на другом Python, установщик отказывает
+  до любых изменений: её переход выполняется отдельно.
 
   Обновление уже стоящей программы — тот же запуск из папки новой версии. Перед изменениями
   установщик показывает версии и коммит источника, проверяет, что программа не занята, и
-  сохраняет список пакетов (cache\pip-freeze) для отката; в конце запускает самопроверку.
+  обновляет библиотеки в существующей .venv на частном Python; в конце запускает самопроверку.
       -KeepSavedToken        не спрашивать токен Hugging Face: оставить сохранённый в настройках
                              (без терминала вопрос не задаётся и так)
       -AllowRunningServer    обновлять, пока работает только сервер программы (его запустило
@@ -64,7 +63,7 @@
       база state.sqlite3 не удаляются никогда.
       Без вопросов (для ИИ-агента): -Yes и -RemoveData или -KeepData, по желанию -RemoveConfigBackups
 
-Повторный запуск безопасен: обновляет программу, не трогая данные пользователя (папка данных: профили, словари, config.json с результатом теста скорости). Шаг «База записей» создаёт пустую базу state.sqlite3, если её нет, существующую только проверяет и выбирает хранение записей в ней.
+При обновлении установщик не меняет папку данных, базу записей и сохранённый токен. База новой установки подготавливается отдельно командой rt.py db-init.
 #>
 param(
     [string]$Target = "",
@@ -91,14 +90,8 @@ Remove-TypeData System.Array -ErrorAction SilentlyContinue
 $Source = $PSScriptRoot
 $Name = "rus-transcriber"
 
-# Отложенные откаты (замена runtime и .venv): при любой ошибке установки Fail возвращает прежнее состояние.
-$script:Rollbacks = New-Object System.Collections.ArrayList
 function Fail($msg) {
     Write-Host $msg -ForegroundColor Red
-    if ($script:Rollbacks.Count) {
-        Write-Host "Возвращаю прежнее состояние..." -ForegroundColor Yellow
-        foreach ($d in @(Invoke-Rollbacks)) { Write-Host "  возвращено: $d" -ForegroundColor Yellow }
-    }
     exit 1
 }
 function Check($what) { if ($LASTEXITCODE -ne 0) { Fail "Ошибка на шаге: $what (код $LASTEXITCODE)" } }
@@ -269,30 +262,6 @@ function Sync-NameCase([string]$FromDir, [string]$ToDir, [string[]]$Only = @()) 
         if ($s.PSIsContainer -and -not ($s.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Sync-NameCase $s.FullName (Join-Path $ToDir $name) }
     }
 }
-# Разница двух списков pip freeze: какие пакеты добавлены, удалены или сменили версию.
-function Compare-PipFreeze([string[]]$before, [string[]]$after) {
-    function ToMap($lines) {
-        $m = @{}
-        foreach ($l in @($lines)) {
-            $l = ([string]$l).Trim()
-            if (-not $l -or $l.StartsWith("#")) { continue }
-            $n = ($l -split '(==| @ )', 2)[0].Trim().ToLowerInvariant().Replace("_", "-")
-            $m[$n] = $l
-        }
-        return $m
-    }
-    $b = ToMap $before; $a = ToMap $after; $changes = @()
-    foreach ($k in (@($b.Keys) + @($a.Keys) | Sort-Object -Unique)) {
-        if (-not $a.ContainsKey($k)) { $changes += "удалён: $($b[$k])" }
-        elseif (-not $b.ContainsKey($k)) { $changes += "добавлен: $($a[$k])" }
-        elseif ($a[$k] -ne $b[$k]) { $changes += "изменён: $($b[$k]) -> $($a[$k])" }
-    }
-    return ,$changes
-}
-
-# Добавляет в PATH текущего окна пути, появившиеся после установки winget-пакетов
-# (реестр Machine/User и папка ссылок на portable-пакеты). Позволяет не требовать
-# перезапуска PowerShell посреди установки.
 function Update-SessionPath {
     $current = $env:PATH
     $existing = @($current -split ";" | Where-Object { $_ })
@@ -333,16 +302,16 @@ function Test-FileHash([string]$Path, [string]$Algorithm, [string]$Expected) {
 }
 # Скачивание во временный файл рядом и переименование: обрыв не оставляет похожего на целый файла.
 function Get-WebFile([string]$Url, [string]$Dest) {
-    $part = "$Dest.part"
-    Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+    $part = "$Dest.part-" + [guid]::NewGuid().ToString("N")
     $wc = New-Object Net.WebClient
-    try { $wc.DownloadFile($Url, $part); Move-Item -LiteralPath $part -Destination $Dest -Force }
+    try { $wc.DownloadFile($Url, $part); Move-Item -LiteralPath $part -Destination $Dest -Force -ErrorAction Stop }
     catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw }
     finally { $wc.Dispose() }
 }
 # Файл с проверкой хэша: уже лежащий с верным хэшем не скачивается заново; чужой по хэшу не остаётся лежать.
 function Get-VerifiedFile([string]$Url, [string]$Dest, [string]$Algorithm, [string]$Expected) {
-    New-Item -ItemType Directory -Path (Split-Path $Dest -Parent) -Force | Out-Null
+    Assert-NoInstallLinks $Dest
+    New-Item -ItemType Directory -Path (Split-Path $Dest -Parent) -Force -ErrorAction Stop | Out-Null
     if (Test-FileHash $Dest $Algorithm $Expected) { return }
     Get-WebFile $Url $Dest
     if (-not (Test-FileHash $Dest $Algorithm $Expected)) {
@@ -386,18 +355,18 @@ function Get-RuntimeFacts([string]$PyExe) {
              "b=ctypes.create_unicode_buffer(1024); n=(k.GetModuleFileNameW(h,b,1024) if h else 0); " +
              "mine=os.path.normcase(os.path.realpath(os.path.join(sys.base_prefix,'DLLs','sqlite3.dll'))); " +
              "print(json.dumps({'python':'%d.%d.%d'%sys.version_info[:3],'bits':struct.calcsize('P')*8,'sqlite':sqlite3.sqlite_version," +
-             "'dll_ok':bool(n) and os.path.normcase(os.path.realpath(b.value))==mine}))")
+             "'base':os.path.realpath(sys.base_prefix),'dll_ok':bool(n) and os.path.normcase(os.path.realpath(b.value))==mine}))")
     try {
-        $out = & $PyExe -I -c $code 2>$null
+        $out = & $PyExe -I -B -S -c $code 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
         return (([string]($out | Select-Object -Last 1)) | ConvertFrom-Json)
     } catch { return $null }
 }
 # $true — в $RuntimeDir стоит ровно закреплённый Python с закреплённой sqlite3.dll, и Python загружает именно её.
-function Test-RuntimeOk([string]$RuntimeDir, $Spec) {
-    $facts = Get-RuntimeFacts (Join-Path $RuntimeDir "python.exe")
+function Test-RuntimeOk([string]$RuntimeDir, $Spec, [string]$PyExe = (Join-Path $RuntimeDir "python.exe")) {
+    $facts = Get-RuntimeFacts $PyExe
     if (-not $facts) { return $false }
-    return ($facts.python -eq $Spec.PythonVersion -and [int]$facts.bits -eq 64 -and $facts.sqlite -eq $Spec.SqliteVersion -and
+    return ($facts.base -ieq $RuntimeDir -and $facts.python -eq $Spec.PythonVersion -and [int]$facts.bits -eq 64 -and $facts.sqlite -eq $Spec.SqliteVersion -and
             [bool]$facts.dll_ok -and (Test-FileHash (Join-Path $RuntimeDir "DLLs\sqlite3.dll") "SHA256" $Spec.SqliteDllSha256))
 }
 function Remove-DirNoFollow([string]$Path) {
@@ -407,10 +376,13 @@ function Remove-DirNoFollow([string]$Path) {
 # Собирает и проверяет runtime в новой папке $NewDir (её не должно быть); при любой ошибке убирает её и бросает исключение.
 # Ничего вне $NewDir и $DownloadDir не меняет.
 function Build-PrivateRuntime([string]$NewDir, [string]$DownloadDir, $Spec) {
+    Assert-NoInstallLinks $NewDir
+    Assert-NoInstallLinks $DownloadDir
     if (Test-Path -LiteralPath $NewDir) { throw "Папка $NewDir уже есть (остаток прежнего запуска): удалите её и повторите." }
     $nupkg = Join-Path $DownloadDir ("python." + $Spec.PythonVersion + ".nupkg")
     $sqlZip = Join-Path $DownloadDir ([IO.Path]::GetFileName(([Uri]$Spec.SqliteUrl).AbsolutePath))
     $sqlTmp = Join-Path $DownloadDir ("sqlite-" + $Spec.SqliteVersion + "-unpacked-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $NewDir -ErrorAction Stop | Out-Null
     try {
         Get-VerifiedFile $Spec.PythonUrl $nupkg "SHA512" $Spec.PythonSha512
         Get-VerifiedFile $Spec.SqliteUrl $sqlZip "SHA256" $Spec.SqliteZipSha256
@@ -421,7 +393,7 @@ function Build-PrivateRuntime([string]$NewDir, [string]$DownloadDir, $Spec) {
             throw "В пакете Python нет tools\python.exe или tools\DLLs\sqlite3.dll."
         }
         # SHA3-256 архива SQLite (хэш со страницы загрузок sqlite.org) считает только что проверенный Python
-        $sha3Out = @(& $py -I -c "import hashlib,sys; print(hashlib.sha3_256(open(sys.argv[1],'rb').read()).hexdigest())" $sqlZip 2>$null)
+        $sha3Out = @(& $py -I -B -S -c "import hashlib,sys; print(hashlib.sha3_256(open(sys.argv[1],'rb').read()).hexdigest())" $sqlZip 2>$null)
         $sha3Code = $LASTEXITCODE   # Select-Object -First 1 в конвейере сбил бы код выхода
         $sha3 = [string]($sha3Out | Select-Object -Last 1)
         if ($sha3Code -ne 0 -or $sha3.Trim() -ine $Spec.SqliteZipSha3) {
@@ -430,8 +402,8 @@ function Build-PrivateRuntime([string]$NewDir, [string]$DownloadDir, $Spec) {
         [void](Expand-ZipEntries $sqlZip $sqlTmp "")
         $newDll = Join-Path $sqlTmp "sqlite3.dll"
         if (-not (Test-FileHash $newDll "SHA256" $Spec.SqliteDllSha256)) { throw "sqlite3.dll из архива не совпала с закреплённым хэшем." }
-        Move-Item -LiteralPath $dll -Destination ($dll + ".cpython-" + $Spec.PythonVersion + "-orig")
-        Copy-Item -LiteralPath $newDll -Destination $dll
+        Move-Item -LiteralPath $dll -Destination ($dll + ".cpython-" + $Spec.PythonVersion + "-orig") -ErrorAction Stop
+        Copy-Item -LiteralPath $newDll -Destination $dll -ErrorAction Stop
         Remove-DirNoFollow $sqlTmp
         if (-not (Test-RuntimeOk $NewDir $Spec)) {
             throw "Собранный runtime не прошёл проверку: ожидались Python $($Spec.PythonVersion) и SQLite $($Spec.SqliteVersion) из его папки DLLs."
@@ -462,268 +434,72 @@ function Get-VenvState([string]$VenvDir, [string]$RuntimeDir, [string]$PythonVer
         elseif ($l -match '^\s*version\s*=\s*(.+?)\s*$') { $ver = $Matches[1] }
     }
     if (-not $pyHome) { return "foreign" }
-    $a = [IO.Path]::GetFullPath($pyHome).TrimEnd("\"); $b = [IO.Path]::GetFullPath($RuntimeDir).TrimEnd("\")
+    if ($pyHome -notmatch '^(?:[a-z]:\\|\\\\)') { return "foreign" }
+    try { $a = [IO.Path]::GetFullPath($pyHome).TrimEnd("\") } catch { return "foreign" }
+    $b = [IO.Path]::GetFullPath($RuntimeDir).TrimEnd("\")
     if (($a -ieq $b) -and ($ver -eq $PythonVersion)) { return "ok" }
     return "foreign"
 }
-# Из pip freeze прежнего окружения: ограничения name==версия (без pip, setuptools, wheel и URL-строк), чтобы новое окружение
-# получило те же версии пакетов, и строка gigaam (она ставится по URL).
-function Get-FreezePins([string[]]$Freeze) {
-    $constraints = @(); $gigaam = $null
-    foreach ($l in @($Freeze)) {
-        $l = ([string]$l).Trim()
-        if (-not $l -or $l.StartsWith("#") -or $l.StartsWith("-")) { continue }
-        if ($l -match '^(?<n>[A-Za-z0-9][A-Za-z0-9._-]*)==(?<v>\S+)$') {
-            $n = $Matches.n.ToLowerInvariant().Replace("_", "-")
-            if (@("pip", "setuptools", "wheel") -contains $n) { continue }
-            $constraints += $l
-        } elseif ($l -match '^gigaam\s*@\s*\S+') { $gigaam = $l }
-    }
-    return @{ constraints = $constraints; gigaam = $gigaam }
-}
-# Каталог уходит в резерв переименованием (не копированием и не удалением): <путь>.bak-<метка>. Ссылка — отказ.
-function Move-ToBackup([string]$Path, [string]$Stamp) {
-    $item = Get-Item -LiteralPath $Path -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Path — ссылка (junction/symlink); переименовывать её не буду." }
-    $bak = "$Path.bak-$Stamp"
-    if (Test-Path -LiteralPath $bak) { throw "Резерв $bak уже есть." }
-    [IO.Directory]::Move($Path, $bak)
-    return $bak
-}
-# Откат одной замены: то, что сейчас на месте $Path, убирается (при неудаче — переименовывается в .failed-), резерв возвращается.
-function Restore-FromBackup([string]$Path, [string]$Bak) {
-    if (Test-Path -LiteralPath $Path) {
-        try { [IO.Directory]::Delete($Path, $true) }
-        catch { [IO.Directory]::Move($Path, ("$Path.failed-" + (Get-Date -Format "yyyyMMdd-HHmmss"))) }
-    }
-    [IO.Directory]::Move($Bak, $Path)
-}
-# $true — по пути ссылка (junction/symlink). Нет такого пути — $false.
-function Test-IsLink([string]$Path) {
-    $it = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    return [bool]($it -and ($it.Attributes -band [IO.FileAttributes]::ReparsePoint))
-}
-# Запускается ли прежняя программа из $Program: Python её .venv импортирует server.py. Папка данных — временная
-# (импорт paths создаёт каталоги), сеть моделей выключена; после проверки временная папка убирается.
-function Test-ProgramRuns([string]$Program) {
-    $py = Join-Path $Program ".venv\Scripts\python.exe"
-    if (-not (Test-Path -LiteralPath $py -PathType Leaf)) { return $false }
-    $sandbox = Join-Path ([IO.Path]::GetTempPath()) ("rt-check-" + [guid]::NewGuid().ToString("N"))
-    $prevData = $env:RUS_TRANSCRIBER_DATA; $prevUtf8 = $env:PYTHONUTF8; $prevOff = $env:HF_HUB_OFFLINE
-    try {
-        New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
-        $env:RUS_TRANSCRIBER_DATA = $sandbox; $env:PYTHONUTF8 = "1"; $env:HF_HUB_OFFLINE = "1"
-        $out = @(& $py -B -c "import sys; sys.path.insert(0, sys.argv[1]); import server; print('ok')" $Program 2>$null)
-        $code = $LASTEXITCODE
-        return ($code -eq 0 -and ([string]($out | Select-Object -Last 1)).Trim() -eq "ok")
-    } catch { return $false }
-    finally {
-        $env:RUS_TRANSCRIBER_DATA = $prevData; $env:PYTHONUTF8 = $prevUtf8; $env:HF_HUB_OFFLINE = $prevOff
-        try { Remove-DirNoFollow $sandbox } catch { }
-    }
-}
-$CodeBackupDirs = @("tools", "tests", "examples", "docs")
-$CodeBackupExt = @(".py", ".html", ".tsv", ".ps1")
-# Файлы корня, которые пишет сам установщик (после копирования) и которых нет в списке поставки: в копии и при возврате всегда
-# (иначе после сбоя откат вернул бы прежний код с новым build-info.json); если прежнего не было, новый при откате удаляется.
-$CodeBackupAlways = @("build-info.json")
-# SHA-256 файла (.NET: Get-FileHash в Windows PowerShell 5.1 зависит от автозагрузки модулей).
-function Get-Sha256Hex([string]$Path) {
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $fs = [IO.File]::OpenRead($Path)
-        try { return (($sha.ComputeHash($fs) | ForEach-Object { $_.ToString("x2") }) -join "") } finally { $fs.Dispose() }
-    } finally { $sha.Dispose() }
-}
-# Обход каталога без захода в ссылки: файлы (FileInfo) и пути ссылок (junction/symlink, а также файлы-заглушки облака) на любом уровне.
-function Get-CodeTree([string]$Root) {
-    $files = New-Object System.Collections.ArrayList
-    $links = New-Object System.Collections.ArrayList
-    $stack = New-Object System.Collections.Stack
-    $stack.Push((New-Object IO.DirectoryInfo $Root))
-    while ($stack.Count) {
-        $dir = $stack.Pop()
-        foreach ($e in $dir.GetFileSystemInfos()) {
-            if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { [void]$links.Add($e.FullName) }
-            elseif ($e -is [IO.DirectoryInfo]) { $stack.Push($e) }
-            else { [void]$files.Add($e) }
+function Assert-NoInstallLinks([string]$Path) {
+    # Проверяем компоненты от корня: даже если конечной папки ещё нет, родитель не может вести в другое место.
+    $full = [IO.Path]::GetFullPath($Path)
+    $current = [IO.Path]::GetPathRoot($full)
+    foreach ($part in ($full.Substring($current.Length) -split '\\')) {
+        if (-not $part) { continue }
+        $current = Join-Path $current $part
+        try { $attributes = [IO.File]::GetAttributes($current) }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "$current — ссылка (junction/symlink) или другая точка перенаправления. Установщик не пишет через неё."
         }
     }
-    return @{ files = $files.ToArray(); links = $links.ToArray() }
-}
-# Копия прежнего кода программы в $BackupDir: файлы корня с расширениями .py .html .tsv .ps1 (включая ваши), файлы корня из
-# списка поставки $KnownRoot (README и др.), build-info.json (всегда, см. $CodeBackupAlways) и всё содержимое папок tools,
-# tests, examples, docs (пользовательских записей там быть не должно; если есть — они тоже копируются). Прочие файлы корня
-# (аудио, стенограммы, ваши .md и .json) не копируются. До копирования: ссылки на любом уровне — отказ,
-# место ≥ размер + запас $Reserve. После копирования копия сверяется с источником (число файлов, размер каждого); при любой
-# ошибке или расхождении копия удаляется и бросается исключение — программа к этому моменту не изменена.
-function Backup-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$KnownRoot = @(), [long]$Reserve = 67108864) {
-    if (Test-Path -LiteralPath $BackupDir) { throw "Папка $BackupDir уже есть." }
-    $Program = $Program.TrimEnd("\")
-    $items = New-Object System.Collections.ArrayList
-    foreach ($f in @((New-Object IO.DirectoryInfo $Program).GetFiles())) {
-        if (-not (($CodeBackupExt -contains $f.Extension.ToLowerInvariant()) -or ($KnownRoot -contains $f.Name) -or ($CodeBackupAlways -contains $f.Name))) { continue }
-        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$($f.FullName) — ссылка (junction/symlink)." }
-        [void]$items.Add(@{ src = $f.FullName; rel = $f.Name; size = $f.Length })
-    }
-    foreach ($d in $CodeBackupDirs) {
-        $src = Join-Path $Program $d
-        if (-not (Test-Path -LiteralPath $src)) { continue }
-        if (Test-IsLink $src) { throw "$src — ссылка (junction/symlink)." }
-        $tree = Get-CodeTree $src
-        if ($tree.links.Count) { throw "внутри $src есть ссылки (junction/symlink или файлы-заглушки облака): $(@($tree.links | Select-Object -First 3) -join '; ')" }
-        foreach ($f in $tree.files) { [void]$items.Add(@{ src = $f.FullName; rel = ($d + "\" + $f.FullName.Substring($src.Length).TrimStart("\")); size = $f.Length }) }
-    }
-    $total = 0L
-    foreach ($it in $items) { $total += [long]$it.size }
-    try { $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($BackupDir))).AvailableFreeSpace }
-    catch { throw "не удалось определить свободное место для $BackupDir : $($_.Exception.Message)" }
-    if ($free -lt ($total + $Reserve)) {
-        throw "мало свободного места для копии кода: нужно около $([math]::Ceiling(($total + $Reserve) / 1MB)) МБ, свободно $([math]::Floor($free / 1MB)) МБ"
-    }
-    try {
-        New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction Stop | Out-Null
-        foreach ($it in $items) {
-            $dest = Join-Path $BackupDir $it.rel
-            New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force -ErrorAction Stop | Out-Null
-            Copy-Item -LiteralPath $it.src -Destination $dest -Force -ErrorAction Stop
-        }
-        $bad = @()
-        foreach ($it in $items) {
-            $dest = Join-Path $BackupDir $it.rel
-            if (-not (Test-Path -LiteralPath $dest -PathType Leaf) -or (Get-Item -LiteralPath $dest -Force).Length -ne [long]$it.size) { $bad += $it.rel }
-        }
-        $copied = Get-CodeTree $BackupDir
-        if ($bad.Count -or $copied.links.Count -or $copied.files.Count -ne $items.Count) {
-            throw "копия не совпала с источником (файлов в источнике $($items.Count), в копии $($copied.files.Count), несовпавших $($bad.Count)): $(@($bad | Select-Object -First 3) -join '; ')"
-        }
-    } catch {
-        $why = $_.Exception.Message
-        $removed = $true
-        try { Remove-DirNoFollow $BackupDir } catch { $removed = $false }
-        if ($removed) { throw "$why. Копия удалена, программа не изменена." }
-        throw "$why. Прежняя программа не изменена; неполная копия осталась: $BackupDir, удалите её вручную."
-    }
-}
-# Возвращает код из копии и сверяет результат: файлы новой версии (из $NewRootFiles и в папках tools, tests, examples, docs),
-# которых нет в копии, убираются, остальные возвращаются; потом каждый файл копии сравнивается с файлом программы по размеру
-# и SHA-256. Любая ошибка или расхождение — исключение (откат не удался); «возвращено» пишется только после успешной сверки.
-function Restore-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$NewRootFiles) {
-    $Program = $Program.TrimEnd("\"); $BackupDir = $BackupDir.TrimEnd("\")
-    $NewRootFiles = @($NewRootFiles) + $CodeBackupAlways
-    $bk = Get-CodeTree $BackupDir
-    if (-not $bk.files.Count) { throw "Копия $BackupDir пуста или не читается." }
-    $want = @{}
-    foreach ($f in $bk.files) {
-        $rel = $f.FullName.Substring($BackupDir.Length).TrimStart("\")
-        $want[$rel.ToLowerInvariant()] = @{ rel = $rel; src = $f.FullName; size = [long]$f.Length }
-    }
-    foreach ($d in $CodeBackupDirs) {
-        $pd = Join-Path $Program $d
-        if (-not (Test-Path -LiteralPath $pd)) { continue }
-        if (Test-IsLink $pd) { throw "$pd — ссылка (junction/symlink)." }
-        $t = Get-CodeTree $pd
-        if ($t.links.Count) { throw "внутри $pd есть ссылки (junction/symlink): $(@($t.links | Select-Object -First 3) -join '; ')" }
-    }
-    foreach ($n in @($NewRootFiles)) {
-        $pf = Join-Path $Program $n
-        if (-not $want.ContainsKey($n.ToLowerInvariant()) -and (Test-Path -LiteralPath $pf -PathType Leaf)) { Remove-Item -LiteralPath $pf -Force -ErrorAction Stop }
-    }
-    foreach ($d in $CodeBackupDirs) {
-        $pd = Join-Path $Program $d
-        if (-not (Test-Path -LiteralPath $pd -PathType Container)) { continue }
-        foreach ($f in (Get-CodeTree $pd).files) {
-            $rel = $d + "\" + $f.FullName.Substring($pd.Length).TrimStart("\")
-            if (-not $want.ContainsKey($rel.ToLowerInvariant())) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
-        }
-    }
-    foreach ($w in $want.Values) {
-        $dest = Join-Path $Program $w.rel
-        New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force -ErrorAction Stop | Out-Null
-        Copy-Item -LiteralPath $w.src -Destination $dest -Force -ErrorAction Stop
-    }
-    $bad = @()
-    foreach ($w in $want.Values) {
-        $dest = Join-Path $Program $w.rel
-        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { $bad += "нет файла $($w.rel)"; continue }
-        if ((Get-Item -LiteralPath $dest -Force).Length -ne $w.size -or (Get-Sha256Hex $dest) -ne (Get-Sha256Hex $w.src)) { $bad += "не совпал $($w.rel)" }
-    }
-    foreach ($n in @($NewRootFiles)) {
-        if (-not $want.ContainsKey($n.ToLowerInvariant()) -and (Test-Path -LiteralPath (Join-Path $Program $n) -PathType Leaf)) { $bad += "остался файл новой версии $n" }
-    }
-    foreach ($d in $CodeBackupDirs) {
-        $pd = Join-Path $Program $d
-        if (-not (Test-Path -LiteralPath $pd -PathType Container)) { continue }
-        foreach ($f in (Get-CodeTree $pd).files) {
-            $rel = $d + "\" + $f.FullName.Substring($pd.Length).TrimStart("\")
-            if (-not $want.ContainsKey($rel.ToLowerInvariant())) { $bad += "остался файл новой версии $rel" }
-        }
-    }
-    if ($bad.Count) { throw "после возврата кода найдены расхождения с копией ($($bad.Count)): $(@($bad | Select-Object -First 5) -join '; ')" }
-}
-# Сколько копий прежнего кода лежит в cache\program-backup и сколько байт они занимают (ссылки не обходятся).
-function Get-ProgramBackupSummary([string]$Dir) {
-    $count = 0; $bytes = 0L
-    if (Test-Path -LiteralPath $Dir -PathType Container) {
-        foreach ($d in @((New-Object IO.DirectoryInfo $Dir).GetDirectories())) {
-            $count++
-            foreach ($f in (Get-CodeTree $d.FullName).files) { $bytes += [long]$f.Length }
-        }
-    }
-    return @{ count = $count; bytes = $bytes }
-}
-# Пакеты из pip freeze прежнего окружения, которых нет в новом (кроме pip, setuptools, wheel и сборок onnxruntime —
-# ими управляет установщик): строки freeze как есть, для переноса с теми же версиями.
-function Get-MissingFromFreeze([string[]]$Before, [string[]]$After) {
-    function ToName($l) { return ($l -split '(==| @ )', 2)[0].Trim().ToLowerInvariant().Replace("_", "-") }
-    $have = @{}
-    foreach ($l in @($After)) { $l = ([string]$l).Trim(); if ($l -and -not $l.StartsWith("#")) { $have[(ToName $l)] = $true } }
-    $missing = @()
-    foreach ($l in @($Before)) {
-        $l = ([string]$l).Trim()
-        if (-not $l -or $l.StartsWith("#") -or $l.StartsWith("-")) { continue }
-        $n = ToName $l
-        if (@("pip", "setuptools", "wheel") -contains $n -or $n -like "onnxruntime*" -or $have.ContainsKey($n)) { continue }
-        $missing += $l
-    }
-    return $missing
-}
-# Строки freeze, которые установщик перенести не может (editable, ссылки на каталоги и прочее, начинающееся с "-").
-function Get-FreezeNotCarried([string[]]$Before) {
-    return @(@($Before) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_.StartsWith("-") })
-}
-# Откат: kind "dir" — каталог $Path заменён, резерв $Bak; kind "code" — код программы в $Path, копия в $Bak, $Extra — файлы корня новой версии.
-function Add-Rollback([string]$What, [string]$Path, [string]$Bak, [string]$Kind = "dir", [string[]]$Extra = @()) {
-    [void]$script:Rollbacks.Add(@{ what = $What; path = $Path; bak = $Bak; kind = $Kind; extra = $Extra })
-}
-# Откаты в обратном порядке; сбой одного не мешает остальным. Когда всё возвращено — проверка итога: запускается ли прежняя
-# программа ($script:ProgramDir; код, .venv и runtime — пара, проверяется после восстановления всех). Возвращает названия вернувшихся.
-function Invoke-Rollbacks {
-    $done = @(); $failed = 0
-    for ($i = $script:Rollbacks.Count - 1; $i -ge 0; $i--) {
-        $r = $script:Rollbacks[$i]
-        try {
-            if ($r.kind -eq "code") { Restore-ProgramCode $r.path $r.bak $r.extra } else { Restore-FromBackup $r.path $r.bak }
-            $done += $r.what
-        }
-        catch { $failed++; Write-Host "  откат не удался ($($r.what)): $($_.Exception.Message). Резерв остался: $($r.bak)" -ForegroundColor Red }
-    }
-    $script:Rollbacks.Clear()
-    if ($failed) {
-        Write-Host "  ОТКАТ НЕ ПОДТВЕРЖДЁН: часть возвращена не полностью (выше). Резервы на месте; отправьте этот вывод." -ForegroundColor Red
-    }
-    elseif ($done.Count -and $script:ProgramDir) {
-        if (-not (Test-Path -LiteralPath (Join-Path $script:ProgramDir ".venv\Scripts\python.exe"))) {
-            Write-Host "  запуск прежней программы не проверен: в возвращённой .venv нет python.exe (возвращено и сверено: $($done -join ', '))" -ForegroundColor Yellow
-        }
-        elseif (Test-ProgramRuns $script:ProgramDir) {
-            Write-Host "  прежняя программа запускается (проверка: импорт server.py прежним Python): да" -ForegroundColor Green
-        }
-        else { Write-Host "  ОТКАТ НЕ ПОДТВЕРЖДЁН: прежняя программа не запускается или проверка не удалась. Резервы на месте; отправьте этот вывод." -ForegroundColor Red }
-    }
-    return $done
 }
 
+function Get-InstallEnvironment([string]$Program, $Spec) {
+    $venv = Join-Path $Program ".venv"
+    $runtime = Join-Path $Program "runtime"
+    foreach ($relative in @(".venv\pyvenv.cfg", ".venv\Scripts\python.exe", ".venv\Lib\site-packages")) {
+        Assert-NoInstallLinks (Join-Path $Program $relative)
+    }
+    $state = Get-VenvState $venv $runtime $Spec.PythonVersion
+    if ($state -eq "foreign") {
+        throw "Эта установка перейдёт на Python 3.13 + SQLite 3.54.1 отдельной разовой процедурой, установщик её не меняет: обратитесь к владельцу проекта."
+    }
+    foreach ($relative in @("runtime\python.exe", "runtime\DLLs\sqlite3.dll", "runtime\runtime-info.json",
+                            "runtime.new", "cache\runtime-dl", "cache\pip", "cache\huggingface", "cache\torch")) {
+        Assert-NoInstallLinks (Join-Path $Program $relative)
+    }
+    $downloads = Join-Path $Program "cache\runtime-dl"
+    foreach ($name in @("python.$($Spec.PythonVersion).nupkg", [IO.Path]::GetFileName(([Uri]$Spec.SqliteUrl).AbsolutePath))) {
+        Assert-NoInstallLinks (Join-Path $downloads $name)
+    }
+    if ($state -eq "ok" -or (Test-Path -LiteralPath $runtime)) {
+        $entryPython = if ($state -eq "ok") { Join-Path $venv "Scripts\python.exe" } else { Join-Path $runtime "python.exe" }
+        if (-not (Test-RuntimeOk $runtime $Spec $entryPython)) {
+            throw "Частный Python или его .venv в $Program не прошли проверку версий и DLL SQLite. Установщик их не заменяет."
+        }
+    }
+    return $state
+}
+
+function Initialize-PrivateRuntime([string]$RuntimeDir, [string]$DownloadDir, $Spec) {
+    if (Test-Path -LiteralPath $RuntimeDir) { return $false } # уже проверен до записи
+    Build-PrivateRuntime "$RuntimeDir.new" $DownloadDir $Spec
+    try { [IO.Directory]::Move("$RuntimeDir.new", $RuntimeDir) }
+    catch {
+        Remove-DirNoFollow "$RuntimeDir.new"
+        throw
+    }
+    return $true
+}
+
+function Initialize-PrivateVenv([string]$VenvDir, [string]$RuntimePy, [string]$State) {
+    if ($State -eq "missing") {
+        if (Test-Path -LiteralPath $VenvDir) { throw "Папка $VenvDir появилась во время установки; она оставлена на месте." }
+        & $RuntimePy -I -B -m venv $VenvDir | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Не удалось создать .venv (код $LASTEXITCODE)." }
+    }
+}
 # ---------- где лежит конфиг приложения ИИ-агента (обычная установка или из Microsoft Store) ----------
 function Find-ClaudeConfig {
     # Claude Desktop из Microsoft Store (с версии ~3.1623) читает настройки из
@@ -911,7 +687,15 @@ if ($Uninstall) {
             $dir = $stack.Pop()
             foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
                 $top = ($dir -eq $root)
-                if ($top -and ($skipTop -contains $item.Name)) { continue }
+                if ($top -and ($skipTop -contains $item.Name)) {
+                    if ($item.Name -eq "cache" -and $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        foreach ($name in @("program-backup", "pip-freeze")) {
+                            $old = Get-Item -LiteralPath (Join-Path $item.FullName $name) -Force -ErrorAction SilentlyContinue
+                            if ($old) { [void]$found.Add($old.FullName) }
+                        }
+                    }
+                    continue
+                }
                 $extra = @(); if ($top) { $extra = $extraTop }
                 if (Test-UserItem $item $extra) { [void]$found.Add($item.FullName); continue }
                 if ($item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -994,7 +778,7 @@ if ($Uninstall) {
     Write-Host ""
     Write-Host "Что будет удалено (с вашего подтверждения):" -ForegroundColor Cyan
     if ($programFound) {
-        Write-Host "  • программа: $Target — код, окружение и частный Python, их резервные копии (.venv.bak-*, runtime.bak-*), модели и кэши"
+        Write-Host "  • программа: $Target — код, окружение, модели и кэши (кроме старых резервов)"
         foreach ($cp in $withEntry) { Write-Host "  • запись программы (и токен Hugging Face) в настройках ИИ-агента: $cp" }
     } else {
         Write-Host "  • программа в $Target не найдена — удалять нечего"
@@ -1007,10 +791,10 @@ if ($Uninstall) {
         Write-Host "  • резервные копии настроек ИИ-агента, сделанные установщиком (спрошу отдельно): $($backupsBefore.Count) шт.; в них есть токен Hugging Face"
     }
     Write-Host "Что не удаляется никогда:" -ForegroundColor Cyan
-    Write-Host "  • ваши аудиозаписи, стенограммы и конспекты — где бы они ни лежали, в том числе внутри папок программы и данных"
+    Write-Host "  • ваши аудиозаписи, стенограммы и конспекты в папках программы и данных; .venv и кэш моделей считаются служебными"
     Write-Host "  • база state.sqlite3 в папке данных (в ней хранятся стенограммы и конспекты), резервные копии и архивы выгрузки"
-    Write-Host "  • папки backup* и _backup* внутри папки программы"
-    Write-Host "  • системные Python и ffmpeg (ими могут пользоваться другие программы); частный Python программы (папка runtime) удаляется вместе с ней"
+    Write-Host "  • частный Python (runtime), незавершённая сборка runtime.new и старые папки резервов внутри папки программы"
+    Write-Host "  • системные Python и ffmpeg (ими могут пользоваться другие программы)"
     Write-Host ""
 
     $removed = @(); $kept = @(); $failed = @()
@@ -1024,12 +808,8 @@ if ($Uninstall) {
                 Edit-ClaudeConfig $cp { param($s) $s.PSObject.Properties.Remove($Name) }
                 $removed += "запись в настройках ИИ-агента: $cp"
             }
-            # папки резервных копий (backup*, _backup*) в папке программы — тоже не удаляем
-        # окружение и частный Python (runtime, его резервы, резервы .venv) не просматриваются как «файлы пользователя»:
-        # в пакетах есть .wav/.mp3-примеры, а удаляются они вместе с программой
-        $envDirs = @(".venv", "cache", "runtime") + @(Get-ChildItem -LiteralPath $Target -Directory -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like ".venv.bak-*" -or $_.Name -like ".venv.failed-*" -or $_.Name -like "runtime.bak-*" -or $_.Name -eq "runtime.new" } | ForEach-Object { $_.Name })
-        $r = Remove-ExceptUser $Target $envDirs @("backup*", "_backup*")
+            $r = Remove-ExceptUser $Target @(".venv", "cache") @(
+                "runtime", "runtime.new", "runtime.bak-*", ".venv.bak-*", ".venv.failed-*", "backup*", "_backup*")
             $kept += $r.kept; $failed += $r.failed
             $removed += "программа: $Target"
         } else { Write-Host "  программа оставлена" }
@@ -1101,7 +881,19 @@ if ($Source -ne $Target -and (Test-Path -LiteralPath (Join-Path $Target ".git"))
 
 # ---------- перед изменениями: что ставится и не занята ли программа ----------
 $isUpdate = Test-Path -LiteralPath (Join-Path $Target "server.py")
+$runtimeDir = Join-Path $Target "runtime"
+$runtimePy = Join-Path $runtimeDir "python.exe"
+$venvDir = Join-Path $Target ".venv"
+$runtimeDownloads = Join-Path $Target "cache\runtime-dl"
+$runtimeBuilt = $false
 if (-not $AcceptanceCopyOnly) {
+    try {
+        $venvState = Get-InstallEnvironment $Target $RuntimeSpec
+        Assert-NoInstallLinks $DataDir
+        if ($Target.StartsWith($DataDir + "\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Папка программы не может лежать внутри папки данных ($DataDir)."
+        }
+    } catch { Fail $_.Exception.Message }
     $srcVer = Get-ServerVersion $Source
     if ($Source -eq $Target) { $from = "запуск из папки программы" }
     elseif ($isUpdate) { $from = "сейчас установлена " + $(if ($oldVer = Get-ServerVersion $Target) { $oldVer } else { "версия неизвестна" }) }
@@ -1205,7 +997,6 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 }
 
 Step "3/11" "Папка программы, права доступа и частный Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion)"
-$isNew = -not (Test-Path $Target)
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
 if (-not $insideProfile) {
     # вне профиля Windows по умолчанию дала бы право изменения всем пользователям — закрываем
@@ -1217,52 +1008,16 @@ if (-not $insideProfile) {
     Write-Host "  папка в вашем профиле: доступ только у вас (права профиля)"
 }
 
-# папка личных данных: создаётся, прав доступа как у папки программы; установщик её не перезаписывает и не чистит
-New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-if (-not $DataDir.StartsWith($env:USERPROFILE + "\", [StringComparison]::OrdinalIgnoreCase)) {
-    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    icacls $DataDir /inheritance:r /grant:r "*${me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /Q | Out-Null
-    Check "права на папку данных"
-    Write-Host "  данные: $DataDir (доступ: только вы, SYSTEM и администраторы)"
-} else {
-    Write-Host "  данные: $DataDir (в вашем профиле)"
-}
-
-# Частный Python: <папка программы>\runtime. Системный Python и его SQLite не используются. Новый runtime собирается и
-# проверяется в runtime.new и только потом заменяет прежний (тот уходит в runtime.bak-<метка>); .venv и программа
-# до этого не меняются. Не выполняется в режиме приёмки (там нет окружения вообще).
-$runtimeDir = Join-Path $Target "runtime"
-$runtimePy = Join-Path $runtimeDir "python.exe"
-$runtimeStamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$runtimeBuilt = $false
 if ($AcceptanceCopyOnly) {
     Write-Host "  режим приёмки: частный Python пропущен"
 } else {
     Write-Host "  runtime: $runtimeDir (NuGet python $($RuntimeSpec.PythonVersion), sqlite3.dll $($RuntimeSpec.SqliteVersion) с sqlite.org)"
-    # ссылка (junction/symlink) вместо runtime, runtime.new или .venv — отказ до замены кода и окружения при любом состоянии runtime:
-    # пакеты и замена шли бы сквозь ссылку в чужую папку
-    foreach ($p in @($runtimeDir, "$runtimeDir.new", (Join-Path $Target ".venv"))) {
-        if (Test-IsLink $p) { Fail "$p — ссылка (junction/symlink): заменять её и ставить через неё пакеты установщик не будет. Код и окружение не заменены." }
-    }
-    $script:ProgramDir = $Target
-    if (Test-RuntimeOk $runtimeDir $RuntimeSpec) {
-        Write-Host "  уже стоит и проверен (версии и хэш sqlite3.dll совпадают) — не меняю" -ForegroundColor Green
-    } else {
-        Write-Host "  собираю: скачивание пакета Python (около 15 МБ) и SQLite (около 1,5 МБ), проверка хэшей" -ForegroundColor Cyan
-        try {
-            Build-PrivateRuntime "$runtimeDir.new" (Join-Path $Target "cache\runtime-dl") $RuntimeSpec
-            if (Test-Path -LiteralPath $runtimeDir) {
-                $runtimeBak = Move-ToBackup $runtimeDir $runtimeStamp
-                Add-Rollback "runtime" $runtimeDir $runtimeBak
-                Write-Host "  прежний runtime сохранён: $runtimeBak"
-            }
-            [IO.Directory]::Move("$runtimeDir.new", $runtimeDir)
-        } catch {
-            Fail ("Не удалось подготовить частный Python: $($_.Exception.Message)`n" +
-                  "Ничего не изменено (программа и .venv на прежнем месте). Повторите установку; если сеть недоступна - позже.")
-        }
-        $runtimeBuilt = $true
+    try { $runtimeBuilt = Initialize-PrivateRuntime $runtimeDir $runtimeDownloads $RuntimeSpec }
+    catch { Fail "Не удалось подготовить частный Python: $($_.Exception.Message)" }
+    if ($runtimeBuilt) {
         Write-Host "  готово: Python $($RuntimeSpec.PythonVersion), SQLite $($RuntimeSpec.SqliteVersion)" -ForegroundColor Green
+    } else {
+        Write-Host "  уже стоит и проверен (версии и хэш sqlite3.dll совпадают)" -ForegroundColor Green
     }
 }
 
@@ -1341,15 +1096,6 @@ if ($Source -ne $Target) {
             elseif ($extraMode -eq "Keep") { Write-Host "  файлов в tools/tests/examples, которых нет в комплекте, оставлено: $($unknownList.Count) (-ExtraFiles Keep или ответ n)" -ForegroundColor DarkGray }
             else { Write-Host "  файлы оставлены; чтобы удалить: -ExtraFiles Delete" -ForegroundColor DarkGray }
         }
-    }
-    # Копия прежнего кода перед копированием: при ошибке до шага 8 откат возвращает код вместе с .venv и runtime (парой).
-    # Копии лежат в cache\program-backup\<метка>; установщик их не удаляет и не сокращает (решение о них — за владельцем).
-    if ($isUpdate -and -not $AcceptanceCopyOnly) {
-        $codeBak = Join-Path $Target ("cache\program-backup\" + $runtimeStamp)
-        try { Backup-ProgramCode $Target $codeBak $rootFiles }
-        catch { Fail "Не удалось сохранить прежний код программы: $($_.Exception.Message)" }
-        Add-Rollback "код программы" $Target $codeBak "code" $rootFiles
-        Write-Host "  прежний код программы сохранён: $codeBak" -ForegroundColor DarkGray
     }
     Sync-NameCase $Source $Target -Only $rootFiles
     foreach ($f in $rootFiles) {
@@ -1449,51 +1195,8 @@ function Get-PkgVersions([string[]]$names) {
     }
     return $map
 }
-function Get-PipFreeze { return @(& $py -m pip freeze --all 2>$null | ForEach-Object { [string]$_ }) }
-$freezeBefore = $null
-$venvDir = Join-Path $Target ".venv"
-$venvState = Get-VenvState $venvDir $runtimeDir $RuntimeSpec.PythonVersion
-$migrating = $false; $venvBak = $null; $pins = $null
-if ($venvState -ne "missing") {
-    $venvVer = ""
-    if (Test-Path -LiteralPath $py) { try { $venvVer = ([string](& $py -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" 2>$null)).Trim() } catch { } }
-    if ($venvState -eq "ok") { Write-Host "  окружение уже есть (Python $venvVer на runtime программы), обновляю библиотеки" }
-    else { Write-Host "  окружение построено не на runtime программы (Python $(if ($venvVer) { $venvVer } else { 'не запускается' })): перехожу на Python $($RuntimeSpec.PythonVersion)" -ForegroundColor Yellow }
-    # снимок пакетов для отката: cache\pip-freeze, хранятся 10 последних
-    $freezeBefore = Get-PipFreeze
-    if ($freezeBefore.Count) {
-        $freezeDir = Join-Path $Target "cache\pip-freeze"
-        New-Item -ItemType Directory -Path $freezeDir -Force | Out-Null
-        $freezeFile = Join-Path $freezeDir ("before-update-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".txt")
-        WriteUtf8NoBom $freezeFile (($freezeBefore -join "`n") + "`n")
-        Write-Host "  список пакетов до обновления: $freezeFile"
-        Get-ChildItem -LiteralPath $freezeDir -Filter "before-update-*.txt" -File | Sort-Object Name -Descending |
-            Select-Object -Skip 10 | Remove-Item -Force -ErrorAction SilentlyContinue
-    }
-    if ($venvState -eq "foreign") {
-        # Переход: прежняя .venv уходит в резерв переименованием и не удаляется; при ошибке до шага 8 она возвращается сама.
-        $migrating = $true
-        $venvItem = Get-Item -LiteralPath $venvDir -Force
-        if ($venvItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { Fail "$venvDir — ссылка (junction/symlink): заменять её установщик не будет. Ничего не изменено." }
-        try { $venvBak = Move-ToBackup $venvDir $runtimeStamp }
-        catch { Fail "Не удалось убрать прежнюю .venv в резерв (файлы заняты?): $($_.Exception.Message)`nНичего не изменено. Закройте программы, использующие её, и повторите." }
-        Add-Rollback ".venv" $venvDir $venvBak
-        Write-Host "  прежняя .venv сохранена как резерв: $venvBak" -ForegroundColor Green
-        Write-Host "  если установка оборвётся без сообщения об откате: удалите $venvDir (если есть), переименуйте резерв обратно в .venv" -ForegroundColor DarkGray
-        $pins = Get-FreezePins $freezeBefore
-        if ($pins.constraints.Count) {
-            $constraintFile = Join-Path $Target "cache\pip-constraints.txt"
-            WriteUtf8NoBom $constraintFile (($pins.constraints -join "`n") + "`n")
-            $env:PIP_CONSTRAINT = $constraintFile
-            Write-Host "  версии $($pins.constraints.Count) пакетов берутся из прежнего окружения (ограничения pip): $constraintFile"
-        } else {
-            Write-Host "  прежнее окружение не дало списка пакетов — версии будут выбраны заново" -ForegroundColor Yellow
-        }
-    }
-}
-if ($venvState -eq "missing" -or $migrating) {
-    & $runtimePy -m venv $venvDir; Check "venv"
-}
+try { Initialize-PrivateVenv $venvDir $runtimePy $venvState }
+catch { Fail $_.Exception.Message }
 & $py -m pip install --upgrade pip wheel; Check-Pip "pip"
 
 Step "6/11" "PyTorch (процессор), pyannote, GigaAM, MCP"
@@ -1504,17 +1207,7 @@ $step6 = @("pyannote.audio>=4.0", "pytorch-metric-learning==2.9.0", "soundfile",
 $gigaamVer = (Get-PkgVersions @("gigaam"))["gigaam"]
 $gigaamMain = "gigaam @ https://github.com/salute-developers/GigaAM/archive/refs/heads/main.zip"
 if ($gigaamVer) { Write-Host "  GigaAM $gigaamVer уже установлен — не переустанавливаю"; & $py -m pip install @step6; Check-Pip "pyannote/GigaAM" }
-else {
-    $installed = $false
-    if ($migrating -and $pins.gigaam) {
-        # прежняя версия GigaAM (строка с хэшем из pip freeze); архив ветки main мог измениться — тогда ниже берётся текущая
-        Write-Host "  GigaAM: ставлю ту же версию, что была в прежнем окружении"
-        & $py -m pip install @step6 $pins.gigaam
-        $installed = ($LASTEXITCODE -eq 0)
-        if (-not $installed) { Write-Host "  прежнюю версию GigaAM поставить не удалось (архив ветки main изменился?) — беру текущую" -ForegroundColor Yellow }
-    }
-    if (-not $installed) { & $py -m pip install @step6 $gigaamMain; Check-Pip "pyannote/GigaAM" }
-}
+else { & $py -m pip install @step6 $gigaamMain; Check-Pip "pyannote/GigaAM" }
 # pytorch-metric-learning 3.x требует numpy>=2.5.3, а OpenVINO 2025.4.1 — numpy<2.4.0: держим совместимую 2.9.0
 
 Step "7/11" "OpenVINO для видеокарты Arc"
@@ -1543,57 +1236,14 @@ if ($ov -ne "2025.4.1") {
 # после смены версии OpenVINO сохранённые модели Whisper пересоберутся при первом запуске (это нормально)
 # словарь русского языка: свободные ответы в карточках — отличать опечатку от настоящего слова
 & $py -m pip install pymorphy3 pymorphy3-dicts-ru; Check-Pip "pymorphy3"
-if ($migrating -and $freezeBefore) {
-    # Ограничения pip фиксируют версии только того, что установщик ставит сам; остальное из прежнего окружения переносится здесь
-    $missing = @(Get-MissingFromFreeze $freezeBefore (Get-PipFreeze))
-    if ($missing.Count) {
-        Write-Host "  в прежнем окружении были пакеты, которых установщик сам не ставит ($($missing.Count)) — переношу с прежними версиями:" -ForegroundColor Yellow
-        $missing | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" }
-        & $py -m pip install --no-deps @missing
-        if ($LASTEXITCODE -ne 0) {
-            foreach ($m in $missing) {
-                & $py -m pip install --no-deps $m
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Host "    не удалось перенести: $m" -ForegroundColor Yellow
-                    $script:InstallProblems += "не удалось перенести пакет из прежнего окружения: $m"
-                }
-            }
-        }
-    }
-}
-if ($migrating -and $freezeBefore) {
-    foreach ($l in (Get-FreezeNotCarried $freezeBefore)) {
-        Write-Host "  не перенесено: $l" -ForegroundColor Yellow
-        $script:InstallProblems += "не перенесено из прежнего окружения: $l"
-    }
-}
-if ($freezeBefore) {
-    $changes = Compare-PipFreeze $freezeBefore (Get-PipFreeze)
-    if (-not $changes.Count) { Write-Host "  пакеты окружения не изменились" }
-    else {
-        Write-Host "  изменились пакеты окружения ($($changes.Count)):" -ForegroundColor Yellow
-        $changes | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" }
-        if ($changes.Count -gt 20) { Write-Host "    … и ещё $($changes.Count - 20)" }
-        if (-not $migrating) {
-            Write-Host "  откат к прежним версиям: & '$py' -m pip install -r '$freezeFile' (вместе с прежней версией программы, см. docs/development-and-installation.md)" -ForegroundColor DarkGray
-        }
-    }
-}
-Remove-Item Env:PIP_CONSTRAINT -ErrorAction SilentlyContinue
 # Окружение должно работать именно на runtime программы: тот же Python и та же SQLite, что закреплены
 $venvFacts = Get-RuntimeFacts $py
-if (-not ($venvFacts -and $venvFacts.python -eq $RuntimeSpec.PythonVersion -and $venvFacts.sqlite -eq $RuntimeSpec.SqliteVersion -and [bool]$venvFacts.dll_ok)) {
+if (-not ($venvFacts -and $venvFacts.base -ieq $runtimeDir -and $venvFacts.python -eq $RuntimeSpec.PythonVersion -and $venvFacts.sqlite -eq $RuntimeSpec.SqliteVersion -and [bool]$venvFacts.dll_ok)) {
     Fail "Окружение .venv не работает на Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion) из runtime программы. Установка остановлена."
 }
 Write-Host ("  окружение: Python {0}, SQLite {1} (из {2})" -f $venvFacts.python, $venvFacts.sqlite, $runtimeDir) -ForegroundColor Green
-# Дальше автоотката нет: окружение собрано и проверено (ниже база и самопроверка). Резервы остаются на диске.
-$script:Rollbacks.Clear()
-# импорт paths создаёт каталоги в папке данных: она должна быть та же, что у установки (-DataDir)
-$prevData = $env:RUS_TRANSCRIBER_DATA
-try {
-    $env:RUS_TRANSCRIBER_DATA = $DataDir
-    & $py -c "import paths, backends as b; print('  OpenVINO видит:', b.openvino_devices()); print('  ONNX Runtime:', b.available_providers())"
-} finally { $env:RUS_TRANSCRIBER_DATA = $prevData }
+& $py -I -B -c "import openvino, onnxruntime; print('  OpenVINO видит:', openvino.Core().available_devices); print('  ONNX Runtime:', onnxruntime.get_available_providers())"
+if ($LASTEXITCODE -ne 0) { Write-Host "  не удалось вывести список устройств OpenVINO/ONNX Runtime" -ForegroundColor Yellow }
 Write-Host "  нужны CPU и OpenVINOExecutionProvider; GPU желателен на Intel Arc; NPU не обязателен (на Meteor Lake он для GigaAM не используется)" -ForegroundColor DarkGray
 # OpenVINO GPU/NPU — плагины Intel: на графике AMD/NVIDIA их не будет, и это не ошибка.
 $nonIntel = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
@@ -1607,33 +1257,14 @@ if ($nonIntel) {
 }
 
 Step "8/11" "База записей"
-# Записи хранятся в базе state.sqlite3: нет её — создаётся штатно (rt.py db-init), есть — открывается только чтением
-# и проверяется, не меняясь; затем выбирается хранение в базе. Резервы базы и старые файлы записей не трогаются.
-$storeOk = $true; $storeMessage = ""
-$prevEnc = [Console]::OutputEncoding
-$prevData = $env:RUS_TRANSCRIBER_DATA; $prevUtf8 = $env:PYTHONUTF8; $prevIo = $env:PYTHONIOENCODING
-try {
-    [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
-    $env:RUS_TRANSCRIBER_DATA = $DataDir; $env:PYTHONUTF8 = "1"; $env:PYTHONIOENCODING = "utf-8"
-    $raw = (& $py -B (Join-Path $Target "rt.py") db-init 2>$null) -join "`n"
-} finally {
-    [Console]::OutputEncoding = $prevEnc
-    $env:RUS_TRANSCRIBER_DATA = $prevData; $env:PYTHONUTF8 = $prevUtf8; $env:PYTHONIOENCODING = $prevIo
-}
-$st = $null
-try { $st = $raw | ConvertFrom-Json } catch { }
-if (-not $st) {
-    $storeOk = $false
-    $storeMessage = "команда rt.py db-init не дала результата"
-    Write-Host "  $storeMessage; запустите вручную: `$env:RUS_TRANSCRIBER_DATA='$DataDir'; & '$py' '$Target\rt.py' db-init" -ForegroundColor Yellow
-} else {
-    $storeOk = [bool]$st.ok
-    if ($storeOk) { Write-Host "  $($st.message)" -ForegroundColor Green }
-    else { $storeMessage = [string]$st.message; Write-Host "  $storeMessage" -ForegroundColor Yellow }
-}
-
+Write-Host "  установщик не меняет папку данных. Для подготовки базы новой установки запустите отдельно:"
+Write-Host ("  `$env:RUS_TRANSCRIBER_DATA='{0}'; & '{1}' '{2}\rt.py' db-init" -f
+    $DataDir.Replace("'", "''"), $py.Replace("'", "''"), $Target.Replace("'", "''"))
 Step "9/11" "Токен Hugging Face"
-# при обновлении приложение ИИ-агента уже хранит рабочий токен — второй раз вводить не нужно
+if ($isUpdate -or $venvState -eq "ok") {
+    Write-Host "  при обновлении сохранённый токен и настройки приложения остаются на месте"
+    $SkipClaudeConfig = $true
+} elseif (-not $SkipClaudeConfig) {
 $savedToken = ""
 foreach ($cp in (Find-ClaudeConfig)) {
     if (Test-Path $cp) {
@@ -1671,6 +1302,7 @@ if ($Token) {
     Write-Host "  пропущено: допишите HF_TOKEN в настройки приложения ИИ-агента позже (см. docs/guide-install.md, шаг 2)" -ForegroundColor Yellow
 }
 }
+}
 
 Step "10/11" "Подключение к приложению ИИ-агента (например, Claude Desktop)"
 if ($nonInteractive -and -not $SkipClaudeConfig -and (Get-Process -Name "Claude" -ErrorAction SilentlyContinue)) {
@@ -1695,8 +1327,12 @@ if (-not $SkipClaudeConfig) {
         Edit-ClaudeConfig $cp {
             param($s)
             $old = $s.$Name
-            if ($old -and $old.env -and $old.env.HF_TOKEN -and -not $Token) { $entry.env.HF_TOKEN = $old.env.HF_TOKEN }
-            $s | Add-Member -NotePropertyName $Name -NotePropertyValue $entry -Force
+            $new = $entry | Select-Object command, args, env
+            $new.env = $entry.env | Select-Object HF_TOKEN, RUS_TRANSCRIBER_DATA
+            if ($old -and $old.env -and $old.env.HF_TOKEN -and $old.env.HF_TOKEN -ne "ВСТАВЬТЕ_СЮДА_hf_ТОКЕН") {
+                $new.env.HF_TOKEN = $old.env.HF_TOKEN
+            }
+            $s | Add-Member -NotePropertyName $Name -NotePropertyValue $new -Force
         }
         $chk = $null
         try { $chk = (Get-Content $cp -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers.$Name } catch { }
@@ -1773,16 +1409,22 @@ if ($SkipSelfCheck) {
         }
     }
 }
-# запись итога установки рядом с runtime: по ней сверяют машины (Python, SQLite, WAL-reset, сборка, откуда пришли)
+# Итог установки: версии, WAL-reset и идентификатор сборки программы.
 try {
     $infoPath = Join-Path $runtimeDir "runtime-info.json"
-    if ($venvFacts -and (Test-Path -LiteralPath $infoPath)) {
-        $info = Get-Content -LiteralPath $infoPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($venvFacts) {
+        Assert-NoInstallLinks $infoPath
+        $info = if (Test-Path -LiteralPath $infoPath) {
+            Get-Content -LiteralPath $infoPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+        } else {
+            # Ранее подготовленный runtime может не иметь отчёта. Записываем только проверенные факты.
+            [pscustomobject]@{ python = $venvFacts.python; sqlite = $venvFacts.sqlite; sqlite_dll_sha256 = $RuntimeSpec.SqliteDllSha256 }
+        }
         $last = [ordered]@{
             at = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss"); python = $venvFacts.python; sqlite = $venvFacts.sqlite
-            wal_reset_fixed = $(if ($sc -and $sc.runtime) { $sc.runtime.wal_reset_fixed } else { $null })
+            wal_reset_fixed = $(if (-not $SkipSelfCheck -and $sc -and $sc.runtime) { $sc.runtime.wal_reset_fixed } else { $null })
             selfcheck_ok = $(if ($SkipSelfCheck) { $null } else { [bool]$selfCheckOk })
-            build = [string]$buildSummary; migrated_venv_backup = $venvBak; runtime_built_now = [bool]$runtimeBuilt
+            build = [string]$buildSummary; runtime_built_now = [bool]$runtimeBuilt
         }
         $info | Add-Member -NotePropertyName last_install -NotePropertyValue ([pscustomobject]$last) -Force
         WriteUtf8NoBom $infoPath (($info | ConvertTo-Json -Depth 4) + "`n")
@@ -1790,24 +1432,10 @@ try {
 } catch { Write-Host "  не удалось дописать runtime-info.json: $($_.Exception.Message)" -ForegroundColor DarkGray }
 
 Write-Host "`nГотово. Программа, модели и кэши: $Target" -ForegroundColor Green
-Write-Host "Личные данные: $DataDir (установщик их не меняет, на новой установке только создаёт пустую базу записей; перенос между компьютерами — export_group / import_group)" -ForegroundColor Green
+Write-Host "Личные данные: $DataDir (установщик их не меняет)" -ForegroundColor Green
 Write-Host "Дальше — тест скорости. Попросите ИИ-агента (например, Claude Desktop): «запусти тест скорости на C:\...\запись.mp3»,"
 Write-Host "или вручную:  `$env:HF_TOKEN='hf_...'; & '$py' '$Target\bench.py' 'C:\путь\к\записи.mp3'"
 if ($isUpdate) { Write-Host "После обновления перезапустите приложение ИИ-агента (например, Claude Desktop), чтобы сервер подхватил новые файлы." -ForegroundColor Yellow }
-if ($venvBak) {
-    Write-Host "`nПереход на Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion) выполнен. Прежняя .venv сохранена: $venvBak" -ForegroundColor Yellow
-    Write-Host "  Установщик её не удаляет: удалите папку сами, когда убедитесь, что всё работает (она занимает около 1–2 ГБ)."
-    $rtHint = ""
-    if ($runtimeBak) { $rtHint = "; 3) удалите $runtimeDir и переименуйте $runtimeBak в runtime" }
-    Write-Host "  Вернуться назад вручную (приложение ИИ-агента закрыто): 1) удалите $Target\.venv и переименуйте резерв $venvBak в .venv; 2) скопируйте содержимое $codeBak поверх папки программы. Если в $codeBak нет прежнего build-info.json, удалите в папке программы только файл build-info.json; остальные файлы, которых в копии нет, не удаляйте (новые файлы программы при ручном откате остаются, а при автоматическом удаляются)$rtHint." -ForegroundColor DarkGray
-}
-$pbSummary = Get-ProgramBackupSummary (Join-Path $Target "cache\program-backup")
-if ($pbSummary.count) {
-    Write-Host ("Копии прежнего кода в $Target\cache\program-backup: {0} шт., {1} МБ. Установщик их не удаляет и не сокращает; удалять их — решение владельца." -f $pbSummary.count, [math]::Round($pbSummary.bytes / 1MB, 1)) -ForegroundColor DarkGray
-}
-if ($storeOk -eq $false) {
-    Write-Host "Установка завершена, но база записей не готова (см. шаг 8): $storeMessage Код выхода 2." -ForegroundColor Yellow
-}
 if (-not $selfCheckOk) {
     Write-Host "Установка завершена, но самопроверка нашла проблемы (см. шаг 11). Код выхода 2." -ForegroundColor Yellow
 }
@@ -1815,5 +1443,5 @@ if ($script:InstallProblems.Count) {
     Write-Host "Установка завершена, но не всё удалось (код выхода 2):" -ForegroundColor Yellow
     $script:InstallProblems | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
 }
-if (($storeOk -eq $false) -or -not $selfCheckOk) { exit 2 }
+if (-not $selfCheckOk) { exit 2 }
 if ($script:InstallProblems.Count) { exit 2 }
