@@ -87,12 +87,15 @@ class InstallRuntimeHarnessTests(unittest.TestCase):
     def test_runtime_helpers_rollback_and_build(self):
         with tempfile.TemporaryDirectory(prefix="rt-fix-") as fx:
             make_fixtures(fx)
+            # PSModulePath от родительского pwsh 7 (шаги GitHub Actions) лишает Windows PowerShell 5.1 встроенных
+            # модулей (Get-FileHash и др.): запускаем с обычным путём модулей, как у человека
+            env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
             result = subprocess.run(
                 [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                  str(ROOT / "tests" / "install_runtime_harness.ps1"), "-Script", str(ROOT / "install.ps1"),
                  "-Fixtures", fx],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=900)
+                errors="replace", timeout=900, env=env)
         tail = (result.stdout + result.stderr)[-6000:]
         self.assertEqual(result.returncode, 0, tail)
         self.assertIn("FAILED: 0", result.stdout, tail)
