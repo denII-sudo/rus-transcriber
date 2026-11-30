@@ -13,6 +13,7 @@ from test_cards_ui_buttons import page
 HTML = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
 RENDER_SRC = "function render() {\n" + HTML.split("  function render() {\n", 1)[1].split("\n  }\n", 1)[0] + "\n  }\n"
 CARD_SRC = "function card(it) {" + HTML.split("  function card(it) {", 1)[1].split("\n  function render() {", 1)[0].rstrip() + "\n"
+MANIFEST_SRC = "function header() {" + HTML.split("  function header() {", 1)[1].split('\n  $("f-open").onclick', 1)[0]
 
 DOM = r'''
   const matches = (n, part) => part.startsWith(".") ? (" " + (n.className || "") + " ").includes(" " + part.slice(1) + " ") : n.tag === part;
@@ -259,6 +260,44 @@ class Drafts(unittest.TestCase):
           if (man.version !== "v2") throw Error("новый пакет не загружен: " + man.version);
           if (!lostRecords.has("c1")) throw Error("ответ нового пакета подтвердил отправленное: " + mode.textContent);
           if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения: " + mode.textContent);
+        ''')
+
+    def test_incomplete_manifest_keeps_pack_and_drafts(self):
+        """T302-8: обновление без version не заменяет карточки и не стирает сохранённые черновики."""
+        self.run_page(r'''
+          globalThis.reloadManifest = eval("(() => {" + ''' + json.dumps(MANIFEST_SRC) + r''' + "return reloadManifest;})()");
+          let saved;
+          globalThis.sessionStorage = {getItem: () => saved, setItem: (_, value) => { saved = value; }};
+          const it = item(); man.items = [it];
+          const old = man;
+          render();
+          const first = cardFor(it);
+          type(freeOf(first), "свой ответ"); type(noteOf(first), "заметка");
+          global.fetch = async url => ({
+            ok: true, json: async () => url === "manifest.json" ? {items: []} : {pack_version: "v2"},
+          });
+          api = localApi();
+          await refreshOnReturn();
+          if (man !== old || !$("list").contains(first)) throw Error("неполный пакет заменил прежний");
+          persistState();
+          cardCache.clear(); drafts.clear(); restoreState();
+          const rebuilt = cardFor(it);
+          if (freeOf(rebuilt).value !== "свой ответ" || noteOf(rebuilt).value !== "заметка")
+            throw Error("черновики не восстановились");
+        ''')
+
+    def test_null_manifest_at_start_shows_load_error(self):
+        """T302-9: при первом открытии null даёт сообщение об ошибке загрузки."""
+        start_src = "async function start()" + HTML.split("  async function start()", 1)[1].split("\n  start();", 1)[0]
+        self.run_page(MANIFEST_SRC + start_src + r'''
+          man = null;
+          global.fetch = async url => {
+            if (url !== "manifest.json") throw Error("загрузка продолжилась без пакета");
+            return {ok: true, json: async () => null};
+          };
+          await start();
+          if (!$("sub").textContent.startsWith("Пакет разбора не найден:"))
+            throw Error("нет сообщения об ошибке загрузки пакета");
         ''')
 
     def test_restored_draft_equal_to_prefill_is_kept(self):
