@@ -372,8 +372,9 @@ class GateTests(Base):
                 question = caught.exception.question
                 self.assertEqual(question["client"], label)
                 self.assertIn("для всех папок " + label, question["text"])
-                shown = json.dumps({k: question[k] for k in ("text", "client", "scopes", "folder", "folder_path")},
-                                   ensure_ascii=False)            # то, что уходит из core.cloud_question
+                # то, что уходит из core.cloud_question, без путей: в пути папки может быть 32-значный hex из имени
+                # временной папки, а проверяется только то, что программа записала про учётную запись
+                shown = json.dumps({k: question[k] for k in ("text", "client", "scopes")}, ensure_ascii=False)
                 self.assertIsNone(hex_id.search(shown))
                 self.assertNotIn("|", question["client"])
                 self.assertNotIn("1234567890", shown)

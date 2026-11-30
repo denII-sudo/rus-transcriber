@@ -37,6 +37,8 @@
 
 Версии Python и SQLite остаются в `runtime\runtime-info.json` и разделе `runtime` самопроверки (в том числе MCP `self_check`); `build-info.json` описывает состав поставки. При `-SkipSelfCheck` поле `last_install.wal_reset_fixed` в `runtime-info.json` остаётся пустым (`null`). Диалог выбора записи без tkinter реализован в `file_dialog.py`.
 
+Служебные папки в корне установленной программы — `runtime` и `runtime.new` (частный Python и SQLite) и резервы ручной процедуры перехода `.venv.bak-*`, `runtime.bak-*`, `.venv.failed-*` — не файлы исходников: `tools/check_repo.py` и самопроверка их не проверяют, а удаление программы установщиком их не трогает.
+
 Установщик сам проверяет источник: коммит должен быть в `origin/main` (по последнему
 `git fetch`) или под тегом, без незакоммиченных изменений. Иначе он спрашивает человека, а без
 терминала отказывает, пока не указан `-AllowUnreviewedSource`. Ставить код из рабочей ветки
