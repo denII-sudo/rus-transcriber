@@ -869,7 +869,7 @@ audio{width:100%;height:36px}
   // он не пропадает, пока поля на карточке нет (она стала неприменимой), и не переходит к другому месту после пересборки
   // пакета (ключ — id и версия пакета). Новая редакция того же места черновик получает: «ваш текст остался в поле» (К-17).
   // T280e-1: у каждого поля своя редакция, к которой оно набрано ({v: текст, rev}); она меняется только у поля, которое
-  // человек видел и подтвердил (набрал заново или отправил вторым нажатием), и больше ни у какого другого.
+  // человек видел и подтвердил отправкой вторым нажатием, и больше ни у какого другого.
   const drafts = new Map();           // id → {ver: версия пакета, free?: {v, rev}, note?: {v, rev}}
   const DRAFT_FIELDS = {free: ".free input", note: ".human-note"};
   // тронуто человеком: был ввод (dataset.touched), «Записать» с тем же текстом или значение отличается от подставленного страницей
@@ -913,7 +913,12 @@ audio{width:100%;height:36px}
     const fresh = fields.filter(([, f]) => staleField(cardEl, f) && f.dataset.armed !== "1");
     if (fresh.length) {
       for (const [, f] of fields) if (staleField(cardEl, f)) f.dataset.armed = "1";
-      stateEl.textContent = staleText(fields.filter(([, f]) => staleField(cardEl, f)).map(([k]) => k));
+      const text = staleText(fields.filter(([, f]) => staleField(cardEl, f)).map(([k]) => k));
+      if (stateEl.querySelector && stateEl.querySelector("input")) {
+        let warning = stateEl.querySelector(".draft-warning");
+        if (!warning) { warning = document.createElement("div"); warning.className = "draft-warning"; stateEl.append(warning); }
+        warning.textContent = text;
+      } else stateEl.textContent = text;
       return true;
     }
     for (const [, f] of fields) if (f.dataset && f.dataset.rev !== undefined && f.value) { f.dataset.rev = cardEl.dataset.rev; delete f.dataset.armed; }
@@ -1154,7 +1159,7 @@ audio{width:100%;height:36px}
     const ok = document.createElement("button"); ok.className = "btn"; ok.type = "submit"; ok.textContent = "Записать";
     if (a && kindOf(a) === "free" && editing.has(it.id)) inp.value = a.text || "";   // «Изменить ответ» — с прежним текстом
     inp.dataset.prefill = inp.value;           // T277c-3: что подставила сама страница; набранное человеком — всё, что отличается
-    inp.addEventListener("input", () => { inp.dataset.touched = "1"; inp.dataset.rev = c.dataset.rev; delete inp.dataset.armed; });
+    inp.addEventListener("input", () => { inp.dataset.touched = "1"; if (inp.dataset.rev === undefined) inp.dataset.rev = c.dataset.rev; delete inp.dataset.armed; });
     free.append(inp, ok);
     if (gap) { const h = document.createElement("div"); h.className = "sub gap-hint"; h.textContent = GAP_HINT; free.append(h); }
     if (LOCAL && api.preview) {
@@ -1175,7 +1180,7 @@ audio{width:100%;height:36px}
     if (it.seen_fp) {
       const noteRow = document.createElement("div"); noteRow.className = "free";
       const note = document.createElement("input"); note.className = "human-note"; note.id = `note-${it.id}`;
-      note.addEventListener("input", () => { note.dataset.touched = "1"; note.dataset.rev = c.dataset.rev; delete note.dataset.armed; });
+      note.addEventListener("input", () => { note.dataset.touched = "1"; if (note.dataset.rev === undefined) note.dataset.rev = c.dataset.rev; delete note.dataset.armed; });
       note.placeholder = "Примечание (необязательно): записывается в историю места, когда ответ применён; в стенограмму не попадает";
       noteRow.append(note); c.append(noteRow);
     }

@@ -475,6 +475,46 @@ class Drafts(unittest.TestCase):
           if (posted.length) throw Error("свой ответ старого вида ушёл с первого нажатия как актуальный");
         ''')
 
+    def test_voice_correction_survives_stale_note_warning(self):
+        """T280s-1: предупреждение не уничтожает исправленный голосовой ответ и кнопку."""
+        self.run_page(r'''
+          const posted = [];
+          api = {voiceMode: null, answer: async (a) => { posted.push(a); return {accepted: [{}]}; }};
+          const it = item(); man.items = [it]; reset();
+          type(noteOf(cardFor(it)), "старое примечание");
+          const revised = {...it, rev: 2}; man.items = [revised];
+          const c = cardFor(revised), state = c.querySelector(".state");
+          voiceResult(revised, {heard: "распознано"}, state);
+          const edit = state.querySelector("input"), confirm = state.querySelector("button");
+          edit.value = "исправленный ответ";
+          confirm.onclick();
+          if (posted.length || state.querySelector("input") !== edit || state.querySelector("button") !== confirm || edit.value !== "исправленный ответ")
+            throw Error("предупреждение уничтожило исправление или отправило ответ");
+          if (!state.querySelector(".draft-warning")) throw Error("нет предупреждения");
+          confirm.onclick(); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length !== 1 || posted[0].text !== "исправленный ответ") throw Error("повторное подтверждение");
+        ''')
+
+    def test_typing_does_not_confirm_old_draft(self):
+        """T280s-2: правка каждого устаревшего поля не заменяет явного повторного нажатия."""
+        self.run_page(r'''
+          const posted = [];
+          api = {voiceMode: null, answer: async (a) => { posted.push(a); return {accepted: [{}]}; }};
+          for (const key of ["free", "note"]) {
+            reset(); posted.length = 0;
+            const it = item(); man.items = [it];
+            const first = cardFor(it); type(key === "free" ? freeOf(first) : noteOf(first), "старое");
+            const revised = {...it, rev: 2}; man.items = [revised];
+            const c = cardFor(revised), field = key === "free" ? freeOf(c) : noteOf(c);
+            type(field, "старое!");
+            if (key === "free") submit(formOf(c)); else await send(revised, {option: 0}, c.querySelector(".state"));
+            if (posted.length) throw Error(key + ": ввод снял защиту");
+            if (key === "free") submit(formOf(c)); else await send(revised, {option: 0}, c.querySelector(".state"));
+            await new Promise((done) => setTimeout(done, 5));
+            if (posted.length !== 1) throw Error(key + ": повторное нажатие не отправило");
+          }
+        ''')
+
     def test_page_wiring(self):
         """Запуск страницы: состояние восстанавливается до первого чтения списка, сохраняется при вводе и уходе со страницы."""
         start = HTML.split("async function start()", 1)[1]
