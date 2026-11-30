@@ -238,13 +238,17 @@ class InstallerOrderTests(unittest.TestCase):
         self.assertTrue(msg.index("1)") < msg.index("2)") < msg.index("$rtHint"))
         self.assertIn("$codeBak", msg)
 
-    def test_manual_rollback_never_tells_to_delete_files_outside_the_copy(self):
+    def test_manual_rollback_removes_only_the_manifest_if_missing_from_the_copy(self):
         msg = self.text[self.at("Вернуться назад вручную"):self.at("Вернуться назад вручную") + 900]
         msg = msg[:msg.index("-ForegroundColor")]
-        self.assertIn("не удаляйте", msg)
+        self.assertIn("Если в $codeBak нет прежнего build-info.json, удалите в папке программы только файл build-info.json", msg)
+        self.assertIn("остальные файлы, которых в копии нет, не удаляйте", msg)
+        self.assertIn("новые файлы программы при ручном откате остаются, а при автоматическом удаляются", msg)
         for bad in ("удалите файлы", "удалить файлы", "новой версии, которых"):
             self.assertNotIn(bad, msg, bad)
-        # то же в документах: удаляются только .venv и runtime, а не «лишние» файлы кода
+        guide = (ROOT / "docs/guide-install.md").read_text(encoding="utf-8")
+        self.assertIn("если в копии нет прежнего `build-info.json`, удалите в папке программы только файл `build-info.json`", guide)
+        self.assertIn("новые файлы программы при ручном откате остаются, а при автоматическом удаляются", guide)
         for doc in ("docs/guide-install.md", "docs/development-and-installation.md"):
             text = (ROOT / doc).read_text(encoding="utf-8")
             self.assertNotIn("удалить файлы новой версии", text, doc)
@@ -260,8 +264,10 @@ class InstallerOrderTests(unittest.TestCase):
 
     def test_partial_copy_that_cannot_be_removed_is_reported_as_left_in_place(self):
         block = self.text[self.at("function Backup-ProgramCode"):self.at("function Restore-ProgramCode")]
-        self.assertIn("Неполная копия осталась", block)
-        self.assertLess(block.index("$removed = $false"), block.index("Неполная копия осталась"))
+        message = "Прежняя программа не изменена; неполная копия осталась: $BackupDir, удалите её вручную"
+        self.assertLess(block.index("$removed = $false"), block.index(message))
+        step4 = self.text[self.at("try { Backup-ProgramCode $Target"):self.at('Add-Rollback "код программы"')]
+        self.assertIn('Fail "Не удалось сохранить прежний код программы: $($_.Exception.Message)"', step4)
 
     def test_fail_returns_the_old_state_before_exit(self):
         fail = self.text[self.at("function Fail($msg)"):self.at("function Check($what)")]

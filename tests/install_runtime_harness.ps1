@@ -276,7 +276,7 @@ $script:CorruptCopy = "code-backup-stuck"
 $msgS = ""; try { Backup-ProgramCode $sk $skb @() } catch { $msgS = $_.Exception.Message }
 $script:CorruptCopy = ""
 foreach ($d in ($defs | Where-Object { $_.Name -eq "Remove-DirNoFollow" })) { . ([scriptblock]::Create($d.Extent.Text)) }
-Check "code backup: if the partial copy cannot be removed the message says where it stayed and does not say it was removed" ($msgS -match "Неполная копия осталась" -and $msgS -match [regex]::Escape($skb) -and $msgS -notmatch "Копия удалена" -and (Test-Path $skb))
+Check "code backup: if the partial copy cannot be removed the message keeps the old program and names the remaining copy" ($msgS.Contains("Прежняя программа не изменена; неполная копия осталась: $skb, удалите её вручную") -and $msgS -notmatch "Копия удалена" -and (Test-Path $skb))
 
 # ссылка на любом уровне внутри docs — отказ до копирования, копия не создаётся, программа не тронута
 $lc = Join-Path $base "prog-linkcode"; New-CodeTree $lc

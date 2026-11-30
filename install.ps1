@@ -602,7 +602,7 @@ function Backup-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$Kno
         $removed = $true
         try { Remove-DirNoFollow $BackupDir } catch { $removed = $false }
         if ($removed) { throw "$why. Копия удалена, программа не изменена." }
-        throw "$why. Неполная копия осталась: $BackupDir, удалите вручную; ничего не изменено."
+        throw "$why. Прежняя программа не изменена; неполная копия осталась: $BackupDir, удалите её вручную."
     }
 }
 # Возвращает код из копии и сверяет результат: файлы новой версии (из $NewRootFiles и в папках tools, tests, examples, docs),
@@ -1347,7 +1347,7 @@ if ($Source -ne $Target) {
     if ($isUpdate -and -not $AcceptanceCopyOnly) {
         $codeBak = Join-Path $Target ("cache\program-backup\" + $runtimeStamp)
         try { Backup-ProgramCode $Target $codeBak $rootFiles }
-        catch { Fail "Не удалось сохранить прежний код программы: $($_.Exception.Message)`nНичего не изменено." }
+        catch { Fail "Не удалось сохранить прежний код программы: $($_.Exception.Message)" }
         Add-Rollback "код программы" $Target $codeBak "code" $rootFiles
         Write-Host "  прежний код программы сохранён: $codeBak" -ForegroundColor DarkGray
     }
@@ -1799,7 +1799,7 @@ if ($venvBak) {
     Write-Host "  Установщик её не удаляет: удалите папку сами, когда убедитесь, что всё работает (она занимает около 1–2 ГБ)."
     $rtHint = ""
     if ($runtimeBak) { $rtHint = "; 3) удалите $runtimeDir и переименуйте $runtimeBak в runtime" }
-    Write-Host "  Вернуться назад вручную (приложение ИИ-агента закрыто; порядок как у автоматического отката): 1) удалите $Target\.venv и переименуйте резерв $venvBak в .venv; 2) скопируйте содержимое $codeBak поверх папки программы (только то, что есть в копии; файлы, которых в копии нет, не удаляйте — среди них могут быть ваши)$rtHint." -ForegroundColor DarkGray
+    Write-Host "  Вернуться назад вручную (приложение ИИ-агента закрыто): 1) удалите $Target\.venv и переименуйте резерв $venvBak в .venv; 2) скопируйте содержимое $codeBak поверх папки программы. Если в $codeBak нет прежнего build-info.json, удалите в папке программы только файл build-info.json; остальные файлы, которых в копии нет, не удаляйте (новые файлы программы при ручном откате остаются, а при автоматическом удаляются)$rtHint." -ForegroundColor DarkGray
 }
 $pbSummary = Get-ProgramBackupSummary (Join-Path $Target "cache\program-backup")
 if ($pbSummary.count) {
