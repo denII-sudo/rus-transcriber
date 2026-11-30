@@ -267,7 +267,8 @@ def run(folder, config, now=None, tz=None):
             autobackup.finish_deletions(mirror, theirs, bases[1],
                                         base_of=lambda entry: _base_of(folder, manifest, entry))
         # T294-10: неподтверждённый перенос (и остановка удалений) — на экран сразу, не только после удачного шага
-        _save(folder, {"previous": _unconfirmed(theirs), "asides": _unconfirmed_asides(theirs)})
+        _save(folder, {"previous": _unconfirmed(theirs), "asides": _unconfirmed_asides(theirs),
+                       "kept": autobackup.kept_asides(theirs) or None})     # T294-18
         place = hashlib.sha256(_real(root).encode("utf-8")).hexdigest()[:16]     # без пути (T269c-3)
         verified = (folder.load_status().get("mirror") or {}).get("verified")
         if newest is not None and verified != {"workday": today, "place": place}:   # T269b-2: байты, не опись
@@ -315,6 +316,7 @@ def run(folder, config, now=None, tz=None):
                        "verified": {"workday": today, "place": place}, "forget_missing": None,
                        "missing": [{"workday": item.get("workday")} for item in theirs.get("missing") or ()] or None,
                        "previous": _unconfirmed(theirs), "asides": _unconfirmed_asides(theirs),
+                       "kept": autobackup.kept_asides(theirs) or None,
                        "question": autobackup._question_view(question, theirs, config)})
         if changed:                               # копия заново на месте, но человеку — что прежняя изменилась
             return {"mirror": "failed", "kind": "changed", "copied": outcome}
@@ -361,7 +363,9 @@ def view(status, now=None, tz=None):
     lines.extend(line for line in (autobackup.missing_line(mirror, where),
                                    autobackup.unconfirmed_line(mirror, where),
                                    autobackup.unconfirmed_aside_line({"unconfirmed_asides": mirror.get("asides")},
-                                                                     where)) if line)
+                                                                     where),
+                                   autobackup.kept_asides_line([str(day) for day in mirror.get("kept") or ()],
+                                                               where)) if line)
     since = mirror.get("unavailable_since")
     if since:
         today = autobackup.workday(autobackup._now(now), tz)

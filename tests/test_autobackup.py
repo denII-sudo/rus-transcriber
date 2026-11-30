@@ -690,6 +690,72 @@ class DailyTests(unittest.TestCase):
         self.assertIn(aside.name, [item["name"] for item in manifest["copies"]])
         self.assertEqual(aside.read_bytes(), body, "сохраняемая копия не удалена")
 
+    def kept_pending(self, *, present, store_id=None):
+        """Копия дня снята; в ожидании удаления — сохраняемая прежняя копия за 2030-03-03 (keep) и, если present, её файл
+        (байты нынешней копии). -> (опись, сохраняемая, store_id текущей базы)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        manifest = self.folder.load_manifest()
+        copy = manifest["copies"][0]
+        kept = self.folder.path / ("state-2030-03-03.sqlite3.replaced-" + "ab" * 16)
+        if present:
+            kept.write_bytes((self.folder.path / copy["name"]).read_bytes())
+        manifest["aside_pending"] = [{"name": kept.name, "size": copy["size"], "sha256": copy["sha256"],
+                                      **({"store_id": store_id} if store_id else {}), "keep": True,
+                                      "kept": dict(copy)}]
+        self.folder.save_manifest(manifest)
+        return manifest, kept, copy["summary"]["store_id"]
+
+    def test_lost_kept_copy_stops_deletions_in_the_same_pass(self):
+        """T294-16: сохраняемая прежняя копия в ожидании удаления пропала — пауза удалений вступает сразу: в этом же
+        проходе не удаляются ни другие прежние копии .replaced-* (даже стоящие в описи раньше неё), ни вторые имена."""
+        manifest, kept, current = self.kept_pending(present=False)
+        copy = manifest["copies"][0]
+        doomed = self.folder.path / ("state-2030-03-02.sqlite3.replaced-" + "cd" * 16)
+        doomed.write_bytes((self.folder.path / copy["name"]).read_bytes())
+        twin = self.folder.path / (copy["name"] + ".incomplete-" + "ef" * 16)
+        os.link(self.folder.path / copy["name"], twin)
+        manifest["aside_pending"].insert(0, {"name": doomed.name, "size": copy["size"], "sha256": copy["sha256"],
+                                             "store_id": current})
+        autobackup.finish_deletions(self.folder, manifest, current)
+        self.assertEqual([item["name"] for item in manifest["unconfirmed_asides"]], [kept.name])
+        self.assertTrue(doomed.exists(), "другая прежняя копия в этом проходе не удалена")
+        self.assertTrue(twin.exists(), "второе имя в этом проходе не удалено")
+        self.assertEqual([item["name"] for item in self.manifest()["aside_pending"]], [doomed.name])
+
+    def test_lost_kept_copy_is_not_dropped_when_the_base_changes(self):
+        """T294-17: сохраняемая прежняя копия в ожидании удаления пропала, затем человек подтвердил новую базу — запись
+        не снимается молча при переносе копий прежней базы: неподтверждённая, строка человеку, удаления остановлены."""
+        _, kept, _ = self.kept_pending(present=False)
+        self.recreate_base()
+        self.write(local(date(2030, 3, 5), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 5), 12, 0)).get("kind"), "other_base")
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        manifest = self.manifest()
+        self.assertEqual([item["name"] for item in manifest["unconfirmed_asides"]], [kept.name])
+        self.assertTrue(manifest["unconfirmed_asides"][0]["keep"])
+        self.assertTrue(autobackup.deletions_paused(manifest))
+        lines = autobackup.status_view()["lines"]
+        self.assertTrue(any("за 2030-03-03 после прерванной замены нет на месте" in line for line in lines), lines)
+
+    def test_kept_copy_waiting_for_its_base_is_explained_to_the_person(self):
+        """T294-18: сохраняемая прежняя копия ждёт в описи, потому что её база другая (или не прочиталась), — человек
+        видит, что ждёт и как выйти, и в проходе с новой копией, и без неё; это не «не удалось удалить»."""
+        _, kept, _ = self.kept_pending(present=True, store_id="другая-база")
+        self.write(local(date(2030, 3, 5), 10, 0))
+        self.assertEqual(self.launch(local(date(2030, 3, 5), 12, 0))["state"], "added")
+        for later in (False, True):               # проход с новой копией, затем проход без неё
+            if later:
+                self.assertEqual(self.launch(local(date(2030, 3, 6), 12, 0))["state"], "unchanged")
+            lines = autobackup.status_view()["lines"]
+            self.assertTrue(any("сохраняемая прежняя копия за 2030-03-03" in line and "попросите помощи" in line
+                                for line in lines), lines)
+            self.assertFalse(any(autobackup.FAILURES["delete"] in line for line in lines), lines)
+        self.assertTrue(kept.exists())
+        self.assertEqual([item["name"] for item in self.manifest()["aside_pending"]], [kept.name])
+
     def test_suspicious_copy_is_not_published_into_a_linked_suspect_folder(self):
         """O294-4: папка suspect — ссылка или junction: подозрительная копия туда не публикуется (set_aside)."""
         monday = date(2030, 3, 4)

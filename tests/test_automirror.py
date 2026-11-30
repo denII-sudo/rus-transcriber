@@ -664,6 +664,61 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(theirs["aside_pending"], [])
         self.assertIn(aside.name, [item["name"] for item in theirs["copies"]])
 
+    def kept_mirror_aside(self, store_id, *, present=True):
+        """Сохраняемая (keep) прежняя копия .replaced-* на другом диске в ожидании удаления. -> (папка, опись, файл)."""
+        aside = self.mirror_aside(store_id)
+        if not present:
+            aside.unlink()
+        mirror = automirror.MirrorFolder(self.other)
+        theirs = mirror.load_manifest()
+        theirs["aside_pending"][0].update({"keep": True, "kept": dict(theirs["copies"][0])})
+        mirror.save_manifest(theirs)
+        return mirror, theirs, aside
+
+    def test_lost_kept_copy_on_the_other_disk_stops_deletions_in_the_same_pass(self):
+        """T294-16 (другой диск, те же функции): пропала сохраняемая прежняя копия — в этом же проходе там не удаляются
+        ни другие прежние копии .replaced-*, ни вторые имена."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        current = self.auto_manifest()["copies"][0]["summary"]["store_id"]
+        mirror, theirs, aside = self.kept_mirror_aside(None, present=False)
+        copy = theirs["copies"][0]
+        doomed = self.mirror / ("state-2030-03-02.sqlite3.replaced-" + "ef" * 16)
+        doomed.write_bytes((self.mirror / copy["name"]).read_bytes())
+        twin = self.mirror / (copy["name"] + ".incomplete-" + "12" * 16)
+        os.link(self.mirror / copy["name"], twin)
+        theirs["aside_pending"].insert(0, {"name": doomed.name, "size": copy["size"], "sha256": copy["sha256"]})
+        autobackup.finish_deletions(mirror, theirs, current, base_of=lambda item: current)
+        self.assertEqual([item["name"] for item in theirs["unconfirmed_asides"]], [aside.name])
+        self.assertTrue(doomed.exists(), "другая прежняя копия в этом проходе не удалена")
+        self.assertTrue(twin.exists(), "второе имя в этом проходе не удалено")
+
+    def test_lost_kept_copy_on_the_other_disk_is_not_dropped_when_the_base_changes(self):
+        """T294-17 (другой диск, тот же перенос): пропавшая сохраняемая прежняя копия при смене базы — неподтверждённая,
+        а не снятая молча; удаления там остановлены."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        mirror, theirs, aside = self.kept_mirror_aside(None, present=False)
+        autobackup.retire_copies(mirror, theirs)
+        theirs = mirror.load_manifest()
+        self.assertEqual([item["name"] for item in theirs["unconfirmed_asides"]], [aside.name])
+        self.assertEqual(theirs["aside_pending"], [])
+        self.assertTrue(autobackup.deletions_paused(theirs))
+        self.assertEqual(automirror._unconfirmed_asides(theirs), [{"workday": "2030-03-03"}])
+
+    def test_kept_copy_waiting_on_the_other_disk_is_explained_to_the_person(self):
+        """T294-18 (другой диск): сохраняемая прежняя копия другой базы ждёт там — человек видит строку о ней."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        _, _, aside = self.kept_mirror_aside("другая-база")
+        self.assertEqual(self.launch(local(monday, 13, 0))["mirror"], "current")
+        self.assertTrue(any(line.startswith("Копия резерва на другом диске: сохраняемая прежняя копия за 2030-03-03")
+                            for line in self.lines()), self.lines())
+        self.assertTrue(aside.exists())
+
     def test_unconfirmed_move_on_the_other_disk_is_shown_even_if_copying_then_fails(self):
         """T294-10: на другом диске перенос копии прежней базы не подтвердился, а затем не хватило места — человек
         видит и неудачу, и то, что удаления там остановлены."""
