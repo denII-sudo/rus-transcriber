@@ -237,7 +237,7 @@ def run(folder, config, now=None, tz=None):
         return {"mirror": "failed", "kind": failure.kind}
     mirror = MirrorFolder(root)
     staged = None
-    owned = False                                 # T294-19: подпапка признана своей — её опись можно показывать
+    theirs, owned = None, False                   # T294-19: опись сверена по владельцу — её можно показывать
     try:
         manifest = folder.load_manifest()
         source = autobackup._newest(manifest)
@@ -334,12 +334,9 @@ def run(folder, config, now=None, tz=None):
         kind = "error"
     if staged is not None:
         storage._remove_unpublished(staged)       # свой незаконченный файл этого шага
-    shown = {}
-    if owned:                                     # T294-10, T294-19: шаг сорвался после записи в опись (перенос не
-        try:                                      # подтвердился, пропала копия, пауза удалений) — видно и это
-            shown = _pending_view(mirror.load_manifest())
-        except (OSError, ValueError, autobackup.ManifestError):
-            pass
+    # T294-10, T294-19…21: шаг сорвался после записи в опись (перенос не подтвердился, пропала копия, пауза удалений) —
+    # видно и это; опись — та, что прочитана и сверена по владельцу в этом проходе (из памяти, с диска не перечитывается)
+    shown = _pending_view(theirs) if owned else {}
     try:
         _save(folder, {"last_failure": {"kind": kind, "at": at}, "unavailable_since": None, **shown})
     except (OSError, storage.StorageError):

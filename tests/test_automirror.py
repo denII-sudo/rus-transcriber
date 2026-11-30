@@ -708,28 +708,69 @@ class MirrorTests(unittest.TestCase):
         self.assertTrue(autobackup.deletions_paused(theirs))
         self.assertEqual(automirror._unconfirmed_asides(theirs), [{"workday": "2030-03-03"}])
 
-    def test_lost_kept_copy_on_the_other_disk_is_shown_even_if_moving_then_fails(self):
-        """T294-19: на другом диске при смене базы пропавшая сохраняемая копия записана в опись (пауза удалений), а
-        перенос другой копии прежней базы затем не удался (файл занят) — человек видит и неудачу, и пропавшую копию."""
+    def fail_move_after_lost_copy(self, reread=None):
+        """На другом диске при смене базы пропавшая сохраняемая копия записана в опись (пауза удалений), затем перенос
+        другой копии прежней базы не удался (файл занят). reread — что вернёт (или бросит) каждое следующее чтение описи
+        другого диска в этом шаге. -> (результат шага, строки экрана)."""
         monday = date(2030, 3, 4)
         self.write(local(monday, 10, 0))
         self.launch(local(monday, 12, 0))
         mirror, theirs, _ = self.kept_mirror_aside(None, present=False)
         theirs["copies"][0]["summary"]["store_id"] = "другая-база"
         mirror.save_manifest(theirs)
-        real = os.rename
+        real_rename, real_load, calls = os.rename, automirror.MirrorFolder.load_manifest, []
 
         def busy(source, target):
             if Path(target).parent.name.startswith("previous-"):
                 raise PermissionError("файл занят")
-            return real(source, target)
-        with mock.patch.object(autobackup.os, "rename", busy):
+            return real_rename(source, target)
+
+        def load(folder):
+            calls.append(folder)
+            return reread() if reread is not None and len(calls) > 1 else real_load(folder)
+        with mock.patch.object(autobackup.os, "rename", busy),                 mock.patch.object(automirror.MirrorFolder, "load_manifest", load):
             result = self.launch(local(monday, 13, 0))
         self.assertEqual(result["mirror"], "failed", result)
         self.assertTrue(autobackup.deletions_paused(self.mirror_manifest()))
-        lines = self.lines()
+        return result, self.lines()
+
+    def assert_lost_copy_shown(self, lines):
         self.assertTrue(any(line.startswith("Копия резерва на другом диске: прежней копии за 2030-03-03 после "
                                             "прерванной замены нет на месте") for line in lines), lines)
+
+    def test_lost_kept_copy_on_the_other_disk_is_shown_even_if_moving_then_fails(self):
+        """T294-19: пропавшая сохраняемая копия записана в опись, затем перенос не удался — человек видит и неудачу, и
+        пропавшую копию."""
+        self.assert_lost_copy_shown(self.fail_move_after_lost_copy()[1])
+
+    def test_lost_kept_copy_is_shown_even_if_the_other_disk_drops_after_the_failure(self):
+        """T294-20: после сбоя опись другого диска уже не читается (диск отключился) — строка о пропавшей копии и паузе
+        всё равно на экране: показывается опись, прочитанная в этом проходе."""
+        def gone():
+            raise OSError("диск отключён")
+        self.assert_lost_copy_shown(self.fail_move_after_lost_copy(gone)[1])
+
+    def test_failure_shows_only_the_manifest_checked_in_this_pass(self):
+        """T294-21: между сверкой владельца и обработчиком неудачи подпапку подменили чужой — обработчик показывает
+        опись, сверенную в этом проходе, а не прочитанную заново чужую."""
+        def foreign():
+            return {"version": 1, "owner": "чужая", "copies": [], "suspect": [], "aside_pending": [],
+                    "unconfirmed_asides": [{"workday": "2030-03-01"}]}
+        lines = self.fail_move_after_lost_copy(foreign)[1]
+        self.assert_lost_copy_shown(lines)
+        self.assertFalse(any("2030-03-01" in line for line in lines), lines)
+
+    def test_foreign_manifest_is_not_shown_after_its_owner_check_fails(self):
+        """T294-21: опись подпапки — чужая (владелец не совпал): шаг отказывает, и её сведения на экран не попадают."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        theirs = self.mirror_manifest()
+        theirs.update({"owner": "чужая", "unconfirmed_asides": [{"name": "x", "workday": "2030-03-01"}]})
+        (self.mirror / "manifest.json").write_text(json.dumps(theirs), encoding="utf-8")
+        result = self.launch(local(monday, 13, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "foreign"), result)
+        self.assertFalse(any("2030-03-01" in line for line in self.lines()), self.lines())
 
     def test_kept_copy_waiting_on_the_other_disk_is_explained_to_the_person(self):
         """T294-18 (другой диск): сохраняемая прежняя копия другой базы ждёт там — человек видит строку о ней."""
