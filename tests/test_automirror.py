@@ -708,6 +708,29 @@ class MirrorTests(unittest.TestCase):
         self.assertTrue(autobackup.deletions_paused(theirs))
         self.assertEqual(automirror._unconfirmed_asides(theirs), [{"workday": "2030-03-03"}])
 
+    def test_lost_kept_copy_on_the_other_disk_is_shown_even_if_moving_then_fails(self):
+        """T294-19: на другом диске при смене базы пропавшая сохраняемая копия записана в опись (пауза удалений), а
+        перенос другой копии прежней базы затем не удался (файл занят) — человек видит и неудачу, и пропавшую копию."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        mirror, theirs, _ = self.kept_mirror_aside(None, present=False)
+        theirs["copies"][0]["summary"]["store_id"] = "другая-база"
+        mirror.save_manifest(theirs)
+        real = os.rename
+
+        def busy(source, target):
+            if Path(target).parent.name.startswith("previous-"):
+                raise PermissionError("файл занят")
+            return real(source, target)
+        with mock.patch.object(autobackup.os, "rename", busy):
+            result = self.launch(local(monday, 13, 0))
+        self.assertEqual(result["mirror"], "failed", result)
+        self.assertTrue(autobackup.deletions_paused(self.mirror_manifest()))
+        lines = self.lines()
+        self.assertTrue(any(line.startswith("Копия резерва на другом диске: прежней копии за 2030-03-03 после "
+                                            "прерванной замены нет на месте") for line in lines), lines)
+
     def test_kept_copy_waiting_on_the_other_disk_is_explained_to_the_person(self):
         """T294-18 (другой диск): сохраняемая прежняя копия другой базы ждёт там — человек видит строку о ней."""
         monday = date(2030, 3, 4)

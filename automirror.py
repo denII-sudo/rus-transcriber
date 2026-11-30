@@ -197,6 +197,13 @@ def _unconfirmed_asides(theirs):
     return [{"workday": item.get("workday")} for item in theirs.get("unconfirmed_asides") or ()] or None
 
 
+def _pending_view(theirs):
+    """Для экрана: что на другом диске ждёт человека по описи — неподтверждённые переносы, пропавшие прежние копии
+    (пауза удалений), ждущие сохраняемые копии (T294-18). None у ключа — строки нет."""
+    return {"previous": _unconfirmed(theirs), "asides": _unconfirmed_asides(theirs),
+            "kept": autobackup.kept_asides(theirs) or None}
+
+
 def _save(folder, update):
     status = folder.load_status()
     mirror = status.get("mirror") if isinstance(status.get("mirror"), dict) else {}
@@ -230,6 +237,7 @@ def run(folder, config, now=None, tz=None):
         return {"mirror": "failed", "kind": failure.kind}
     mirror = MirrorFolder(root)
     staged = None
+    owned = False                                 # T294-19: подпапка признана своей — её опись можно показывать
     try:
         manifest = folder.load_manifest()
         source = autobackup._newest(manifest)
@@ -239,6 +247,7 @@ def run(folder, config, now=None, tz=None):
         if theirs.get("owner") not in (None, owner) or (theirs.get("owner") is None and theirs["copies"]):
             raise Failure("foreign")
         theirs["owner"] = owner
+        owned = True
         changed = False
         if (folder.load_status().get("mirror") or {}).get("forget_missing") and theirs.pop("missing", None):
             mirror.save_manifest(theirs)          # G-3: «Понятно» о пропавших копиях, данное при отключённом диске
@@ -266,9 +275,6 @@ def run(folder, config, now=None, tz=None):
         if not changed:
             autobackup.finish_deletions(mirror, theirs, bases[1],
                                         base_of=lambda entry: _base_of(folder, manifest, entry))
-        # T294-10: неподтверждённый перенос (и остановка удалений) — на экран сразу, не только после удачного шага
-        _save(folder, {"previous": _unconfirmed(theirs), "asides": _unconfirmed_asides(theirs),
-                       "kept": autobackup.kept_asides(theirs) or None})     # T294-18
         place = hashlib.sha256(_real(root).encode("utf-8")).hexdigest()[:16]     # без пути (T269c-3)
         verified = (folder.load_status().get("mirror") or {}).get("verified")
         if newest is not None and verified != {"workday": today, "place": place}:   # T269b-2: байты, не опись
@@ -315,8 +321,7 @@ def run(folder, config, now=None, tz=None):
                        "unavailable_since": None, "warnings": warnings or None, "verified_workday": None,
                        "verified": {"workday": today, "place": place}, "forget_missing": None,
                        "missing": [{"workday": item.get("workday")} for item in theirs.get("missing") or ()] or None,
-                       "previous": _unconfirmed(theirs), "asides": _unconfirmed_asides(theirs),
-                       "kept": autobackup.kept_asides(theirs) or None,
+                       **_pending_view(theirs),
                        "question": autobackup._question_view(question, theirs, config)})
         if changed:                               # копия заново на месте, но человеку — что прежняя изменилась
             return {"mirror": "failed", "kind": "changed", "copied": outcome}
@@ -329,8 +334,14 @@ def run(folder, config, now=None, tz=None):
         kind = "error"
     if staged is not None:
         storage._remove_unpublished(staged)       # свой незаконченный файл этого шага
+    shown = {}
+    if owned:                                     # T294-10, T294-19: шаг сорвался после записи в опись (перенос не
+        try:                                      # подтвердился, пропала копия, пауза удалений) — видно и это
+            shown = _pending_view(mirror.load_manifest())
+        except (OSError, ValueError, autobackup.ManifestError):
+            pass
     try:
-        _save(folder, {"last_failure": {"kind": kind, "at": at}, "unavailable_since": None})
+        _save(folder, {"last_failure": {"kind": kind, "at": at}, "unavailable_since": None, **shown})
     except (OSError, storage.StorageError):
         pass
     return {"mirror": "failed", "kind": kind}
