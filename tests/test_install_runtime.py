@@ -195,6 +195,49 @@ class InstallerOrderTests(unittest.TestCase):
         # перед распаковкой папка не удаляется (её имя уникально), убирается только своя — после распаковки и при ошибке
         self.assertLess(block.index("Expand-ZipEntries $sqlZip $sqlTmp"), block.index("Remove-DirNoFollow $sqlTmp"))
 
+    def test_copies_of_old_code_are_never_removed_by_the_installer(self):
+        block = self.text[self.at("$codeBak = Join-Path"):self.at("Sync-NameCase $Source $Target -Only $rootFiles")]
+        for gone in ("Remove-", "Skip 3", "Skip "):
+            self.assertNotIn(gone, block, gone)
+        self.assertIn("Backup-ProgramCode $Target $codeBak $rootFiles", block)
+        final = self.text[self.at("Get-ProgramBackupSummary (Join-Path $Target"):]
+        self.assertIn("решение владельца", final[:600])
+
+    def test_code_backup_and_restore_stop_on_every_error(self):
+        for name, end in (("function Backup-ProgramCode", "function Restore-ProgramCode"), ("function Restore-ProgramCode", "function Get-ProgramBackupSummary")):
+            block = self.text[self.at(name):self.at(end)]
+            self.assertNotIn("SilentlyContinue", block, name)
+            for line in block.splitlines():
+                if any(c in line for c in ("Copy-Item ", "Remove-Item ", "New-Item ")) and not line.lstrip().startswith("#"):
+                    self.assertIn("-ErrorAction Stop", line, line)
+
+    def test_free_space_is_checked_before_the_copy_and_the_copy_is_compared_before_the_rollback_is_registered(self):
+        block = self.text[self.at("function Backup-ProgramCode"):self.at("function Restore-ProgramCode")]
+        self.assertLess(block.index("AvailableFreeSpace"), block.index("Copy-Item"))
+        self.assertLess(block.index("Copy-Item"), block.index("копия не совпала"))
+        step4 = self.text[self.at('Step "4/11"'):]
+        self.assertLess(step4.index("Backup-ProgramCode $Target $codeBak"), step4.index('Add-Rollback "код программы"'))
+
+    def test_restore_compares_size_and_sha256_after_the_return(self):
+        block = self.text[self.at("function Restore-ProgramCode"):self.at("function Get-ProgramBackupSummary")]
+        self.assertLess(block.index("Copy-Item"), block.index("Get-Sha256Hex $dest"))
+        self.assertIn("расхождения с копией", block)
+
+    def test_freeze_lines_that_are_not_carried_are_reported_in_the_result(self):
+        carried = self.at("Get-FreezeNotCarried $freezeBefore")
+        self.assertLess(carried, self.at("Compare-PipFreeze $freezeBefore", carried))
+        self.assertIn("не перенесено", self.text[carried:carried + 400])
+        self.assertIn("InstallProblems", self.text[carried:carried + 400])
+
+    def test_manual_rollback_text_returns_the_pair_in_the_automatic_order(self):
+        hint = self.text[self.at('$rtHint = ""'):self.at("Вернуться назад вручную")]
+        self.assertIn("3)", hint)
+        self.assertIn("if ($runtimeBak) {", hint)
+        self.assertIn("удалите $runtimeDir и переименуйте $runtimeBak в runtime", hint)
+        msg = self.text[self.at("Вернуться назад вручную"):self.at("Вернуться назад вручную") + 700]
+        self.assertTrue(msg.index("1)") < msg.index("2)") < msg.index("$rtHint"))
+        self.assertIn("$codeBak", msg)
+
     def test_fail_returns_the_old_state_before_exit(self):
         fail = self.text[self.at("function Fail($msg)"):self.at("function Check($what)")]
         self.assertLess(fail.index("Invoke-Rollbacks"), fail.index("exit 1"))

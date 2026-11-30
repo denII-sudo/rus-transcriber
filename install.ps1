@@ -523,49 +523,147 @@ function Test-ProgramRuns([string]$Program) {
     }
 }
 $CodeBackupDirs = @("tools", "tests", "examples", "docs")
-$CodeBackupExt = @(".py", ".html", ".tsv", ".md", ".ps1", ".json")
-# Копия прежнего кода программы (файлы корня с расширениями программы и папки tools, tests, examples, docs) в $BackupDir.
-# Записи пользователя в корне (аудио, стенограммы) не копируются.
-function Backup-ProgramCode([string]$Program, [string]$BackupDir) {
+$CodeBackupExt = @(".py", ".html", ".tsv", ".ps1")
+# SHA-256 файла (.NET: Get-FileHash в Windows PowerShell 5.1 зависит от автозагрузки модулей).
+function Get-Sha256Hex([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [IO.File]::OpenRead($Path)
+        try { return (($sha.ComputeHash($fs) | ForEach-Object { $_.ToString("x2") }) -join "") } finally { $fs.Dispose() }
+    } finally { $sha.Dispose() }
+}
+# Обход каталога без захода в ссылки: файлы (FileInfo) и пути ссылок (junction/symlink, а также файлы-заглушки облака) на любом уровне.
+function Get-CodeTree([string]$Root) {
+    $files = New-Object System.Collections.ArrayList
+    $links = New-Object System.Collections.ArrayList
+    $stack = New-Object System.Collections.Stack
+    $stack.Push((New-Object IO.DirectoryInfo $Root))
+    while ($stack.Count) {
+        $dir = $stack.Pop()
+        foreach ($e in $dir.GetFileSystemInfos()) {
+            if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { [void]$links.Add($e.FullName) }
+            elseif ($e -is [IO.DirectoryInfo]) { $stack.Push($e) }
+            else { [void]$files.Add($e) }
+        }
+    }
+    return @{ files = $files.ToArray(); links = $links.ToArray() }
+}
+# Копия прежнего кода программы в $BackupDir: файлы корня с расширениями .py .html .tsv .ps1 (включая ваши) и файлы корня из
+# списка поставки $KnownRoot (README, build-info.json: без них откат оставил бы описание новой версии), все файлы папок tools,
+# tests, examples, docs. Записи пользователя (аудио, стенограммы) не копируются. До копирования: ссылки на любом уровне — отказ,
+# место ≥ размер + запас $Reserve. После копирования копия сверяется с источником (число файлов, размер каждого); при любой
+# ошибке или расхождении копия удаляется и бросается исключение — программа к этому моменту не изменена.
+function Backup-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$KnownRoot = @(), [long]$Reserve = 67108864) {
     if (Test-Path -LiteralPath $BackupDir) { throw "Папка $BackupDir уже есть." }
-    New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
-    foreach ($f in @(Get-ChildItem -LiteralPath $Program -File -Force)) {
-        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-        if ($CodeBackupExt -contains $f.Extension.ToLowerInvariant()) { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $BackupDir $f.Name) }
+    $Program = $Program.TrimEnd("\")
+    $items = New-Object System.Collections.ArrayList
+    foreach ($f in @((New-Object IO.DirectoryInfo $Program).GetFiles())) {
+        if (-not (($CodeBackupExt -contains $f.Extension.ToLowerInvariant()) -or ($KnownRoot -contains $f.Name))) { continue }
+        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$($f.FullName) — ссылка (junction/symlink)." }
+        [void]$items.Add(@{ src = $f.FullName; rel = $f.Name; size = $f.Length })
     }
     foreach ($d in $CodeBackupDirs) {
         $src = Join-Path $Program $d
-        if (-not (Test-Path -LiteralPath $src -PathType Container)) { continue }
+        if (-not (Test-Path -LiteralPath $src)) { continue }
         if (Test-IsLink $src) { throw "$src — ссылка (junction/symlink)." }
-        Copy-Item -LiteralPath $src -Destination (Join-Path $BackupDir $d) -Recurse
+        $tree = Get-CodeTree $src
+        if ($tree.links.Count) { throw "внутри $src есть ссылки (junction/symlink или файлы-заглушки облака): $(@($tree.links | Select-Object -First 3) -join '; ')" }
+        foreach ($f in $tree.files) { [void]$items.Add(@{ src = $f.FullName; rel = ($d + "\" + $f.FullName.Substring($src.Length).TrimStart("\")); size = $f.Length }) }
+    }
+    $total = 0L
+    foreach ($it in $items) { $total += [long]$it.size }
+    try { $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($BackupDir))).AvailableFreeSpace }
+    catch { throw "не удалось определить свободное место для $BackupDir : $($_.Exception.Message)" }
+    if ($free -lt ($total + $Reserve)) {
+        throw "мало свободного места для копии кода: нужно около $([math]::Ceiling(($total + $Reserve) / 1MB)) МБ, свободно $([math]::Floor($free / 1MB)) МБ"
+    }
+    try {
+        New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction Stop | Out-Null
+        foreach ($it in $items) {
+            $dest = Join-Path $BackupDir $it.rel
+            New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force -ErrorAction Stop | Out-Null
+            Copy-Item -LiteralPath $it.src -Destination $dest -Force -ErrorAction Stop
+        }
+        $bad = @()
+        foreach ($it in $items) {
+            $dest = Join-Path $BackupDir $it.rel
+            if (-not (Test-Path -LiteralPath $dest -PathType Leaf) -or (Get-Item -LiteralPath $dest -Force).Length -ne [long]$it.size) { $bad += $it.rel }
+        }
+        $copied = Get-CodeTree $BackupDir
+        if ($bad.Count -or $copied.links.Count -or $copied.files.Count -ne $items.Count) {
+            throw "копия не совпала с источником (файлов в источнике $($items.Count), в копии $($copied.files.Count), несовпавших $($bad.Count)): $(@($bad | Select-Object -First 3) -join '; ')"
+        }
+    } catch {
+        $why = $_.Exception.Message
+        try { Remove-DirNoFollow $BackupDir } catch { $why += " (неполную копию $BackupDir удалить не удалось)" }
+        throw "$why. Копия удалена, программа не изменена."
     }
 }
-# Возвращает код из копии: файлы корня и папок, которых в копии нет (их добавила новая версия), убираются, остальные
-# возвращаются поверх. Файлы корня вне $NewRootFiles и вне копии не трогаются.
+# Возвращает код из копии и сверяет результат: файлы новой версии (из $NewRootFiles и в папках tools, tests, examples, docs),
+# которых нет в копии, убираются, остальные возвращаются; потом каждый файл копии сравнивается с файлом программы по размеру
+# и SHA-256. Любая ошибка или расхождение — исключение (откат не удался); «возвращено» пишется только после успешной сверки.
 function Restore-ProgramCode([string]$Program, [string]$BackupDir, [string[]]$NewRootFiles) {
-    foreach ($n in @($NewRootFiles)) {
-        if (-not (Test-Path -LiteralPath (Join-Path $BackupDir $n))) { Remove-Item -LiteralPath (Join-Path $Program $n) -Force -ErrorAction SilentlyContinue }
+    $Program = $Program.TrimEnd("\"); $BackupDir = $BackupDir.TrimEnd("\")
+    $bk = Get-CodeTree $BackupDir
+    if (-not $bk.files.Count) { throw "Копия $BackupDir пуста или не читается." }
+    $want = @{}
+    foreach ($f in $bk.files) {
+        $rel = $f.FullName.Substring($BackupDir.Length).TrimStart("\")
+        $want[$rel.ToLowerInvariant()] = @{ rel = $rel; src = $f.FullName; size = [long]$f.Length }
     }
-    foreach ($f in @(Get-ChildItem -LiteralPath $BackupDir -File -Force)) { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $Program $f.Name) -Force }
     foreach ($d in $CodeBackupDirs) {
-        $bd = Join-Path $BackupDir $d; $pd = Join-Path $Program $d
-        if (Test-Path -LiteralPath $pd -PathType Container) {
-            if (Test-IsLink $pd) { throw "$pd — ссылка (junction/symlink)." }
-            foreach ($f in @(Get-ChildItem -LiteralPath $pd -Recurse -File -Force)) {
-                $rel = $f.FullName.Substring($pd.Length).TrimStart("\")
-                if (-not (Test-Path -LiteralPath (Join-Path $bd $rel))) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
-            }
-        }
-        if (Test-Path -LiteralPath $bd -PathType Container) {
-            New-Item -ItemType Directory -Path $pd -Force | Out-Null
-            foreach ($f in @(Get-ChildItem -LiteralPath $bd -Recurse -File -Force)) {
-                $rel = $f.FullName.Substring($bd.Length).TrimStart("\")
-                $dest = Join-Path $pd $rel
-                New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
-                Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
-            }
+        $pd = Join-Path $Program $d
+        if (-not (Test-Path -LiteralPath $pd)) { continue }
+        if (Test-IsLink $pd) { throw "$pd — ссылка (junction/symlink)." }
+        $t = Get-CodeTree $pd
+        if ($t.links.Count) { throw "внутри $pd есть ссылки (junction/symlink): $(@($t.links | Select-Object -First 3) -join '; ')" }
+    }
+    foreach ($n in @($NewRootFiles)) {
+        $pf = Join-Path $Program $n
+        if (-not $want.ContainsKey($n.ToLowerInvariant()) -and (Test-Path -LiteralPath $pf -PathType Leaf)) { Remove-Item -LiteralPath $pf -Force -ErrorAction Stop }
+    }
+    foreach ($d in $CodeBackupDirs) {
+        $pd = Join-Path $Program $d
+        if (-not (Test-Path -LiteralPath $pd -PathType Container)) { continue }
+        foreach ($f in (Get-CodeTree $pd).files) {
+            $rel = $d + "\" + $f.FullName.Substring($pd.Length).TrimStart("\")
+            if (-not $want.ContainsKey($rel.ToLowerInvariant())) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
         }
     }
+    foreach ($w in $want.Values) {
+        $dest = Join-Path $Program $w.rel
+        New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force -ErrorAction Stop | Out-Null
+        Copy-Item -LiteralPath $w.src -Destination $dest -Force -ErrorAction Stop
+    }
+    $bad = @()
+    foreach ($w in $want.Values) {
+        $dest = Join-Path $Program $w.rel
+        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { $bad += "нет файла $($w.rel)"; continue }
+        if ((Get-Item -LiteralPath $dest -Force).Length -ne $w.size -or (Get-Sha256Hex $dest) -ne (Get-Sha256Hex $w.src)) { $bad += "не совпал $($w.rel)" }
+    }
+    foreach ($n in @($NewRootFiles)) {
+        if (-not $want.ContainsKey($n.ToLowerInvariant()) -and (Test-Path -LiteralPath (Join-Path $Program $n) -PathType Leaf)) { $bad += "остался файл новой версии $n" }
+    }
+    foreach ($d in $CodeBackupDirs) {
+        $pd = Join-Path $Program $d
+        if (-not (Test-Path -LiteralPath $pd -PathType Container)) { continue }
+        foreach ($f in (Get-CodeTree $pd).files) {
+            $rel = $d + "\" + $f.FullName.Substring($pd.Length).TrimStart("\")
+            if (-not $want.ContainsKey($rel.ToLowerInvariant())) { $bad += "остался файл новой версии $rel" }
+        }
+    }
+    if ($bad.Count) { throw "после возврата кода найдены расхождения с копией ($($bad.Count)): $(@($bad | Select-Object -First 5) -join '; ')" }
+}
+# Сколько копий прежнего кода лежит в cache\program-backup и сколько байт они занимают (ссылки не обходятся).
+function Get-ProgramBackupSummary([string]$Dir) {
+    $count = 0; $bytes = 0L
+    if (Test-Path -LiteralPath $Dir -PathType Container) {
+        foreach ($d in @((New-Object IO.DirectoryInfo $Dir).GetDirectories())) {
+            $count++
+            foreach ($f in (Get-CodeTree $d.FullName).files) { $bytes += [long]$f.Length }
+        }
+    }
+    return @{ count = $count; bytes = $bytes }
 }
 # Пакеты из pip freeze прежнего окружения, которых нет в новом (кроме pip, setuptools, wheel и сборок onnxruntime —
 # ими управляет установщик): строки freeze как есть, для переноса с теми же версиями.
@@ -583,6 +681,10 @@ function Get-MissingFromFreeze([string[]]$Before, [string[]]$After) {
     }
     return $missing
 }
+# Строки freeze, которые установщик перенести не может (editable, ссылки на каталоги и прочее, начинающееся с "-").
+function Get-FreezeNotCarried([string[]]$Before) {
+    return @(@($Before) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_.StartsWith("-") })
+}
 # Откат: kind "dir" — каталог $Path заменён, резерв $Bak; kind "code" — код программы в $Path, копия в $Bak, $Extra — файлы корня новой версии.
 function Add-Rollback([string]$What, [string]$Path, [string]$Bak, [string]$Kind = "dir", [string[]]$Extra = @()) {
     [void]$script:Rollbacks.Add(@{ what = $What; path = $Path; bak = $Bak; kind = $Kind; extra = $Extra })
@@ -590,19 +692,26 @@ function Add-Rollback([string]$What, [string]$Path, [string]$Bak, [string]$Kind 
 # Откаты в обратном порядке; сбой одного не мешает остальным. Когда всё возвращено — проверка итога: запускается ли прежняя
 # программа ($script:ProgramDir; код, .venv и runtime — пара, проверяется после восстановления всех). Возвращает названия вернувшихся.
 function Invoke-Rollbacks {
-    $done = @()
+    $done = @(); $failed = 0
     for ($i = $script:Rollbacks.Count - 1; $i -ge 0; $i--) {
         $r = $script:Rollbacks[$i]
         try {
             if ($r.kind -eq "code") { Restore-ProgramCode $r.path $r.bak $r.extra } else { Restore-FromBackup $r.path $r.bak }
             $done += $r.what
         }
-        catch { Write-Host "  откат не удался ($($r.what)): $($_.Exception.Message). Резерв остался: $($r.bak)" -ForegroundColor Red }
+        catch { $failed++; Write-Host "  откат не удался ($($r.what)): $($_.Exception.Message). Резерв остался: $($r.bak)" -ForegroundColor Red }
     }
     $script:Rollbacks.Clear()
-    if ($done.Count -and $script:ProgramDir -and (Test-Path -LiteralPath (Join-Path $script:ProgramDir ".venv\Scripts\python.exe"))) {
-        $runs = Test-ProgramRuns $script:ProgramDir
-        if ($runs) { Write-Host "  прежняя программа запускается (проверка: импорт server.py прежним Python): да" -ForegroundColor Green }
+    if ($failed) {
+        Write-Host "  ОТКАТ НЕ ПОДТВЕРЖДЁН: часть возвращена не полностью (выше). Резервы на месте; отправьте этот вывод." -ForegroundColor Red
+    }
+    elseif ($done.Count -and $script:ProgramDir) {
+        if (-not (Test-Path -LiteralPath (Join-Path $script:ProgramDir ".venv\Scripts\python.exe"))) {
+            Write-Host "  запуск прежней программы не проверен: в возвращённой .venv нет python.exe (возвращено и сверено: $($done -join ', '))" -ForegroundColor Yellow
+        }
+        elseif (Test-ProgramRuns $script:ProgramDir) {
+            Write-Host "  прежняя программа запускается (проверка: импорт server.py прежним Python): да" -ForegroundColor Green
+        }
         else { Write-Host "  ОТКАТ НЕ ПОДТВЕРЖДЁН: прежняя программа не запускается или проверка не удалась. Резервы на месте; отправьте этот вывод." -ForegroundColor Red }
     }
     return $done
@@ -1227,15 +1336,13 @@ if ($Source -ne $Target) {
         }
     }
     # Копия прежнего кода перед копированием: при ошибке до шага 8 откат возвращает код вместе с .venv и runtime (парой).
-    # Хранятся три последние копии: cache\program-backup\<метка>.
+    # Копии лежат в cache\program-backup\<метка>; установщик их не удаляет и не сокращает (решение о них — за владельцем).
     if ($isUpdate -and -not $AcceptanceCopyOnly) {
         $codeBak = Join-Path $Target ("cache\program-backup\" + $runtimeStamp)
-        try { Backup-ProgramCode $Target $codeBak }
+        try { Backup-ProgramCode $Target $codeBak $rootFiles }
         catch { Fail "Не удалось сохранить прежний код программы: $($_.Exception.Message)`nНичего не изменено." }
         Add-Rollback "код программы" $Target $codeBak "code" $rootFiles
         Write-Host "  прежний код программы сохранён: $codeBak" -ForegroundColor DarkGray
-        Get-ChildItem -LiteralPath (Split-Path $codeBak -Parent) -Directory | Sort-Object Name -Descending | Select-Object -Skip 3 |
-            ForEach-Object { try { Remove-DirNoFollow $_.FullName } catch { } }
     }
     Sync-NameCase $Source $Target -Only $rootFiles
     foreach ($f in $rootFiles) {
@@ -1445,6 +1552,12 @@ if ($migrating -and $freezeBefore) {
                 }
             }
         }
+    }
+}
+if ($migrating -and $freezeBefore) {
+    foreach ($l in (Get-FreezeNotCarried $freezeBefore)) {
+        Write-Host "  не перенесено: $l" -ForegroundColor Yellow
+        $script:InstallProblems += "не перенесено из прежнего окружения: $l"
     }
 }
 if ($freezeBefore) {
@@ -1677,7 +1790,13 @@ if ($isUpdate) { Write-Host "После обновления перезапус�
 if ($venvBak) {
     Write-Host "`nПереход на Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion) выполнен. Прежняя .venv сохранена: $venvBak" -ForegroundColor Yellow
     Write-Host "  Установщик её не удаляет: удалите папку сами, когда убедитесь, что всё работает (она занимает около 1–2 ГБ)."
-    Write-Host "  Вернуться назад вручную (приложение ИИ-агента закрыто): удалите $Target\.venv и переименуйте резерв в .venv; прежний код программы лежит в $codeBak — скопируйте его содержимое поверх папки программы (или запустите install.ps1 прежней версии из клона)." -ForegroundColor DarkGray
+    $rtHint = ""
+    if ($runtimeBak) { $rtHint = "; 3) удалите $runtimeDir и переименуйте $runtimeBak в runtime" }
+    Write-Host "  Вернуться назад вручную (приложение ИИ-агента закрыто; порядок как у автоматического отката): 1) удалите $Target\.venv и переименуйте резерв $venvBak в .venv; 2) скопируйте содержимое $codeBak поверх папки программы и удалите файлы новой версии, которых нет в копии (или запустите install.ps1 прежней версии из клона)$rtHint." -ForegroundColor DarkGray
+}
+$pbSummary = Get-ProgramBackupSummary (Join-Path $Target "cache\program-backup")
+if ($pbSummary.count) {
+    Write-Host ("Копии прежнего кода в $Target\cache\program-backup: {0} шт., {1} МБ. Установщик их не удаляет и не сокращает; удалять их — решение владельца." -f $pbSummary.count, [math]::Round($pbSummary.bytes / 1MB, 1)) -ForegroundColor DarkGray
 }
 if ($storeOk -eq $false) {
     Write-Host "Установка завершена, но база записей не готова (см. шаг 8): $storeMessage Код выхода 2." -ForegroundColor Yellow

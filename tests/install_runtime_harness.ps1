@@ -18,7 +18,7 @@ Check "installer parses" (-not $errs)
 $wanted = @("WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Get-FreezePins",
             "Move-ToBackup", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks", "Test-IsLink", "Test-ProgramRuns", "Backup-ProgramCode", "Restore-ProgramCode",
-            "Get-MissingFromFreeze", "Fail")
+            "Get-MissingFromFreeze", "Get-FreezeNotCarried", "Get-Sha256Hex", "Get-CodeTree", "Get-ProgramBackupSummary", "Fail")
 $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
@@ -206,29 +206,114 @@ Check "program: a server.py that fails is not running" (-not (Test-ProgramRuns $
 Check "program: no .venv is not running" (-not (Test-ProgramRuns (Join-Path $base "none")))
 Check "program: check leaves no temporary folder and restores the data variable" ((@(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter "rt-check-*" -ErrorAction SilentlyContinue).Count -eq $tmpBefore) -and ($env:RUS_TRANSCRIBER_DATA -eq $dataBefore))
 
-$pc = Join-Path $base "prog-code"; New-Item -ItemType Directory $pc | Out-Null
-foreach ($d in @("tools", "docs", "tests")) { New-Item -ItemType Directory (Join-Path $pc $d) | Out-Null }
-Set-Content "$pc\server.py" "old server"; Set-Content "$pc\README.md" "old readme"; Set-Content "$pc\build-info.json" "{}"
-Set-Content "$pc\tools\a.py" "old tool"; Set-Content "$pc\docs\g.md" "old guide"; Set-Content "$pc\tests\t.py" "old test"
-Set-Content "$pc\my-recording.mp3" "audio"
+# Copy-Item, который по команде портит копию (сбой «молча»: без ошибки, но файл неполный) — проверка сверки до и после возврата кода
+$script:CorruptCopy = ""
+function Copy-Item {
+    Microsoft.PowerShell.Management\Copy-Item @args
+    if ($script:CorruptCopy) {
+        $d = $null
+        for ($k = 0; $k -lt $args.Count; $k++) { if ("$($args[$k])" -ieq "-Destination") { $d = [string]$args[$k + 1] } }
+        if ($d -and $d -like "*$($script:CorruptCopy)*" -and (Test-Path -LiteralPath $d -PathType Leaf)) { [IO.File]::WriteAllBytes($d, [byte[]](1, 2, 3)) }
+    }
+}
+function New-CodeTree([string]$Dir) {
+    New-Item -ItemType Directory $Dir | Out-Null
+    foreach ($d in @("tools", "docs", "tests")) { New-Item -ItemType Directory (Join-Path $Dir $d) | Out-Null }
+    Set-Content "$Dir\server.py" "old server"; Set-Content "$Dir\README.md" "old readme"; Set-Content "$Dir\build-info.json" "{}"
+    Set-Content "$Dir\other.md" "root md"; Set-Content "$Dir\settings-copy.json" "root json"
+    Set-Content "$Dir\my_notes.py" "user script"; Set-Content "$Dir\page.html" "html"; Set-Content "$Dir\t.tsv" "tsv"; Set-Content "$Dir\run.ps1" "ps"
+    Set-Content "$Dir\tools\a.py" "old tool"; Set-Content "$Dir\docs\g.md" "old guide"; Set-Content "$Dir\docs\c.json" "{}"; Set-Content "$Dir\tests\t.py" "old test"
+    Set-Content "$Dir\my-recording.mp3" "audio"
+}
+$pc = Join-Path $base "prog-code"; New-CodeTree $pc
 $cb = Join-Path $base "code-backup"
-Backup-ProgramCode $pc $cb
-Check "code backup: program files and folders copied, user audio not" ((Test-Path "$cb\server.py") -and (Test-Path "$cb\build-info.json") -and (Test-Path "$cb\tools\a.py") -and (Test-Path "$cb\docs\g.md") -and -not (Test-Path "$cb\my-recording.mp3"))
-Check "code backup: an existing backup folder is refused" (Throws { Backup-ProgramCode $pc $cb })
+Backup-ProgramCode $pc $cb @("README.md", "build-info.json")
+Check "code backup: root .py .html .tsv .ps1 (also files not in the delivery) and the delivery's README and build-info are copied" ((Test-Path "$cb\server.py") -and (Test-Path "$cb\my_notes.py") -and (Test-Path "$cb\page.html") -and (Test-Path "$cb\t.tsv") -and (Test-Path "$cb\run.ps1") -and (Test-Path "$cb\README.md") -and (Test-Path "$cb\build-info.json"))
+Check "code backup: other root .md and .json and user audio are not copied" (-not (Test-Path "$cb\other.md") -and -not (Test-Path "$cb\settings-copy.json") -and -not (Test-Path "$cb\my-recording.mp3"))
+Check "code backup: tools, tests, docs (with .md and .json inside) are copied whole" ((Test-Path "$cb\tools\a.py") -and (Test-Path "$cb\docs\g.md") -and (Test-Path "$cb\docs\c.json") -and (Test-Path "$cb\tests\t.py"))
+Check "code backup: an existing backup folder is refused" (Throws { Backup-ProgramCode $pc $cb @() })
+$sum = Get-ProgramBackupSummary (Split-Path $cb -Parent)
+Check "backup summary: counts the folders and bytes of copies in a folder of copies" ($sum.count -ge 1 -and $sum.bytes -gt 0)
+$sumNone = Get-ProgramBackupSummary (Join-Path $base "no-such-backups")
+Check "backup summary: no folder is zero copies" ($sumNone.count -eq 0 -and $sumNone.bytes -eq 0)
 # «обновление»: новый код, новый файл корня, новый файл в tools, пропавший guide, новая папка examples
-Set-Content "$pc\server.py" "NEW server"; Set-Content "$pc\newmod.py" "new module"; Set-Content "$pc\tools\newtool.py" "new tool"
+Set-Content "$pc\server.py" "NEW server"; Set-Content "$pc\newmod.py" "new module"; Set-Content "$pc\tools\newtool.py" "new tool"; Set-Content "$pc\README.md" "NEW readme"
 Remove-Item "$pc\docs\g.md"; New-Item -ItemType Directory "$pc\examples" | Out-Null; Set-Content "$pc\examples\x.txt" "new example"
-Set-Content "$pc\user_notes.py" "user file made later"
-Restore-ProgramCode $pc $cb @("server.py", "newmod.py", "README.md")
-Check "code restore: old files back, files added by the new version removed" ((Get-Content "$pc\server.py") -eq "old server" -and (Get-Content "$pc\docs\g.md") -eq "old guide" -and -not (Test-Path "$pc\newmod.py") -and -not (Test-Path "$pc\tools\newtool.py") -and -not (Test-Path "$pc\examples\x.txt") -and (Get-Content "$pc\tools\a.py") -eq "old tool")
-Check "code restore: user audio and a root file outside the list stay" ((Test-Path "$pc\my-recording.mp3") -and (Test-Path "$pc\user_notes.py"))
-$lc = Join-Path $base "prog-linkcode"; New-Item -ItemType Directory "$lc\tools" -Force | Out-Null; Set-Content "$lc\server.py" "x"; Remove-Item "$lc\tools"
-cmd /c mklink /J "$lc\tools" "$lt" | Out-Null
-Check "code backup: a link in tools is refused and its target untouched" ((Throws { Backup-ProgramCode $lc (Join-Path $base "code-backup-link") }) -and (Test-Path $lt))
-cmd /c rmdir "$lc\tools" | Out-Null
+Set-Content "$pc\user_notes.txt" "user file made later"
+Restore-ProgramCode $pc $cb @("server.py", "newmod.py", "README.md", "build-info.json")
+Check "code restore: old files back (also README), files added by the new version removed" ((Get-Content "$pc\server.py") -eq "old server" -and (Get-Content "$pc\README.md") -eq "old readme" -and (Get-Content "$pc\docs\g.md") -eq "old guide" -and -not (Test-Path "$pc\newmod.py") -and -not (Test-Path "$pc\tools\newtool.py") -and -not (Test-Path "$pc\examples\x.txt") -and (Get-Content "$pc\tools\a.py") -eq "old tool")
+Check "code restore: user audio and a file outside the lists stay" ((Test-Path "$pc\my-recording.mp3") -and (Test-Path "$pc\user_notes.txt") -and (Test-Path "$pc\other.md"))
+
+# ссылка на любом уровне внутри docs — отказ до копирования, копия не создаётся, программа не тронута
+$lc = Join-Path $base "prog-linkcode"; New-CodeTree $lc
+New-Item -ItemType Directory "$lc\docs\sub\deep" -Force | Out-Null
+cmd /c mklink /J "$lc\docs\sub\deep\jn" "$lt" | Out-Null
+$lcb = Join-Path $base "code-backup-link"
+Check "code backup: a link deep inside docs is refused, no copy made, target untouched" ((Throws { Backup-ProgramCode $lc $lcb @() }) -and -not (Test-Path $lcb) -and (Test-Path $lt) -and (Test-Path "$lc\server.py"))
+$lcr = Join-Path $base "code-backup-for-restore"; New-Item -ItemType Directory $lcr | Out-Null; Set-Content "$lcr\server.py" "x"
+Check "code restore: a link deep inside docs is refused before anything is changed" ((Throws { Restore-ProgramCode $lc $lcr @() }) -and (Get-Content "$lc\server.py") -eq "old server")
+cmd /c rmdir "$lc\docs\sub\deep\jn" | Out-Null
+
+# нехватка места: запас больше, чем есть на диске → отказ без копии и без изменений
+$sc = Join-Path $base "prog-space"; New-CodeTree $sc
+$scb = Join-Path $base "code-backup-space"
+$msg = ""; try { Backup-ProgramCode $sc $scb @() 1125899906842624 } catch { $msg = $_.Exception.Message }
+Check "code backup: not enough free space is refused before copying, nothing created" ($msg -match "мало свободного места" -and -not (Test-Path $scb))
+
+# заблокированный файл: Copy-Item падает, копия удаляется, отказ с «программа не изменена»
+$kc = Join-Path $base "prog-locked"; New-CodeTree $kc
+$kcb = Join-Path $base "code-backup-locked"
+$lockFs = [IO.File]::Open("$kc\tools\a.py", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+$msg = ""; try { Backup-ProgramCode $kc $kcb @() } catch { $msg = $_.Exception.Message }
+$lockFs.Dispose()
+Check "code backup: a file that cannot be copied gives a refusal, the partial copy is removed" ($msg -match "программа не изменена" -and -not (Test-Path $kcb) -and (Get-Content "$kc\tools\a.py") -eq "old tool")
+
+# молчаливо неполная копия: сверка по размеру ловит, копия удаляется
+$mc = Join-Path $base "prog-short"; New-CodeTree $mc
+$mcb = Join-Path $base "code-backup-short"
+$script:CorruptCopy = "code-backup-short"
+$msg = ""; try { Backup-ProgramCode $mc $mcb @() } catch { $msg = $_.Exception.Message }
+$script:CorruptCopy = ""
+Check "code backup: a copy that does not match the source is caught by the comparison and removed" ($msg -match "копия не совпала" -and -not (Test-Path $mcb))
+
+# возврат кода: файл новой версии нельзя заменить (занят) — откат не удался; молчаливо неполный возврат — расхождение
+$rc = Join-Path $base "prog-rest"; New-CodeTree $rc
+$rcb = Join-Path $base "code-backup-rest"; Backup-ProgramCode $rc $rcb @("README.md")
+Set-Content "$rc\server.py" "NEW server"; Set-Content "$rc\tools\a.py" "NEW tool"
+$lockFs = [IO.File]::Open("$rc\tools\a.py", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+$msg = ""; try { Restore-ProgramCode $rc $rcb @() } catch { $msg = $_.Exception.Message }
+$lockFs.Dispose()
+Check "code restore: a file that cannot be overwritten makes the rollback fail" ($msg -ne "")
+$script:CorruptCopy = "prog-rest"
+$msg2 = ""; try { Restore-ProgramCode $rc $rcb @() } catch { $msg2 = $_.Exception.Message }
+$script:CorruptCopy = ""
+Check "code restore: a file that does not match the copy after the return is a failure with the list" ($msg2 -match "расхождения с копией" -and $msg2 -match "не совпал")
+Restore-ProgramCode $rc $rcb @()
+Check "code restore: a clean second attempt returns everything and passes the comparison" ((Get-Content "$rc\server.py") -eq "old server" -and (Get-Content "$rc\tools\a.py") -eq "old tool")
+$script:Rollbacks.Clear(); $script:ProgramDir = $null
+Set-Content "$rc\server.py" "NEW server"
+Add-Rollback "код программы" $rc $rcb "code" @()
+$script:CorruptCopy = "prog-rest"
+$rbOut3 = (Invoke-Rollbacks 6>&1 | Out-String)
+$script:CorruptCopy = ""
+Check "rollback: a code return that does not match the copy is not counted as returned and ends with NOT CONFIRMED" ($rbOut3 -match "откат не удался \(код программы\)" -and $rbOut3 -match "ОТКАТ НЕ ПОДТВЕРЖДЁН")
+
+# в возвращённой .venv нет python.exe — так и сказано, «запускается: да» не пишется
+$pv = Join-Path $base "prog-nopy"; New-Item -ItemType Directory $pv | Out-Null
+$pvCode = Join-Path $base "prog-nopy-code"; New-Item -ItemType Directory $pvCode | Out-Null; Set-Content "$pvCode\server.py" "x"
+New-Item -ItemType Directory "$pv\.venv" | Out-Null; New-Item -ItemType Directory "$pv\.venv.bak-1\Scripts" -Force | Out-Null; Set-Content "$pv\server.py" "new"
+$script:Rollbacks.Clear(); $script:ProgramDir = $pv
+Add-Rollback "код программы" $pv $pvCode "code" @()
+Add-Rollback ".venv" "$pv\.venv" "$pv\.venv.bak-1"
+$rbOut4 = (Invoke-Rollbacks 6>&1 | Out-String)
+Check "rollback: without a python in the restored .venv the result says the start was not checked" ($rbOut4 -match "запуск прежней программы не проверен" -and $rbOut4 -notmatch "запускается \(проверка")
+$script:ProgramDir = $null
 
 $mf = @(Get-MissingFromFreeze @("Extra_Pkg==1.0", "numpy==2.3.5", "gigaam @ https://example.invalid/m.zip#sha256=ab", "onnxruntime-directml==1.2", "pip==25.0", "old-url @ https://example.invalid/o.whl", "-e git+https://x#egg=x", "# c") @("numpy==2.3.6", "gigaam @ https://example.invalid/m.zip", "pip==26.0"))
 Check "missing packages: only what the new environment lacks, with the old lines; pip and onnxruntime builds are not carried" (($mf -join "|") -eq "Extra_Pkg==1.0|old-url @ https://example.invalid/o.whl")
+
+$nc = @(Get-FreezeNotCarried @("numpy==2.3.5", "-e git+https://x#egg=x", "  --find-links C:\wheels", "# c", ""))
+Check "freeze: lines that start with a dash are reported as not carried" ($nc.Count -eq 2 -and $nc[0] -like "-e *")
 
 # после отката проверяется итоговая пара: код + .venv; сначала всё возвращается, потом запуск
 $pr = Join-Path $base "prog-roll"; New-Program $pr "print('old ok')"
@@ -259,7 +344,7 @@ Check "build: a folder that was already in the download cache is left alone, our
 $q = Join-Path $base "failcase"; New-Item -ItemType Directory $q | Out-Null
 $qa = Join-Path $q ".venv"; New-Item -ItemType Directory "$qa.bak-1" | Out-Null; Set-Content "$qa.bak-1\old.txt" "old"; New-Item -ItemType Directory $qa | Out-Null
 $child = Join-Path $q "child.ps1"
-$funcs = ($defs | Where-Object { @("Fail", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks", "Restore-ProgramCode", "Test-IsLink", "Test-ProgramRuns", "Remove-DirNoFollow") -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n"
+$funcs = ($defs | Where-Object { @("Fail", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks", "Restore-ProgramCode", "Test-IsLink", "Test-ProgramRuns", "Remove-DirNoFollow", "Get-CodeTree", "Get-Sha256Hex") -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n"
 Set-Content $child ('$script:Rollbacks = New-Object System.Collections.ArrayList' + "`n" + $funcs + "`n" + 'Add-Rollback ".venv" "' + $qa + '" "' + $qa + '.bak-1"' + "`n" + 'Fail "test failure"' + "`n" + 'exit 0') -Encoding UTF8
 $shell = (Get-Process -Id $PID).Path
 $null = & $shell -NoProfile -ExecutionPolicy Bypass -File $child 2>&1
