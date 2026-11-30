@@ -122,5 +122,53 @@ class PinnedValuesTests(unittest.TestCase):
         self.assertIn('python-version: "%s"' % minor, workflow)
 
 
+class InstallerOrderTests(unittest.TestCase):
+    """Порядок шагов install.ps1, который нельзя проверить без запуска установщика: снимок пакетов → резерв .venv →
+    откат на случай ошибки → новая .venv; автооткат снимается только после проверки окружения, до шага «База записей»."""
+
+    def setUp(self):
+        self.text = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
+
+    def at(self, needle, start=0):
+        i = self.text.find(needle, start)
+        self.assertGreaterEqual(i, 0, needle)
+        return i
+
+    def test_venv_is_backed_up_after_the_freeze_and_before_the_new_one_is_made(self):
+        freeze = self.at("$freezeBefore = Get-PipFreeze")
+        backup = self.at("$venvBak = Move-ToBackup $venvDir", freeze)
+        rollback = self.at('Add-Rollback ".venv" $venvDir $venvBak', backup)
+        create = self.at("& $runtimePy -m venv $venvDir", rollback)
+        constraint = self.at("$env:PIP_CONSTRAINT = $constraintFile", backup)
+        self.assertLess(create, self.at('Step "6/11"'))
+        self.assertLess(constraint, self.at('Step "6/11"'))
+
+    def test_runtime_is_replaced_only_after_it_was_built_and_checked(self):
+        build = self.at('Build-PrivateRuntime "$runtimeDir.new"')
+        backup = self.at("$runtimeBak = Move-ToBackup $runtimeDir", build)
+        rollback = self.at('Add-Rollback "runtime" $runtimeDir $runtimeBak', backup)
+        switch = self.at('[IO.Directory]::Move("$runtimeDir.new", $runtimeDir)', rollback)
+        self.assertLess(switch, self.at('Step "4/11"'))
+
+    def test_rollback_is_released_after_the_environment_check_and_before_the_database_step(self):
+        check = self.at("$venvFacts = Get-RuntimeFacts $py", self.at('Step "7/11"'))
+        release = self.at("$script:Rollbacks.Clear()", check)
+        self.assertLess(release, self.at('Step "8/11"'))
+        self.assertLess(self.at("Remove-Item Env:PIP_CONSTRAINT", self.at('Step "7/11"')), release)
+
+    def test_fail_returns_the_old_state_before_exit(self):
+        fail = self.text[self.at("function Fail($msg)"):self.at("function Check($what)")]
+        self.assertLess(fail.index("Invoke-Rollbacks"), fail.index("exit 1"))
+
+    def test_system_python_is_not_searched_any_more(self):
+        for gone in ("Get-PyInfo", "$basePyExe", "winget install Python", "py -3"):
+            self.assertNotIn(gone, self.text, gone)
+
+    def test_acceptance_mode_skips_the_runtime(self):
+        block = self.text[self.at("$runtimeDir = Join-Path $Target"):self.at('Step "4/11"')]
+        self.assertIn("if ($AcceptanceCopyOnly)", block)
+        self.assertLess(block.index("if ($AcceptanceCopyOnly)"), block.index("Build-PrivateRuntime"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -36,6 +36,8 @@
 прежние версии пакетов окружения — из снимка `cache\pip-freeze\before-update-*.txt` в папке
 программы (`.venv\Scripts\python.exe -m pip install -r <снимок>`).
 
+Python и SQLite (с 30.11.2026, решение владельца: «мне 3.13 и всем 3.54.1»): программа работает только на Python 3.13 с `sqlite3.dll` 3.54.1 из частного `runtime` в папке программы (шаг 3 установщика; закреплённые выпуск и хэши — таблица `$RuntimeSpec` в `install.ps1`, повторена в `THIRD_PARTY_NOTICES.md` и CI). Системный Python не нужен и не используется. Первый запуск на установке со старым Python (`.venv` не на `runtime`) делает переход: прежняя `.venv` уходит в `.venv.bak-<метка>` переименованием, новая строится с теми же версиями пакетов (ограничения pip из freeze, `cache\pip-constraints.txt`), до шага 8 любая ошибка возвращает прежние `.venv` и `runtime` (`Fail` → `Invoke-Rollbacks`), резервы установщик не удаляет. Новый выпуск Python или SQLite — отдельный PR: новые хэши в `install.ps1`, `THIRD_PARTY_NOTICES.md` и `tests.yml` (их сверяет `tests/test_install_runtime.py`). Итог каждой установки — в `runtime\runtime-info.json` и в разделе `runtime` самопроверки; окно выбора записи без tkinter — `file_dialog.py`.
+
 Установщик сам проверяет источник: коммит должен быть в `origin/main` (по последнему
 `git fetch`) или под тегом, без незакоммиченных изменений. Иначе он спрашивает человека, а без
 терминала отказывает, пока не указан `-AllowUnreviewedSource`. Ставить код из рабочей ветки

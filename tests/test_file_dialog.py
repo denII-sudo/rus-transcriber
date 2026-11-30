@@ -1,15 +1,23 @@
 """Окно выбора записи без tkinter (file_dialog.py): структура вызова, фильтр, запуск из workflow_page."""
+import atexit
 import ctypes
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import file_dialog
-import workflow_page
-
 ROOT = Path(__file__).resolve().parent.parent
+# как во всех модулях тестов: временная папка данных задаётся ДО первого импорта программы
+_DATA_TMP = tempfile.mkdtemp(prefix="rt-data-")
+os.environ["RUS_TRANSCRIBER_DATA"] = _DATA_TMP
+atexit.register(shutil.rmtree, _DATA_TMP, ignore_errors=True)
+sys.path.insert(0, str(ROOT))
+
+import file_dialog  # noqa: E402
+import workflow_page  # noqa: E402
 
 
 class FileDialogTests(unittest.TestCase):
