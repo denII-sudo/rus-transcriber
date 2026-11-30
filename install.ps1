@@ -498,6 +498,12 @@ function Restore-FromBackup([string]$Path, [string]$Bak) {
     }
     [IO.Directory]::Move($Bak, $Path)
 }
+# Запускается ли Python из $PyExe (после отката: вернули не просто папку, а работающее окружение).
+function Test-PythonRuns([string]$PyExe) {
+    if (-not (Test-Path -LiteralPath $PyExe -PathType Leaf)) { return $false }
+    try { $out = @(& $PyExe -I -c "import sys, sqlite3; print('ok')" 2>$null); return ($LASTEXITCODE -eq 0 -and ([string]($out | Select-Object -Last 1)).Trim() -eq "ok") }
+    catch { return $false }
+}
 function Add-Rollback([string]$What, [string]$Path, [string]$Bak) {
     [void]$script:Rollbacks.Add(@{ what = $What; path = $Path; bak = $Bak })
 }
@@ -506,7 +512,13 @@ function Invoke-Rollbacks {
     $done = @()
     for ($i = $script:Rollbacks.Count - 1; $i -ge 0; $i--) {
         $r = $script:Rollbacks[$i]
-        try { Restore-FromBackup $r.path $r.bak; $done += $r.what }
+        try {
+            Restore-FromBackup $r.path $r.bak; $done += $r.what
+            if ($r.what -eq ".venv") {
+                $runs = Test-PythonRuns (Join-Path $r.path "Scripts\python.exe")
+                Write-Host ("  прежняя .venv запускается: " + $(if ($runs) { "да" } else { "НЕТ — отправьте этот вывод, резерв вернулся на место" })) -ForegroundColor $(if ($runs) { "Green" } else { "Red" })
+            }
+        }
         catch { Write-Host "  откат не удался ($($r.what)): $($_.Exception.Message). Резерв остался: $($r.bak)" -ForegroundColor Red }
     }
     $script:Rollbacks.Clear()

@@ -17,7 +17,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens,
 Check "installer parses" (-not $errs)
 $wanted = @("WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Get-FreezePins",
-            "Move-ToBackup", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks", "Fail")
+            "Move-ToBackup", "Restore-FromBackup", "Add-Rollback", "Invoke-Rollbacks", "Test-PythonRuns", "Fail")
 $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
@@ -178,6 +178,18 @@ Add-Rollback "missing" (Join-Path $prog "C") (Join-Path $prog "C.bak-none")
 Add-Rollback "B" $p2 "$p2.bak-1"
 $done = @(Invoke-Rollbacks)
 Check "rollbacks: all that can be restored are restored, the failing one is skipped" (($done -join ",") -eq "B,A" -and (Test-Path "$p1\old.txt") -and (Test-Path "$p2\old.txt") -and $script:Rollbacks.Count -eq 0)
+
+# после отката проверяется, что вернувшееся окружение запускается
+Check "runs: real python runs" (Test-PythonRuns $pyReal)
+Check "runs: missing file and a file that is not python do not" (-not (Test-PythonRuns (Join-Path $base "none\python.exe")) -and -not (Test-PythonRuns $fake))
+$rv = Join-Path $base "rbvenv"; New-Item -ItemType Directory "$rv.bak-1\Scripts" -Force | Out-Null; Set-Content "$rv.bak-1\Scripts\python.exe" "not python"
+$script:Rollbacks.Clear(); Add-Rollback ".venv" $rv "$rv.bak-1"
+$rbOut = (Invoke-Rollbacks 6>&1 | Out-String)
+Check "rollback of .venv says that the restored python does not run" ($rbOut -match "запускается: НЕТ")
+$rv2 = Join-Path $base "rbvenv2"; & $pyReal -m venv --without-pip "$rv2.bak-1"
+$script:Rollbacks.Clear(); Add-Rollback ".venv" $rv2 "$rv2.bak-1"
+$rbOut2 = (Invoke-Rollbacks 6>&1 | Out-String)
+Check "rollback of .venv reports a restored python that runs" ($rbOut2 -match "запускается: да")
 
 # ---------- Fail возвращает прежнее состояние до выхода ----------
 $q = Join-Path $base "failcase"; New-Item -ItemType Directory $q | Out-Null
