@@ -500,7 +500,7 @@ class Report(Case):
 
     def test_report_counts_repaired_places(self):
         """С265c-5: отчёт показывает, сколько мест уже исправлено ремонтом."""
-        with record() as (jp, md, _version, db, rid):
+        with record() as (jp, _md, _version, db, rid):
             self.assertEqual(report(db)["repaired"], 0)
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
