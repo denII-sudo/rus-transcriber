@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import SILENCE, files, questions, result  # noqa: E402
 
-core = six.core
+core_apply = six.core_apply
 recordings = six.recordings
 review_pack = six.review_pack
 transcript = six.transcript
@@ -116,7 +116,7 @@ class Apply(six.Case):
         return rep
 
     def outcome(self, jp, md):
-        rep = core.apply_answers_files(jp, md)
+        rep = core_apply.apply_answers(jp, md)
         return self.outcomes(rep)["r1"]["outcome"], rep
 
     @staticmethod

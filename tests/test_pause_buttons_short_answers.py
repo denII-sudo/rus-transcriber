@@ -24,6 +24,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import documents  # noqa: E402
 import freeform  # noqa: E402
 import recordings  # noqa: E402
@@ -181,9 +182,9 @@ class Case(unittest.TestCase):
 
     def apply(self, jp, md):
         """Применить ответы как человек; повторный запуск ничего не меняет (тест 16)."""
-        rep = core.apply_answers_files(jp, md)
+        rep = core_apply.apply_answers(jp, md)
         before = transcript.load(jp)
-        again = core.apply_answers_files(jp, md)
+        again = core_apply.apply_answers(jp, md)
         self.assertEqual(transcript.load(jp), before, "повторный запуск изменил стенограмму")
         self.assertEqual({k: v["outcome"] for k, v in self.outcomes(again).items()},
                          {k: v["outcome"] for k, v in self.outcomes(rep).items()})
@@ -282,7 +283,7 @@ class PauseButtonsApplyTests(Case):
         # К-3 (К-а1): кнопка против слов паузы — свой исход listen_mismatch (новое — только в режиме базы)
         with files("sqlite", result(inside=True)) as (jp, md, version):
             self.press(jp, version, SILENCE)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r1"]
             self.assertEqual(row["outcome"], "listen_mismatch", rep.get("outcomes"))
             self.assertIn("в паузе есть слова", row.get("detail", ""))
@@ -309,7 +310,7 @@ class PauseButtonsApplyTests(Case):
                         transcript.edit_span(jp, md, 3.0, 3.2, "тот", by="human")
                     else:
                         transcript.edit_span(jp, md, 0.5, 1.05, "начала", by="human")
-                    rep = core.apply_answers_files(jp, md)
+                    rep = core_apply.apply_answers(jp, md)
                     row = self.outcomes(rep)["r1"]
                     self.assertEqual(row["outcome"], want, rep.get("outcomes"))
                     if where == "interval":
@@ -443,7 +444,7 @@ class PauseButtonsApplyTests(Case):
         """Тест 8: слово в паузе после «только междометия» — место открыто, пометки нет."""
         with files("sqlite") as (jp, md, version):
             self.press(jp, version, INTERJECTIONS)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             transcript.edit_span(jp, md, 1.4, 1.6, "ой", speaker="Анна", by="human")
             item = self.place_of(jp, "r1")
             self.assertEqual(item["status"], "open")

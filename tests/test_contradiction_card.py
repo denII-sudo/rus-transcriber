@@ -17,6 +17,7 @@ import test_pause_buttons_short_answers as six
 from test_pause_buttons_short_answers import BACKENDS, files
 
 core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 transcript = six.transcript
 
@@ -38,13 +39,13 @@ class Base(six.Case):
     def answer_r4(self, jp, md, version):
         """Человек на карточке r4 выбрал «Заменить на «тот»»: слово w5 «та» → «тот» (правка карточки)."""
         self.press(jp, version, "Заменить на «тот»", "r4")
-        core.apply_answers_files(jp, md)
+        core_apply.apply_answers(jp, md)
         self.assertEqual(self.word(jp, "w5")["w"], "тот")
 
     def answer_r2_as_is(self, jp, md, version):
         """Человек на карточке r2 выбрал «Оставить как есть»: слово w2 «вот» подтверждено без правки."""
         self.press(jp, version, "Оставить как есть", "r2")
-        core.apply_answers_files(jp, md)
+        core_apply.apply_answers(jp, md)
         word = self.word(jp, "w2")
         self.assertNotIn("edited", word)
         self.assertEqual(word.get("by"), "human")
@@ -144,7 +145,7 @@ class ProposalInsteadOfRefusalTests(Base):
         for backend in ("sqlite",):
             with self.subTest(backend=backend), files(backend, data) as (jp, md, version):
                 self.press(jp, version, "Заменить на «тот»", "r4")
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
                 self.assertEqual(self.word(jp, "w5")["w"], "тот")
                 self.assertNotIn("contradiction", self.place_of(jp, "r4"))
@@ -205,7 +206,7 @@ class ProposalInsteadOfRefusalTests(Base):
                 self.assertEqual((c["confirmed"]["via"], c["confirmed"]["card"]), ("edit_span", "span@0.50"))
                 self.assertEqual([(p["by"], p["via"]) for p in c["proposals"]], [("human", "edit_span")])
                 self.choose(jp, version, "r5", ACCEPT)
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 self.assertEqual(self.word(jp, "w1")["w"], "начали")
 
     def test_without_pack_the_card_waits_for_the_build(self):
@@ -285,7 +286,7 @@ class ChoiceTests(Base):
                 with self.subTest(backend=backend, choice=prefix), files(backend) as (jp, md, version):
                     self.contradicted(jp, md, version)
                     self.choose(jp, version, "r4", prefix)
-                    rep = core.apply_answers_files(jp, md)
+                    rep = core_apply.apply_answers(jp, md)
                     self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
                     self.assertEqual(self.word(jp, "w5")["w"], text)
                     place = self.place_of(jp, "r4")
@@ -300,7 +301,7 @@ class ChoiceTests(Base):
             with self.subTest(backend=backend, how="own"), files(backend) as (jp, md, version):
                 self.contradicted(jp, md, version)
                 self.save(jp, version, "r4", rev=self.card(jp, "r4")["rev"], text="те")
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
                 self.assertEqual(self.word(jp, "w5")["w"], "те")
                 self.assertEqual(self.place_of(jp, "r4")["contradiction"]["proposals"], [])
@@ -309,7 +310,7 @@ class ChoiceTests(Base):
             with self.subTest(backend=backend, how="human"), files(backend) as (jp, md, version):
                 self.contradicted(jp, md, version)
                 self.save(jp, version, "r4", rev=self.card(jp, "r4")["rev"], kind="human")
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 place = self.place_of(jp, "r4")
                 self.assertEqual(place["status"], "human")
                 self.assertEqual(self.word(jp, "w5")["w"], "тот")
@@ -329,7 +330,7 @@ class ChoiceTests(Base):
                 self.assertIn("правкой отрезка человека", transcript.overwrite_refusal(w1, data, "human", "r3"))
                 self.assertIsNotNone(transcript.overwrite_refusal(w1, data, "claude", "r5"))
                 self.choose(jp, version, "r5", ACCEPT)
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(self.outcomes(rep)["r5"]["outcome"], "applied", rep.get("outcomes"))
                 self.assertEqual(self.word(jp, "w1")["w"], "начало")
 
@@ -343,7 +344,7 @@ class ChoiceTests(Base):
                 data = transcript.load(jp)
                 next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")["w"] = "тота"
                 transcript.save(data, jp)
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertNotEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
                 self.assertEqual(self.word(jp, "w5")["w"], "тота")
                 self.assertEqual(self.card(jp, "r4")["rev"], rev + 1)
@@ -358,7 +359,7 @@ class ChoiceTests(Base):
             data = transcript.load(jp)
             next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")["w"] = "тота"
             transcript.save(data, jp)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "source_conflict", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "тота")
             self.assertEqual(self.card(jp, "r4")["rev"], rev + 1)
@@ -374,7 +375,7 @@ class ChoiceTests(Base):
             w5 = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")
             w5["s"], w5["e"] = 3.01, 3.19
             transcript.save(data, jp)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "тут")
 
@@ -390,13 +391,13 @@ class ChoiceTests(Base):
         for backend in ("sqlite",):
             with self.subTest(backend=backend), files(backend, data, qs) as (jp, md, version):
                 self.press(jp, version, "Оставить как есть", "r4")
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
                 self.not_written(rep, "r4")
                 self.assertEqual(self.contradiction(jp, "r4")["words"], ["w5"])
                 self.assertEqual(self.card(jp, "r4")["word_ids"], ["w5"])
                 self.choose(jp, version, "r4", ACCEPT)
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
                 self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "тут"])
                 place = self.place_of(jp, "r4")
@@ -408,10 +409,10 @@ class ChoiceTests(Base):
             with self.subTest(backend=backend), files(backend) as (jp, md, version):
                 self.contradicted(jp, md, version)
                 self.choose(jp, version, "r4", ACCEPT)
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 self.assertEqual(self.word(jp, "w5")["w"], "тут")
                 self.save(jp, version, "r4", rev=self.card(jp, "r4")["rev"], kind="revert")
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "reverted", rep.get("outcomes"))
                 self.assertEqual(self.word(jp, "w5")["w"], "тот")
 
@@ -431,7 +432,7 @@ class HumanNoteTests(Base):
                 item = self.card(jp, "r4")
                 option = next(n for n, o in enumerate(item["options"]) if o["label"].startswith(ACCEPT))
                 self.save(jp, version, "r4", rev=item["rev"], option=option, human_note=self.NOTE)
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
                 self.assertEqual(self.word(jp, "w5")["w"], "тут")       # «да» в примечании — не ответ
                 self.assertEqual(review_pack.answers_state(jp)["answers"]["r4"]["human_note"], self.NOTE)

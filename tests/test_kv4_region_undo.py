@@ -20,7 +20,7 @@ import test_cards_ui_buttons as ui  # noqa: E402  (страница в Node)
 import test_card_findings_behavior as fcb  # noqa: E402  (К-23: ноутбук и облако расходились)
 import db_record as DB  # noqa: E402  (У-2а: запись в базе вместо файлов без базы)
 
-import core  # noqa: E402
+import core_apply  # noqa: E402
 import review_pack  # noqa: E402
 import transcript  # noqa: E402
 
@@ -78,7 +78,7 @@ class LaterChanges(base.AnswerOutcomeCase):
                 self.apply(jp, md)
                 transcript.edit_span(jp, md, 0.7, 1.0, "ручное", by="human")      # место r2, та же реплика
                 self.save(jp, version, kind="revert")
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.check_outcomes(jp, rep)
                 self.assertEqual(self.outcomes(rep)["r1"], "reverted")
                 self.assertEqual(self.words(jp), ["тест", "ручное"])
@@ -96,7 +96,7 @@ class LaterChanges(base.AnswerOutcomeCase):
                 transcript.edit_span(jp, md, 0.2, 0.5, "ручное", by="human")
                 later = transcript.load(jp)
                 self.save(jp, version, kind="revert")
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(self.outcomes(rep)["r1"], "undo_conflict")
                 self.assertEqual(transcript.load(jp)["segments"], later["segments"])
                 self.assertEqual(transcript.load(jp)["edits"], later["edits"])
@@ -405,7 +405,7 @@ class RollbackInDatabase(base.AnswerOutcomeCase):
 
         with mock.patch.object(transcript, "apply_review", side_effect=fails), \
                 mock.patch.object(review_pack, "apply_free", side_effect=free_fails):
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
         self.check_outcomes(jp, rep)
         return before, rep
 
@@ -447,7 +447,7 @@ class RollbackInDatabase(base.AnswerOutcomeCase):
             self.apply(jp, md)
             before = self.words(jp)
             self.save(jp, version, text="согласен")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.check_outcomes(jp, rep)
             row = next(r for r in rep["outcomes"] if r["id"] == "r1")
             self.assertEqual(row["outcome"], "hint")
@@ -520,7 +520,7 @@ class ConfirmedThenUndoKeepsNeighbour(fcb.Base):
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(len(transcript.load(jp)["segments"]), 1, "r3 и r4 — в одной реплике")
             self.save(jp, version, "r4", kind="revert")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "reverted", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "та")
             self.assertEqual(self.word(jp, "w3")["w"], "дальнейшем", "отмена r4 сняла ответ r3")
@@ -609,7 +609,7 @@ class WordCountAnswer(base.AnswerOutcomeCase):
             later = transcript.load(jp)
             self.assertEqual(self.words(jp)[0], "ручное")
             self.save(jp, version, aid="r1", kind="revert")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r1"], "undo_conflict")
             self.assertEqual(transcript.load(jp)["segments"], later["segments"])
 

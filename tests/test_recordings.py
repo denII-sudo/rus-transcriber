@@ -77,13 +77,13 @@ class AnswerRevisionGuardTests(unittest.TestCase):
             manifest = copy.deepcopy(review_pack.manifest(jp))
             transcript.edit_span(jp, md, 0.8, 1.0, "последний", by="human")
             self.answer(jp, pack)
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertEqual(result["applied_from_answers"], 1)
             self.assertEqual(helper.card_state(jp)[0], ["первый", "два", "последний"])
             self.assertEqual(review_pack.manifest(jp), manifest)
             review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "kind": "revert"}],
                                     "local", trusted_actor="human")
-            self.assertEqual(core.apply_answers_files(jp, md)["reverted"], ["r1"])
+            self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
             self.assertEqual(helper.card_state(jp)[0], ["один", "два", "последний"])
 
     def test_late_edit_blocks_option_and_free(self):
@@ -94,7 +94,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
                 transcript.edit_span(jp, md, 0.2, 0.4, "ручной", by="human")
                 before = copy.deepcopy(transcript.load(jp)["segments"])
                 self.answer(jp, pack, free=free)
-                result = core.apply_answers_files(jp, md)
+                result = core_apply.apply_answers(jp, md)
                 self.assertEqual(transcript.load(jp)["segments"], before)
                 self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
                 self.assertEqual(result["applied_from_answers"], 0)
@@ -108,7 +108,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
                 transcript.edit_span(jp, md, 0.2, 0.7, "вместе", by="human")
                 before = copy.deepcopy(transcript.load(jp)["segments"])
                 self.answer(jp, pack)
-                result = core.apply_answers_files(jp, md)
+                result = core_apply.apply_answers(jp, md)
                 self.assertEqual(transcript.load(jp)["segments"], before)
                 self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
                 self.assertTrue(result.get("revision_conflicts"))
@@ -152,7 +152,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
             self.answer(jp, pack)
             before = copy.deepcopy(transcript.load(jp)["segments"])
             with mock.patch.object(core_apply, "_answer_source_snapshot", return_value=None):
-                result = core.apply_answers_files(jp, md)
+                result = core_apply.apply_answers(jp, md)
             self.assertTrue(result["revision_conflicts"])
             self.assertEqual(transcript.load(jp)["segments"], before)
             self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
@@ -165,7 +165,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
                                           "kind": "free", "text": "один другой три"}],
                                     "local", trusted_actor="human")
             before = copy.deepcopy(transcript.load(jp)["segments"])
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertTrue(result.get("revision_conflicts"))
             self.assertEqual(transcript.load(jp)["segments"], before)
             self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
@@ -205,7 +205,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
                 before = copy.deepcopy(transcript.load(jp)["segments"])
                 review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
                                         "local", trusted_actor="human")
-                result = core.apply_answers_files(jp, md)
+                result = core_apply.apply_answers(jp, md)
                 self.assertEqual(transcript.load(jp)["segments"], before)
                 self.assertEqual(result["applied_from_answers"], 0)
                 self.assertTrue(result.get("revision_conflicts"))
@@ -221,7 +221,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
                 "speaker": "Глеб", "after_id": "w1", "card": "вставка"}], by="human")
             before = copy.deepcopy(transcript.load(jp)["segments"])
             self.answer(jp, pack)
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertEqual(transcript.load(jp)["segments"], before)
             self.assertEqual(result["applied_from_answers"], 0)
             self.assertTrue(result.get("revision_conflicts"))
@@ -234,7 +234,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
             self.strip_word_ids(jp)
             transcript.edit_span(jp, md, 0.8, 1.0, "последний", by="human")
             self.answer(jp, pack)
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertEqual(result["applied_from_answers"], 1)
             self.assertEqual(helper.card_state(jp)[0], ["первый", "два", "последний"])
 
@@ -420,7 +420,7 @@ class WorkerSnapshotTests(unittest.TestCase):
             else:
                 row.update(text=answer[0], heard=answer[1])
             review_pack.add_answers(jp, [row], "local", trusted_actor="human")
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
         return result
 
     @staticmethod
@@ -553,7 +553,7 @@ class WorkerSnapshotTests(unittest.TestCase):
             pack = review_pack.build(jp, [question])
             review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
                                     "local", trusted_actor="human")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             return pack
 
         data = self.worker_result()
@@ -575,7 +575,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "text": text, "heard": mode == "voice"}],
                                             "local", trusted_actor="human")
-                    result = core.apply_answers_files(jp, md)
+                    result = core_apply.apply_answers(jp, md)
                     after = transcript.load(jp)
                     self.assertEqual(after["segments"], before["segments"])
                     self.assertEqual(after["review"], before["review"])
@@ -1264,10 +1264,10 @@ class BackendSelectionTests(unittest.TestCase):
                                                "options": [{"label": "Оставить", "decision": {}}]}])
                 review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
                                         "local", trusted_actor="human")
-                self.assertEqual(core.apply_answers_files(jp, md)["applied_from_answers"], 1)
+                self.assertEqual(core_apply.apply_answers(jp, md)["applied_from_answers"], 1)
                 review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "kind": "revert"}],
                                         "local", trusted_actor="human")
-                self.assertEqual(core.apply_answers_files(jp, md)["reverted"], ["r1"])
+                self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
                 conspect.save_linked(jp, "Краткий", "Обсуждается «тест».")
                 with mock.patch.object(core, "job_status", side_effect=AssertionError("job is unavailable")):
                     independent = core.read_recording_result(result["recording_id"])
@@ -1358,7 +1358,7 @@ class BackendSelectionTests(unittest.TestCase):
                     self.assertEqual(public_answer["option"], 0)
                     self.assertEqual(public_answer["initiated_by"]["user_name_snapshot"], "Первый")
                     with self.assertRaisesRegex(core.CoreError, "неизвестного происхождения"):
-                        core.apply_answers_files(jp, md)
+                        core_apply.apply_answers(jp, md)
                     import server
                     import confirm
                     with mock.patch.object(confirm, "require", side_effect=confirm.NotConfirmed("отказ")):
@@ -1372,7 +1372,7 @@ class BackendSelectionTests(unittest.TestCase):
                     before = store.get_current(rid)
                     with mock.patch.object(recordings, "commit_recording_data", side_effect=OSError("failure")):
                         with self.assertRaises(OSError):
-                            core.apply_answers_files(jp, md)
+                            core_apply.apply_answers(jp, md)
                     self.assertEqual(store.get_current(rid), before)
                     original_apply = core_apply._apply_locked
 
@@ -1389,12 +1389,12 @@ class BackendSelectionTests(unittest.TestCase):
 
                     with mock.patch.object(core_apply, "_apply_locked", side_effect=concurrent_change):
                         with self.assertRaises(storage.Conflict):
-                            core.apply_answers_files(jp, md)
+                            core_apply.apply_answers(jp, md)
                     concurrent = store.get_current(rid)
                     self.assertEqual(concurrent["transcript"]["payload"], before["transcript"]["payload"])
                     self.assertEqual(concurrent["review"]["payload"]["interaction_events"][-1]["type"], "concurrent")
                     self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
-                    result = core.apply_answers_files(jp, md)
+                    result = core_apply.apply_answers(jp, md)
                     self.assertEqual(result["applied_from_answers"], 1)
                     current = store.get_current(rid)
                     self.assertEqual(current["transcript"]["operation_id"], current["review"]["operation_id"])
@@ -1413,7 +1413,7 @@ class BackendSelectionTests(unittest.TestCase):
                     human_answer = review_pack.answers_state(jp)["answers"]["r1"]
                     self.assertEqual(human_answer["actor_kind"], "human")
                     self.assertEqual(human_answer["author_ref"]["user_name_snapshot"], "Второй")
-                    changed = core.apply_answers_files(jp, md)
+                    changed = core_apply.apply_answers(jp, md)
                     # К-В3, было: новый ответ ждал отмены прежнего (pending_new). Стало: одно «Применить» снимает
                     # прежний по снимку и вносит новый; отмена ниже снимает уже новый.
                     self.assertEqual(changed["pending_new"], [])
@@ -1421,35 +1421,35 @@ class BackendSelectionTests(unittest.TestCase):
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "другое")
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "kind": "revert"}], "local", trusted_actor="human")
-                    undone = core.apply_answers_files(jp, md)
+                    undone = core_apply.apply_answers(jp, md)
                     self.assertEqual(undone["reverted"], ["r1"])
                     self.assertEqual(transcript.load(jp)["review"][0]["status"], "open")
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "тест")
                     self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "kind": "free", "text": "новое"}], "local", trusted_actor="human")
-                    free = core.apply_answers_files(jp, md)
+                    free = core_apply.apply_answers(jp, md)
                     self.assertIn("r1", free["free_text"]["successful_ids"])
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "новое")
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "kind": "revert"}], "local", trusted_actor="human")
-                    self.assertEqual(core.apply_answers_files(jp, md)["reverted"], ["r1"])
+                    self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "тест")
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "option": 0}], "local", trusted_actor="human")
                     with mock.patch.object(recordings, "materialize_recording", return_value=[]):
                         with self.assertRaisesRegex(core.CoreError, "документа не завершено"):
-                            core.apply_answers_files(jp, md)
+                            core_apply.apply_answers(jp, md)
                     committed = store.get_current(rid)
                     self.assertIn("r1", review_pack.answers_state(jp)["applied_answers"])
-                    retried = core.apply_answers_files(jp, md)
+                    retried = core_apply.apply_answers(jp, md)
                     self.assertEqual(retried["document_sync"], "synced")
                     self.assertEqual(store.get_current(rid), committed)
                     with mock.patch.object(recordings, "refresh_conspects",
                                            side_effect=OSError("synthetic failure")):
                         with self.assertRaisesRegex(core.CoreError, "конспекты не обновлены"):
-                            core.apply_answers_files(jp, md)
-                    self.assertEqual(core.apply_answers_files(jp, md)["document_sync"], "synced")
+                            core_apply.apply_answers(jp, md)
+                    self.assertEqual(core_apply.apply_answers(jp, md)["document_sync"], "synced")
                     self.assertEqual(store.get_current(rid), committed)
             finally:
                 store.close()

@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db_record as DB  # noqa: E402
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
 import settings  # noqa: E402
@@ -144,7 +145,7 @@ class ReplaceTests(Case):
                 self.assertEqual(answers["r3"]["option"], 1)
                 self.assertNotIn("r1", answers, "ответ прежней редакции не должен лечь на новый вопрос")
                 self.assertEqual(self.save(jp, version, "r1", rev=2, option=1)["accepted"][0]["id"], "r1")
-                out = self.outcomes(core.apply_answers_files(jp, md))
+                out = self.outcomes(core_apply.apply_answers(jp, md))
                 self.assertEqual((out["r1"], out["r3"]), ("applied", "applied"))
                 self.assertEqual((self.texts(jp)["w1"], self.texts(jp)["w3"]), ("вам", "тот"))
 
@@ -173,7 +174,7 @@ class ReplaceTests(Case):
         for backend in BACKENDS:
             with self.subTest(backend=backend), files(backend) as (jp, md, version):
                 self.save(jp, version, "r1", option=1)
-                self.assertEqual(self.outcomes(core.apply_answers_files(jp, md))["r1"], "applied")
+                self.assertEqual(self.outcomes(core_apply.apply_answers(jp, md))["r1"], "applied")
                 self.assertIn("r1", review_pack.answers_state(jp).get("undo_snapshots") or {})
                 review_pack.upsert_cards(jp, [question("r1", "вам", "Ещё раз")], why="слова изменились")
                 item = self.item(jp, "r1")
@@ -218,7 +219,7 @@ class ReplaceTests(Case):
                 self.assertNotIn("r1", review_pack.answer_states(jp))
                 self.assertNotIn("r1", json.loads((review_pack.pack_dir(jp) / review_pack.cloud_bundle(jp)["files"]
                                                    ["manifest.json"]).read_text(encoding="utf-8"))["answers"])
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 self.assertEqual((self.texts(jp)["w1"], self.texts(jp)["w3"]), ("вот", "та"),
                                  "ответ старой редакции применился")
 
@@ -251,7 +252,7 @@ class ReplaceTests(Case):
                                                                 "words_from": []})
         with files("sqlite", data, [question("r1", "вон"), question("r2", "дальнейшем")]) as (jp, md, version):
             self.save(jp, version, "r1", option=1)
-            core.apply_answers_files(jp, md)                  # ревизия стенограммы выросла
+            core_apply.apply_answers(jp, md)                  # ревизия стенограммы выросла
             # «Я прослушал: слова в стенограмме верны»; played — место прослушано на странице (раздел 10)
             self.save(jp, version, "r2", option=0, played=True)
 
@@ -365,7 +366,7 @@ class CloudTests(Case):
                 user = "secret-user-13a"
                 voice = str(Path(_TMP) / "Users" / user / "voice" / "r1.webm")
                 self.save(jp, version, "r1", kind="free", text="вон", audio=voice, heard=True)
-                self.assertEqual(self.outcomes(core.apply_answers_files(jp, md))["r1"], "applied")
+                self.assertEqual(self.outcomes(core_apply.apply_answers(jp, md))["r1"], "applied")
                 review_pack.upsert_cards(jp, [question("r1", "вам", "Новый вопрос")], why="тест")
                 self.assertEqual(self.item(jp, "r1")["history"][0]["answer"]["audio"], voice)   # на ноутбуке цел
                 self.save(jp, version, "r3", kind="free", text="тот", audio=voice, heard=True)
@@ -402,7 +403,7 @@ class OldPackTests(Case):
                 self.assertEqual(self.save(jp, version, "r1", option=1)["accepted"][0]["id"], "r1")
                 self.assertEqual(review_pack.answer_states(jp)["r1"]["state"], "saved")
                 self.assertNotIn("rev", review_pack.answers_state(jp)["answers"]["r1"])
-                self.assertEqual(self.outcomes(core.apply_answers_files(jp, md))["r1"], "applied")
+                self.assertEqual(self.outcomes(core_apply.apply_answers(jp, md))["r1"], "applied")
                 rep = review_pack.upsert_cards(jp, [question("r3", "тут")], why="тест")
                 self.assertEqual((rep["pack_rev"], self.item(jp, "r3")["rev"]), (1, 2))
                 self.assertEqual(Path(self.item(jp, "r3")["clip"]).parent,

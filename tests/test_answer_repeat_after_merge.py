@@ -12,6 +12,7 @@ from unittest import mock
 import test_answer_outcomes as base  # noqa: E402  (тот же sandbox и те же правила исходов)
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
 
@@ -63,8 +64,8 @@ class RepeatAfterMerge(base.AnswerOutcomeCase):
                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)), \
                 base.answer_files("sqlite") as (jp, md, version):
             self.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
+            core_apply.apply_answers(jp, md)
             store, binding = recordings.open_for_document(jp)
             try:
                 data = recordings.load_recording(store, binding["recording_id"])
@@ -89,10 +90,10 @@ class RepeatAfterMerge(base.AnswerOutcomeCase):
                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)), \
                 base.answer_files("sqlite") as (jp, md, version):
             self.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             before = self.pack_state(jp)
             with mock.patch.object(recordings, "merge_answer_draft", old_merge):
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             self.check_outcomes(jp, rep)
             self.assertEqual(self.pack_state(jp), before)
             self.assertEqual(rep["document_sync"], "synced")
@@ -101,10 +102,10 @@ class RepeatAfterMerge(base.AnswerOutcomeCase):
         # Правка А: повтор после слияния слов идёт веткой «ничего не изменилось», commit не вызывается.
         with mock.patch.object(base, "result_data", two_word_card),                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)),                 base.answer_files("sqlite") as (jp, md, version):
             self.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             with mock.patch.object(recordings, "commit_recording_data",
                                    wraps=recordings.commit_recording_data) as commit:
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
             commit.assert_not_called()
 
     @staticmethod
@@ -118,14 +119,14 @@ class RepeatAfterMerge(base.AnswerOutcomeCase):
             self.save(jp, version, option=0)
             with mock.patch.object(recordings, "materialize_recording", return_value=[]):
                 with self.assertRaises(core.CoreError) as ctx:
-                    core.apply_answers_files(jp, md)
+                    core_apply.apply_answers(jp, md)
             self.assertIn("обновление документа не завершено", str(ctx.exception))
             self.assertEqual(self.disk_words(jp), ["тест", "слово"])     # на диске ещё старый документ
             if merge is None:
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             else:
                 with mock.patch.object(recordings, "merge_answer_draft", merge):
-                    rep = core.apply_answers_files(jp, md)
+                    rep = core_apply.apply_answers(jp, md)
             self.assertEqual(rep["document_sync"], "synced")
             self.assertEqual(self.disk_words(jp), ["другое"])            # документ дописан
             store, binding = recordings.open_for_document(jp)

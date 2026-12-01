@@ -24,6 +24,7 @@ import test_contradiction_card as cc  # noqa: E402
 from test_cards_drafts import DOM, page as draft_page  # noqa: E402
 
 core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 transcript = six.transcript
 PROJECT = six.PROJECT
@@ -48,7 +49,7 @@ class ContradictionNote(cc.Base):
             item = self.card(jp, "r4")
             option = next(n for n, o in enumerate(item["options"]) if o["label"].startswith(cc.ACCEPT))
             self.save(jp, version, "r4", rev=self.rev(jp), option=option, human_note=NOTE)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r4")["contradiction"]["history"][-1].get("human_note"), NOTE)
             self.assertEqual(rep["notes_not_written"], [])
@@ -57,7 +58,7 @@ class ContradictionNote(cc.Base):
         with files("sqlite") as (jp, md, version):
             self.contradicted(jp, md, version)
             self.save(jp, version, "r4", rev=self.rev(jp), text="те", human_note=NOTE)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r4")["contradiction"]["history"][-1].get("human_note"), NOTE)
             log = [e for e in transcript.load(jp).get("edits") or [] if e.get("id") == "r4"]
@@ -68,7 +69,7 @@ class ContradictionNote(cc.Base):
         with files("sqlite") as (jp, md, version):
             self.contradicted(jp, md, version)
             self.save(jp, version, "r4", rev=self.rev(jp), kind="human", human_note=NOTE)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             place = self.place_of(jp, "r4")
             self.assertEqual(place["status"], "human")
             self.assertEqual(place["contradiction"]["notes"][-1]["human_note"], NOTE)
@@ -81,7 +82,7 @@ class ContradictionNote(cc.Base):
         with files("sqlite") as (jp, md, version):
             self.contradicted(jp, md, version)
             self.save(jp, version, "r4", rev=self.rev(jp), text="не Анна: тут", human_note=NOTE)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r4"]
             self.assertEqual(row["outcome"], "not_applied", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r4")["status"], "human")
@@ -102,7 +103,7 @@ class ContradictionNote(cc.Base):
             transcript.save(data, jp)
             self.assertEqual(self.place_of(jp, "r4")["status"], "resolved")
             self.save(jp, version, "r4", rev=self.rev(jp), kind="human", human_note=NOTE)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r4"]
             self.assertEqual(row["outcome"], "already_decided", rep.get("outcomes"))
             self.assertIn(review_pack.NOTE_NOT_WRITTEN, row.get("detail", ""))
@@ -124,7 +125,7 @@ class RepeatIsNotAnAnswer(six.Case):
     def test_cloud_repeat_with_text_over_applied_answer(self):
         with files("sqlite") as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             before = review_pack.answers_state(jp)
             rep = review_pack.add_answers(jp, [{"id": "r4", "version": version, "kind": "repeat", "text": "ещё раз",
                                                 "ts": "2026-11-24T23:00:00"}], "cloud")
@@ -140,7 +141,7 @@ class UndoWithoutSnapshot(six.Case):
 
     def applied(self, jp, md, version):
         self.press(jp, version, REPLACE, "r4")
-        core.apply_answers_files(jp, md)
+        core_apply.apply_answers(jp, md)
 
     def test_flag_only_without_snapshot(self):
         with files("sqlite") as (jp, md, version):
@@ -157,7 +158,7 @@ class UndoWithoutSnapshot(six.Case):
             # К-В4: правка того же места (было — r2), без пересборки карточки
             transcript.edit_span(jp, md, 3.0, 3.0, "оно", by="human")
             self.save(jp, version, "r4", kind="revert")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r4"]
             self.assertEqual(row["outcome"], "undo_conflict", rep.get("outcomes"))
             self.assertIn(review_pack.UNDO_LATER_EDIT, row.get("detail", ""))

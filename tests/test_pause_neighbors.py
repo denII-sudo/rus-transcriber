@@ -24,6 +24,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import quotes  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
@@ -312,9 +313,9 @@ class PauseCase(unittest.TestCase):
 
     def apply(self, jp, md):
         """Применить ответы как человек; повторный запуск ничего не меняет."""
-        rep = core.apply_answers_files(jp, md)
+        rep = core_apply.apply_answers(jp, md)
         before = transcript.load(jp)
-        again = core.apply_answers_files(jp, md)
+        again = core_apply.apply_answers(jp, md)
         self.assertEqual(transcript.load(jp), before, "повторный запуск изменил стенограмму")
         self.assertEqual({k: v["outcome"] for k, v in self.outcomes(again).items()},
                          {k: v["outcome"] for k, v in self.outcomes(rep).items()})

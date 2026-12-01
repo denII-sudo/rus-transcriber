@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import core_apply
 import documents
 import recordings
 import review_pack
@@ -395,7 +396,7 @@ class EveryWritePathChecksFirst(unittest.TestCase):
         if name == "card":
             return lambda: review_pack.add_answers(jp, [row], "local", trusted_actor="human")
         review_pack.add_answers(jp, [row], "local", trusted_actor="human")
-        return lambda: core.apply_answers_files(jp, md)
+        return lambda: core_apply.apply_answers(jp, md)
 
     @staticmethod
     def edit_word(jp, md):

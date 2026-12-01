@@ -13,7 +13,7 @@ import test_contradiction_card as cc
 import test_pause_buttons_short_answers as six
 from test_pause_buttons_short_answers import BACKENDS, files
 
-core, review_pack, transcript = six.core, six.review_pack, six.transcript
+core, core_apply, review_pack, transcript = six.core, six.core_apply, six.review_pack, six.transcript
 CARDS = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
 
 
@@ -27,7 +27,7 @@ class NeighborDupWarningTests(six.Case):
     def answer(self, backend, text):
         with files(backend, two_speakers()) as (jp, md, version):
             self.save(jp, version, text=text)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             return rep, None, self.texts(jp)
 
     def test_other_speaker_neighbor_word_is_written_with_warning(self):
@@ -80,7 +80,7 @@ class GluedWordsTests(six.Case):
         for backend in BACKENDS:
             with self.subTest(backend=backend), files(backend) as (jp, md, version):
                 self.save(jp, version, text="Анна: новое.вот")
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 texts = self.texts(jp)
                 self.assertEqual(texts.count("вот"), 1, texts)
                 self.assertIn("новое.", texts)
@@ -169,7 +169,7 @@ class RefreshAfterApplyTests(unittest.TestCase):
             before = {it["id"]: it for it in review_pack.manifest(jp)["items"]}["r1"]
             transcript.edit_span(jp, md, 0.2, 0.5, "ручной текст", by="claude")
             case.save(jp, version, option=0)
-            rep = core.refresh_unapplicable_cards(jp, core.apply_answers_files(jp, md))   # как api/apply
+            rep = core.refresh_unapplicable_cards(jp, core_apply.apply_answers(jp, md))   # как api/apply
             self.assertEqual({r["id"]: r["outcome"] for r in rep["outcomes"]}["r1"], "apply_conflict")
             self.assertEqual(rep.get("refreshed_cards"), ["r1"], rep)
             after = {it["id"]: it for it in review_pack.manifest(jp)["items"]}["r1"]
@@ -183,7 +183,7 @@ class RefreshAfterApplyTests(unittest.TestCase):
         with ao.answer_files("sqlite") as (jp, md, version):
             transcript.edit_span(jp, md, 0.2, 0.5, "ручной", by="human")
             case.save(jp, version, option=0)
-            rep = core.refresh_unapplicable_cards(jp, core.apply_answers_files(jp, md))
+            rep = core.refresh_unapplicable_cards(jp, core_apply.apply_answers(jp, md))
             self.assertEqual(rep.get("refreshed_cards"), [])
             self.assertIn("r1", review_pack.answers_state(jp)["answers"])
 
@@ -223,7 +223,7 @@ class ApplyPlanTests(unittest.TestCase):
             self.assertEqual(rows["r2"]["near"], ["r1"])
             self.assertEqual(rows["r1"]["context"], {"before": "", "center": "третье", "after": "слово"})
             self.assertEqual(rows["r2"]["context"], {"before": "тест", "center": "новое", "after": ""})
-            core.apply_answers_files(jp, md)                    # после «Применить» оба места — итог, а не «слово»/«тест»
+            core_apply.apply_answers(jp, md)                    # после «Применить» оба места — итог, а не «слово»/«тест»
             self.assertEqual([w["w"] for s in transcript.load(jp)["segments"] for w in s["words"]], ["третье", "новое"])
         with ao.answer_files("sqlite") as (jp, md, version):
             case.save(jp, version, option=1)
@@ -287,7 +287,7 @@ class T257RefreshOnlyFailedTests(cc.Base):
             before = self.card(jp, "r4")
             self.choose(jp, version, "r4", "Принять новое")
             self.save(jp, version, "r3", rev=self.card(jp, "r3")["rev"], option=0)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(outcomes(rep).get("r4"), "blocked_preflight")
             self.assertEqual(outcomes(rep).get("r3"), "apply_conflict")
             rep = core.refresh_unapplicable_cards(jp, rep)
@@ -310,14 +310,14 @@ class T257PlanTests(unittest.TestCase):
             review_pack._write_answers(jp, state)
             case.save(jp, version, option=0)
             case.save(jp, version, aid="r2", option=0)
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)),
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)),
                              {"r1": "blocked_preflight", "r2": "blocked_preflight"})
             rows = plan_rows(jp, md)
             self.assertEqual((rows["r1"]["group"], rows["r1"]["partners"]), ("blocked", ["r2"]))
             case.save(jp, version, aid="r2", kind="skip", text="пропущено")
             rows = plan_rows(jp, md)
             self.assertEqual(rows["r1"]["group"], "change")
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "applied")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "applied")
 
     def test_new_choice_without_undo_snapshot_is_not_shown_as_kept(self):
         """T257-3: новый выбор поверх внесённого ответа без снимка отмены не внесётся — «Не впишется», а не
@@ -326,7 +326,7 @@ class T257PlanTests(unittest.TestCase):
         case = ao.AnswerOutcomeCase()
         with ao.answer_files("sqlite") as (jp, md, version):
             case.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             state = review_pack.answers_state(jp)
             (state.get("undo_snapshots") or {}).pop("r1", None)
             review_pack._write_answers(jp, state)
@@ -334,7 +334,7 @@ class T257PlanTests(unittest.TestCase):
             row = plan_rows(jp, md)["r1"]
             self.assertEqual(row["group"], "blocked")
             self.assertEqual(row["why"], review_pack.OUTCOME_REASONS["pending_new"])
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "pending_new")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "pending_new")
 
     def test_revert_checks_restore_and_shows_previous_text(self):
         """T257-6: отмена в «Изменится» — только если восстановление удастся, с прежним текстом; иначе
@@ -343,22 +343,22 @@ class T257PlanTests(unittest.TestCase):
         case = ao.AnswerOutcomeCase()
         with ao.answer_files("sqlite") as (jp, md, version):
             case.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             case.save(jp, version, kind="revert")
             before = transcript.load(jp)
             row = plan_rows(jp, md)["r1"]
             self.assertEqual(transcript.load(jp), before)                  # проверка отмены без записи
             self.assertEqual((row["group"], row["was_now"]), ("change", "другое → тест"))
             self.assertEqual(row["context"]["center"], "тест")
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "reverted")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "reverted")
         with ao.answer_files("sqlite") as (jp, md, version):
             case.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             transcript.edit_span(jp, md, 0.2, 0.5, "ручное", by="claude")
             case.save(jp, version, kind="revert")
             row = plan_rows(jp, md)["r1"]
             self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.UNDO_LATER_EDIT))
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "undo_conflict")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "undo_conflict")
 
 
 class T257InnerEdgeDupTests(six.Case):
@@ -367,7 +367,7 @@ class T257InnerEdgeDupTests(six.Case):
         «Борис: вот» встаёт рядом с ним — слово окажется дважды: предупреждение есть."""
         with files("sqlite", two_speakers()) as (jp, md, version):
             self.save(jp, version, text="Борис: вот Анна: вот")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.texts(jp).count("вот"), 2)
             (card,) = [c for c in rep["free_text"]["cards"] if c["id"] == "r1"]
             (warn,) = card["warnings"]
@@ -408,14 +408,14 @@ class T257bReplacePlanTests(unittest.TestCase):
         for (backend, text), (group, was_now, outcome, words) in cases.items():
             with self.subTest(backend=backend, text=text), ao.answer_files(backend) as (jp, md, version):
                 case.save(jp, version, option=0)
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 case.save(jp, version, kind="free", text=text)
                 self.assertEqual(review_pack.decisions(jp)[1]["replace"], ["r1"])
                 row = plan_rows(jp, md)["r1"]
                 self.assertEqual((row["group"], row.get("was_now")), (group, was_now))
                 if group == "blocked":
                     self.assertEqual(row["why"], review_pack.OUTCOME_REASONS["not_applied"])
-                self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), outcome)
+                self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), outcome)
                 self.assertEqual(case.words(jp), words)
 
     def test_refused_removal_of_previous_answer_is_blocked(self):
@@ -424,14 +424,14 @@ class T257bReplacePlanTests(unittest.TestCase):
         case = ao.AnswerOutcomeCase()
         with ao.answer_files("sqlite") as (jp, md, version):
             case.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             case.save(jp, version, option=1)
             self.assertEqual(plan_rows(jp, md)["r1"]["group"], "change")
             with mock.patch.object(transcript, "_undo_restore",
                                    return_value={"id": "r1", "conflict": "нет снимка или после ответа менялось"}):
                 row = plan_rows(jp, md)["r1"]
                 self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.REPLACE_REFUSED.format(n=1)))
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             self.assertNotIn("r1", rep.get("replaced") or [])
             self.assertEqual(case.words(jp), ["другое", "слово"])
 
@@ -445,13 +445,13 @@ class T257bRefusedChoiceTests(six.Case):
             transcript.edit_span(jp, md, 0.5, 1.05, "начала", by="human")
             row = plan_rows(jp, md)["r1"]
             self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.LISTEN_STALE))
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "source_conflict")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "source_conflict")
         with files("sqlite") as (jp, md, version):
             item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1")
             self.save(jp, version, option=[o["label"] for o in item["options"]].index(six.SILENCE), played=False)
             row = plan_rows(jp, md)["r1"]
             self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.OUTCOME_REASONS["not_heard"]))
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "not_heard")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "not_heard")
 
 
 PLAN_JS_STUBS = r'''
@@ -538,24 +538,24 @@ class T257cPlanTests(six.Case):
         with files("sqlite") as (jp, md, version):
             item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1")
             self.save(jp, version, option=[o["label"] for o in item["options"]].index(six.SILENCE), played=False)
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "not_heard")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "not_heard")
             row = plan_rows(jp, md).get("r1") or {}
             self.assertEqual((row.get("group"), row.get("why")), ("blocked", review_pack.OUTCOME_REASONS["not_heard"]))
             review_pack.add_interaction_event(jp, "r1", version, "place_heard", "sessionABCD1234")
             self.assertEqual((plan_rows(jp, md).get("r1") or {}).get("group"), "change")
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "applied")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "applied")
 
     def test_replacement_matching_restored_words_closes_place(self):
         """T257c-2: «слова верны» внесено; свой ответ «Анна: ага» совпал со словами паузы — «Применить» закроет
         место «как есть», и список показывает «Изменится», а не «Не впишется»."""
         with files("sqlite", six.result(inside=True)) as (jp, md, version):
             self.save(jp, version, option=0)
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "applied")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "applied")
             self.save(jp, version, text="Анна: ага")
             self.assertEqual(review_pack.decisions(jp)[1]["replace"], ["r1"])
             row = plan_rows(jp, md)["r1"]
             self.assertEqual((row["group"], row["was_now"]), ("change", "ага → ага"))
-            self.assertEqual(outcomes(core.apply_answers_files(jp, md)).get("r1"), "applied")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "applied")
             self.assertEqual(self.texts(jp).count("ага"), 1)
             self.assertFalse(transcript.place_unresolved(self.place_of(jp, "r1")))
 

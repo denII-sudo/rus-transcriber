@@ -15,7 +15,7 @@ from test_pause_buttons_short_answers import AS_IS, SILENCE, files
 import test_own_answer_closes_disagreement as own  # noqa: E402
 import test_contradiction_card as cc  # noqa: E402
 
-core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 transcript = six.transcript
 recordings = six.recordings
@@ -68,7 +68,7 @@ class ConflictOfLaptopAndCloud(Base):
         self.press(jp, version, AS_IS["label"], "r4")
         self.cloud(jp, version, "r4", option=self.option(jp, "r4", REPLACE))
         self.assertTrue(self.conflicts(jp, "r4"))
-        return core.apply_answers_files(jp, md)
+        return core_apply.apply_answers(jp, md)
 
     def test_later_answer_is_applied_and_counted(self):
         with files("sqlite") as (jp, md, version):
@@ -90,7 +90,7 @@ class ConflictOfLaptopAndCloud(Base):
         with files("sqlite") as (jp, md, version):
             self.conflicted(jp, md, version)
             before = self.state(jp)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
             self.assertEqual(self.card(jp, "r4")["rev"], 1)
             after = self.state(jp)
@@ -102,7 +102,7 @@ class ConflictOfLaptopAndCloud(Base):
         with files("sqlite") as (jp, md, version):
             self.conflicted(jp, md, version)
             self.save(jp, version, "r4", kind="revert")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "reverted", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "та")
             self.assertEqual(self.place_of(jp, "r4")["status"], "open")
@@ -129,7 +129,7 @@ class ConflictOfLaptopAndCloud(Base):
             self.assertNotEqual(kept["review_patches"], snapshot["review_patches"])
             self.assertEqual(self.states(jp)["r4"]["state"], "applied")
             self.save(jp, version, "r4", kind="revert")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.assertEqual(self.word(jp, "w5")["w"], "та")
 
     def test_agent_or_cloud_repeat_is_not_a_confirmation(self):
@@ -137,7 +137,7 @@ class ConflictOfLaptopAndCloud(Base):
             self.conflicted(jp, md, version)
             self.cloud(jp, version, "r4", option=self.option(jp, "r4", REPLACE))
             self.assertEqual(self.states(jp)["r4"]["state"], "applied_check")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r4")["status"], "human")
 
@@ -178,14 +178,14 @@ class ConflictOfLaptopAndCloud(Base):
         with files("sqlite", own.result()) as (jp, md, version):
             self.press(jp, version, QUIET, "r3")
             self.cloud(jp, version, "r3", option=self.option(jp, "r3", WORDS))
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "left_for_human", rep.get("outcomes"))
 
     def test_own_text_as_later_answer_is_applied_check(self):
         with files("sqlite") as (jp, md, version):
             self.press(jp, version, AS_IS["label"], "r4")
             self.cloud(jp, version, "r4", text="тот")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "тот")
 
@@ -197,9 +197,9 @@ class ListenFingerprintOfAsrCards(Base):
         with files("sqlite", own.result()) as (jp, md, version):
             self.assertTrue(self.card(jp, "r3").get("listen_fp"))
             self.press(jp, version, REPLACE, "r4")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.press(jp, version, WORDS, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r3")["status"], "resolved")
 
@@ -209,7 +209,7 @@ class ListenFingerprintOfAsrCards(Base):
             data = transcript.load(jp)
             next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w6")["w"] = "пойдём"
             transcript.save(data, jp)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r3"]
             self.assertNotEqual(row["outcome"], "applied", rep.get("outcomes"))
             self.assertNotEqual(self.place_of(jp, "r3")["status"], "resolved")
@@ -220,9 +220,9 @@ class ListenFingerprintOfAsrCards(Base):
             next(i for i in state["manifest"]["items"] if i["id"] == "r3").pop("listen_fp")
             review_pack._write_answers(jp, state)
             self.press(jp, version, REPLACE, "r4")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.press(jp, version, WORDS, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "source_conflict", rep.get("outcomes"))
 
     def test_card_fingerprint_ignores_only_a_missing_old_key(self):
@@ -266,7 +266,7 @@ class AgentLeavesToHuman(Base):
     def test_open_place(self):
         with files("sqlite", qs=self.questions()) as (jp, md, version):
             self.press(jp, version, self.LABEL, "r2")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "left_for_human", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r2")["status"], "human")
 
@@ -281,7 +281,7 @@ class AgentLeavesToHuman(Base):
         with files("sqlite", qs=self.questions()) as (jp, md, version):
             self.decide(jp, md)
             self.press(jp, version, self.LABEL, "r2")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "already_decided", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r2")["status"], "resolved")
 
@@ -289,7 +289,7 @@ class AgentLeavesToHuman(Base):
         with files("sqlite", qs=self.questions("speaker")) as (jp, md, version):
             self.decide(jp, md)
             self.press(jp, version, self.LABEL, "r2")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "left_for_human", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r2")["status"], "human")
 
@@ -308,7 +308,7 @@ class SpeakerCardTypedAnswers(Base):
             with self.subTest(text=text), files("sqlite", data, questions) as (jp, md, version):
                 self.assertEqual(self.card(jp, "r2")["answer_mode"], "speaker")
                 self.save(jp, version, "r2", text=text)
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 words = [(s["speaker"], w["w"]) for s in transcript.load(jp)["segments"] for w in s["words"]]
                 self.assertEqual(words, [("Анна", "начало"), (expected_speaker, "вот"),
                                          ("Борис", "дальше"), ("Борис", "та")])
@@ -324,7 +324,7 @@ class ListenMismatch(Base):
     def test_pause_with_words(self):
         with files("sqlite", six.result(inside=True)) as (jp, md, version):
             self.press(jp, version, SILENCE, "r1")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r1"]
             self.assertEqual(row["outcome"], "listen_mismatch", rep.get("outcomes"))
             self.assertIn("ага", row.get("detail", ""))
@@ -333,7 +333,7 @@ class ListenMismatch(Base):
     def test_asr_place_with_words(self):
         with files("sqlite", own.result()) as (jp, md, version):
             self.press(jp, version, QUIET, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "listen_mismatch", rep.get("outcomes"))
 
     def test_words_button_in_empty_pause_at_review_level(self):
@@ -349,7 +349,7 @@ class OutcomeDetailsOnCard(Base):
     def test_detail_is_kept_until_a_new_answer(self):
         with files("sqlite") as (jp, md, version):
             self.save(jp, version, "r2", text="да")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r2"]
             self.assertEqual(row["outcome"], "hint", rep.get("outcomes"))
             self.assertTrue(row.get("detail"))
@@ -362,7 +362,7 @@ class OutcomeDetailsOnCard(Base):
         """Ф-К-6: в облачный manifest уточнения не уходят — в них слова стенограммы и текст ответа."""
         with files("sqlite") as (jp, md, version):
             self.save(jp, version, "r2", text="да")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.assertTrue(self.states(jp)["r2"].get("detail"))
             bundle = review_pack.cloud_bundle(jp)
             cloud = json.loads((six.Path(bundle["base"]) / "cloud" / "manifest.json").read_text(encoding="utf-8"))
@@ -377,11 +377,11 @@ class ReplaceAfterFailedReplacement(Base):
         with files("sqlite", own.result(state="empty_unknown")) as (jp, md, version):
             self.save(jp, version, "r3", text="дальше пойдём")
             with mock.patch.object(review_pack, "upsert_cards", side_effect=OSError("диск занят")):
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
             self.assertTrue(rep.get("cards_not_replaced"), rep)
             self.press(jp, version, WORDS, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             item = self.card(jp, "r3")
             self.assertEqual(item["rev"], 2, rep)
             rows = [h for h in item["history"] if h["rev"] == 1]
@@ -407,7 +407,7 @@ class ContradictionReplacementReason(cc.Base):
             data = transcript.load(jp)
             next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")["w"] = "тота"
             transcript.save(data, jp)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.assertEqual(self.card(jp, "r4")["history"][-1]["why"], "слова изменились после показа")
 
 

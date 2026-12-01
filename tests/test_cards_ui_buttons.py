@@ -25,6 +25,7 @@ import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
 
 core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 transcript = six.transcript
 REPLACE = "Заменить на «тот»"
@@ -144,7 +145,7 @@ class ApplyAndPreview(Base):
             why = review_pack.answer_guard(jp, md, "r2", outside)
             self.assertEqual(why, review_pack.FREE_OUTSIDE)
             self.save(jp, version, "r2", **outside)
-            row = self.outcomes(core.apply_answers_files(jp, md))["r2"]
+            row = self.outcomes(core_apply.apply_answers(jp, md))["r2"]
             self.assertEqual(row["outcome"], "apply_conflict")
             self.assertIn(why, row["detail"])
         with files("sqlite", qs=only("r4")) as (jp, md, version):

@@ -32,6 +32,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
 import settings  # noqa: E402
@@ -122,11 +123,11 @@ class AnswerOutcomeCase(unittest.TestCase):
         """Применить ответы и проверить общие правила исходов; повторный запуск ничего не меняет —
         и у «Оставить человеку», и у ответа с конфликтом (файл стенограммы не перезаписывается
         с новым номером source_revision ни в одном режиме)."""
-        rep = core.apply_answers_files(jp, md)
+        rep = core_apply.apply_answers(jp, md)
         self.check_outcomes(jp, rep)
         transcript_before = transcript.load(jp)
         state_before = self.pack_state(jp)
-        again = core.apply_answers_files(jp, md)
+        again = core_apply.apply_answers(jp, md)
         self.check_outcomes(jp, again)
         transcript_after = transcript.load(jp)
         self.assertEqual(transcript_after, transcript_before, "повторный запуск изменил стенограмму")
@@ -267,7 +268,7 @@ class ReplaceInOneApply(AnswerOutcomeCase):
     """К-В3: замена внесённого ответа одним «Применить» — отказ, провал нового ответа, гонка с сохранением."""
 
     def apply_once(self, jp, md):
-        rep = core.apply_answers_files(jp, md)
+        rep = core_apply.apply_answers(jp, md)
         self.check_outcomes(jp, rep)
         return rep
 
@@ -322,7 +323,7 @@ class ReplaceInOneApply(AnswerOutcomeCase):
             import storage
             with mock.patch.object(transcript, "undo_answer", side_effect=undo_with_save):
                 try:
-                    core.apply_answers_files(jp, md)
+                    core_apply.apply_answers(jp, md)
                 except storage.Conflict:
                     pass                          # запись сменилась во время «Применить» — ничего не записано
             threads[0].join(10)
@@ -503,10 +504,10 @@ class PageErrors(unittest.TestCase):
             tmp.mkdir()
             env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(tmp), TMP=str(tmp),
                        PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
-            code = ("import sys, core, review_page\n"
+            code = ("import sys, core_apply, review_page\n"
                     "def boom(*a, **k):\n"
                     "    raise RuntimeError('C:/secret/path чужой ответ')\n"
-                    "core.apply_answers_files = boom\n"
+                    "core_apply.apply_answers = boom\n"
                     "review_page.P.add_answers = boom\n"
                     "sys.argv = ['review_page.py', sys.argv[1], '--status', sys.argv[2], '--markdown', sys.argv[3],"
                     " '--port', '19370']\n"
@@ -565,7 +566,7 @@ class PageStateFromPython(unittest.TestCase):
         with answer_files("sqlite") as (jp, md, version):
             review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 0}], "local",
                                     trusted_actor="human")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             bundle = review_pack.cloud_bundle(jp)
             man = json.loads((Path(bundle["base"]) / "cloud" / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(man["answer_states"]["r1"]["state"], "applied")
@@ -625,7 +626,7 @@ class SameSecondAnswers(AnswerOutcomeCase):
                 ts = "2026-11-23T11:00:00"
                 review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 0, "ts": ts}], "local",
                                         trusted_actor="human")
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 self.assertEqual(review_pack.answer_states(jp)["r1"]["state"], "apply_conflict")
                 review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 1, "ts": ts}], "local",
                                         trusted_actor="human")
@@ -654,7 +655,7 @@ class ReportDetails(AnswerOutcomeCase):
                 self.apply(jp, md)
                 transcript.edit_span(jp, md, 0.2, 0.5, "ручной", by="human")    # К-В4: то же место
                 self.save(jp, version, kind="revert")
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.check_outcomes(jp, rep)
                 self.assertEqual(self.outcomes(rep)["r1"], "undo_conflict")
                 self.assertTrue(self.detail(rep, "r1"))
@@ -667,7 +668,7 @@ class ReportDetails(AnswerOutcomeCase):
                 self.save(jp, version, option=0)
                 huge = {"segments": "x" * (17 * 1024 * 1024)}
                 with mock.patch.object(transcript, "answer_snapshot", return_value=huge):
-                    rep = core.apply_answers_files(jp, md)
+                    rep = core_apply.apply_answers(jp, md)
                 self.check_outcomes(jp, rep)
                 self.assertEqual(self.outcomes(rep)["r1"], "applied")
                 self.assertIn("r1", rep["undo_unavailable"])
@@ -690,7 +691,7 @@ class ReportDetails(AnswerOutcomeCase):
                     review_pack._write(path, man)
                 self.save(jp, version, option=0)
                 self.save(jp, version, aid="r2", option=0)
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.check_outcomes(jp, rep)
                 self.assertEqual(self.outcomes(rep), {"r1": "blocked_preflight", "r2": "blocked_preflight"})
                 self.assertIn("карточкой 2", self.detail(rep, "r1"))
@@ -908,7 +909,7 @@ class EventsWithoutAnswerText(AnswerOutcomeCase):
                 # другой текст в то же время — другой ответ: новое событие
                 review_pack.add_answers(jp, [{"id": "r1", "version": version, "text": self.SECRET + " два",
                                               "ts": ts}], "local", trusted_actor="human")
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 rows = [r for r in self.events(jp) if r.get("id") == "r1" and r.get("answer_ts") == ts]
                 self.assertEqual(len(rows), 4, rows)
                 self.assertNotEqual(rows[1]["answer_sig_sha256"], rows[3]["answer_sig_sha256"])

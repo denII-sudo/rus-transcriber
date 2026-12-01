@@ -27,6 +27,7 @@ import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
 
 core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 REPLACE = "Заменить на «тот»"
 
@@ -138,7 +139,7 @@ class Append(Base):
         вместе с порцией, хотя агент его не назвал."""
         with files("sqlite", qs=[q for q in six.questions() if q["id"] == "r4"]) as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
             store = review_pack.answers_state(jp)
             store["manifest"]["items"] = [i for i in store["manifest"]["items"] if i["id"] != "r4"]

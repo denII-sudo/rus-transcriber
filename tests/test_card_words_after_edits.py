@@ -14,6 +14,7 @@ import transcript
 from test_pause_buttons_short_answers import files, word
 
 core = six.core
+core_apply = six.core_apply
 
 
 def segment(speaker, words):
@@ -97,7 +98,7 @@ class CardWordsAfterEdits(six.Case):
             core.edit_span_files(jp, md, A[3]["s"], A[3]["s"], "", by="human")          # слово места r1 удалено
             self.assertNotIn("word_ids", self.place_of(jp, "r1"))                        # ссылки не осталось
             self.assert_cards_on_their_words(jp, skip=("r1",))                           # соседние места на месте
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertNotEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep["outcomes"])
             self.assertNotIn("четыре с плюсом", self.texts(jp))
             self.assert_cards_on_their_words(jp, skip=("r1",))
@@ -107,7 +108,7 @@ class CardWordsAfterEdits(six.Case):
                      if q["id"] == "r2" else q for q in QUESTIONS]
         with files("sqlite", data(), questions) as (jp, md, version):
             self.press(jp, version, "Заменить", "r2")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "applied", rep["outcomes"])
             self.assertIn("с половиной штук", " ".join(self.texts(jp)))
             self.assert_cards_on_their_words(jp, skip=("r2",))

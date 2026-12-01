@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import test_pause_buttons_short_answers as six  # noqa: E402
 from test_place_heard import old_format_events  # noqa: E402
 
-core = six.core
+core_apply = six.core_apply
 recordings = six.recordings
 review_pack = six.review_pack
 files = six.files
@@ -142,7 +142,7 @@ class ReviewEvents(unittest.TestCase):
             # не копируются
             review_pack.add_answers(jp, [{"id": "r2", "version": version, "option": 0,
                                           "ts": "2026-11-25T10:00:00"}], "local", trusted_actor="human")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             now = head(jp)
             self.assertEqual(now["payload"]["interaction_events"], old)
             self.assertEqual([e["id"] for e in now["table"]], ["r1"])
@@ -154,7 +154,7 @@ class ReviewEvents(unittest.TestCase):
             review_pack.add_interaction_event(jp, "r1", version, "card_visible", SESSION)
             review_pack.add_answers(jp, [{"id": "r2", "version": version, "option": 0,
                                           "ts": "2026-11-25T10:00:00"}], "local", trusted_actor="human")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             now = head(jp)
             self.assertNotIn("interaction_events", now["payload"])
             self.assertEqual([e["type"] for e in now["table"]], ["card_visible"])

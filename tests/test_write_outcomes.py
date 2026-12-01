@@ -422,7 +422,7 @@ class OneRussianTextEverywhere(unittest.TestCase):
         self.assertIn("изменилась", review_page.safe_error(storage.Conflict("stale revisions")))
 
     def test_cards_page_apply_shows_the_outcome_and_not_the_code(self):
-        # путь «Применить ответы»: core.apply_answers_files отдаёт исход как CoreError (тип прежнего отказа)
+        # путь «Применить ответы»: core_apply.apply_answers отдаёт исход как CoreError (тип прежнего отказа)
         message = str(self.NOT_SYNCED)
         with tempfile.TemporaryDirectory(prefix="p5b2-page-", dir=os.environ["TEMP"]) as temp:
             root = Path(temp)
@@ -439,11 +439,11 @@ class OneRussianTextEverywhere(unittest.TestCase):
                      "t1": 0.0, "t2": 0.0, "question": "Как?", "options": [{"label": "да", "decision": {}}]}]})
             env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(tmp), TMP=str(tmp),
                        PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
-            code = ("import sys, core, review_page\n"
+            code = ("import sys, core, core_apply, review_page\n"
                     "message = sys.argv[4]\n"
                     "def refused(*a, **k):\n"
                     "    raise core.CoreError(message)\n"
-                    "core.apply_answers_files = refused\n"
+                    "core_apply.apply_answers = refused\n"
                     "sys.argv = ['review_page.py', sys.argv[1], '--status', sys.argv[2], '--markdown', sys.argv[3],"
                     " '--port', sys.argv[5]]\n"
                     "review_page.main()\n")
