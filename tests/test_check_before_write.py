@@ -402,7 +402,7 @@ class EveryWritePathChecksFirst(unittest.TestCase):
         data = transcript.load(jp)
         data["segments"][0]["words"][0]["w"] = "правка"
         data["segments"][0]["text"] = "правка"
-        transcript.save(data, jp, md)
+        transcript.save(data, jp)
 
     def test_manual_edit_of_any_file_stops_every_path_before_the_database(self):
         for name in ("save", "card", "answers", "restore"):

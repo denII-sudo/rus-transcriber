@@ -93,7 +93,7 @@ def answer_files(backend):
                     jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
                 else:
                     jp, md = layout["root"] / layout["paths"]["json"], layout["root"] / layout["paths"]["md"]
-                    transcript.save(data, jp, md)
+                    transcript.save(data, jp)
                 pack = review_pack.build(jp, copy.deepcopy(QUESTIONS))
                 yield jp, md, pack["version"]
             finally:

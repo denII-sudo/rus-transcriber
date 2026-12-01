@@ -208,7 +208,7 @@ class ListenFingerprintOfAsrCards(Base):
             self.press(jp, version, WORDS, "r3")
             data = transcript.load(jp)
             next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w6")["w"] = "пойдём"
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             rep = core.apply_answers_files(jp, md)
             row = self.outcomes(rep)["r3"]
             self.assertNotEqual(row["outcome"], "applied", rep.get("outcomes"))
@@ -275,7 +275,7 @@ class AgentLeavesToHuman(Base):
         """Место r2 решено без правки слов (слова карточки те же)."""
         data = transcript.load(jp)
         next(i for i in data["review"] if i["id"] == "r2")["status"] = "resolved"
-        transcript.save(data, jp, md)
+        transcript.save(data, jp)
 
     def test_decided_place(self):
         with files("sqlite", qs=self.questions()) as (jp, md, version):
@@ -406,7 +406,7 @@ class ContradictionReplacementReason(cc.Base):
             self.save(jp, version, "r4", rev=item["rev"], option=option)
             data = transcript.load(jp)
             next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")["w"] = "тота"
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             core.apply_answers_files(jp, md)
             self.assertEqual(self.card(jp, "r4")["history"][-1]["why"], "слова изменились после показа")
 

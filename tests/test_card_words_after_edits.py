@@ -76,7 +76,7 @@ class CardWordsAfterEdits(six.Case):
             doc = transcript.load(jp)
             doc["review"].append(place("r4", C[2], "Анна", 2, 2))
             doc["review"][-1].pop("seg"), doc["review"][-1].pop("w1"), doc["review"][-1].pop("w2")
-            transcript.save(doc, jp, md)
+            transcript.save(doc, jp)
             review_pack.append_cards(jp, [{"id": "r4", "question": "Проверьте", "options": [six.AS_IS]}], actor="system")
             item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r4")
             by_id = {w["word_id"]: w["w"] for w in self.flat(jp) if w.get("word_id")}

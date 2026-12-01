@@ -259,7 +259,7 @@ class WrittenButFileChangedMeanwhile(unittest.TestCase):
             data["segments"][0]["text"] = "правка"
             with mock.patch.object(documents, "guard_before_write", guard_then_edit):
                 with self.assertRaises(documents.NotSynced) as caught:
-                    transcript.save(data, jp, md)
+                    transcript.save(data, jp)
             self.assertEqual(caught.exception.status, "changed")
             self.assertTrue(str(caught.exception).startswith("Записано в базу"))
             self.assertIn(md.name, str(caught.exception))
@@ -297,7 +297,7 @@ class RestoreAnswersHonestly(unittest.TestCase):
         data = transcript.load(jp)
         data["segments"][0]["words"][0]["w"] = "правка"
         data["segments"][0]["text"] = "правка"
-        transcript.save(data, jp, md)
+        transcript.save(data, jp)
         store, binding = recordings.open_for_document(jp)
         try:
             return core.prepare_restore_snapshot(binding["recording_id"], 1, 1), binding

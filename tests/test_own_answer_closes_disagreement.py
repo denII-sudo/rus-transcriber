@@ -96,7 +96,7 @@ class CardAnswerClosesTests(Base):
                 inserted = next(w for w in self.flat(jp) if w["w"] == "же")
                 self.assertTrue(inserted.get("word_id"))
                 before = self.closed_by_card(jp)
-                transcript.save(transcript.load(jp), jp, md)
+                transcript.save(transcript.load(jp), jp)
                 self.assertEqual(self.closed_by_card(jp)["listening"], before["listening"])
 
     def test_deleting_words_of_the_place_closes_it(self):
@@ -218,7 +218,7 @@ class LaterChangeTests(Base):
                 # отдельная правка слов интервала (правка отрезка по месту, решённому человеком, отказывает)
                 data = transcript.load(jp)
                 next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w6")["w"] = "пойдём"
-                transcript.save(data, jp, md)
+                transcript.save(data, jp)
                 self.assertIn(REMINDER, self.still_open(jp).get("note", ""))
                 # Т7: простое повторное применение место не закрывает, исход честный
                 rep = core.apply_answers_files(jp, md)

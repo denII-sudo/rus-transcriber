@@ -167,7 +167,7 @@ class CardAnswers(Case):
             (two,) = [w for w in self.flat(data) if w["w"] == "два"]
             data["review"].append({"id": "r3", "status": "open", "text": "два", "t": two["s"], "t1": two["s"],
                                    "t2": two["e"], "speaker": "Глеб", "word_ids": [two["word_id"]]})
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             data = transcript.load(jp)
             self.assertEqual([w["w"] for w in review_pack._place_words(data, self.place(data, "r3"))], ["два"])
             data, rep = transcript.apply_review(jp, md, [{"id": "r3", "text": "двое"}], by="human")
@@ -191,7 +191,7 @@ class CardAnswers(Case):
                 data = transcript.load(jp)
                 speaker = {"by": "human", "edit": "x1"}
                 self.flat(data)[2]["provenance"] = {"speaker": dict(speaker)}
-                transcript.save(data, jp, md)
+                transcript.save(data, jp)
                 before = [s for s in voices._spans(transcript.load(jp), False) if s[3]]
                 data, rep = transcript.apply_review(jp, md, [{"id": "r2", "text": "снова опять"}], by="human")
                 self.assertEqual(rep["applied"], 1, rep)

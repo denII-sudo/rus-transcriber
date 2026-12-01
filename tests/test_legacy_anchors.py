@@ -314,7 +314,7 @@ class ReviewFixes(Case):
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
             place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             rep = review_pack.upsert_cards(jp, [copy.deepcopy(QUESTIONS[0])], why="тест: пересборка после ремонта")
             self.assertEqual([r["id"] for r in rep["replaced"]], ["r1"])
             card = next(it for it in review_pack.manifest(jp)["items"] if it["id"] == "r1")
@@ -372,7 +372,7 @@ class ReviewFixes(Case):
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
             place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             rep = core.apply_review_files(jp, md, [{"id": "r1", "text": "иное"}], by="claude")
             self.assertFalse(rep.get("conflicts"))
             self.assertIn("r1", rep["successful_ids"])
@@ -392,7 +392,7 @@ class ReviewFixes(Case):
             place = next(r for r in data["review"] if r["id"] == "r2")
             seg = next(s for s in data["segments"] if s["speaker"] == "Борис")
             place["word_ids"], place[LA.REPAIRED] = [w["word_id"] for w in seg["words"]], True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             before = transcript.load(jp)["segments"]
             self.answer(jp, version, "r2", option=1)
             row = next(r for r in core.apply_answers_files(jp, md)["outcomes"] if r["id"] == "r2")
@@ -408,7 +408,7 @@ class ReviewFixes(Case):
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
             place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             before = transcript.load(jp)["segments"]
             self.answer(jp, version, "r1", option=1)
             rep = core.apply_answers_files(jp, md)
@@ -505,7 +505,7 @@ class Report(Case):
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
             place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             out = report(db)
         self.assertEqual((out["places"], out["repaired"]), (2, 1))
         self.assertEqual({r["id"]: r["repaired"] for r in out["records"][0]["places"]}, {"r1": True, "r2": False})

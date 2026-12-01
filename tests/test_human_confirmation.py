@@ -71,7 +71,7 @@ def files(backend, before=None):
                     jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
                 else:
                     jp, md = layout["root"] / layout["paths"]["json"], layout["root"] / layout["paths"]["md"]
-                    transcript.save(data, jp, md)
+                    transcript.save(data, jp)
                 if before:
                     before(jp, md)
                 pack = review_pack.build(jp, copy.deepcopy(QUESTIONS))
@@ -149,7 +149,7 @@ class HumanAnswerOverPriorEdit(base.AnswerOutcomeCase):
             data = transcript.load(jp)                       # место r1 теперь — «тест ну»
             inserted = next(w["word_id"] for s in data["segments"] for w in s["words"] if w["w"] == "ну")
             data["review"][0]["word_ids"] = ["w1", inserted]
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
         # Файловый режим (legacy_files) уходит: итог тот же в обоих режимах, файловый путь «ответ поверх правки агента»
         # остаётся в test_partial_match_keeps_untouched_word.
         for backend in ("sqlite",):
@@ -177,7 +177,7 @@ class HumanAnswerOverPriorEdit(base.AnswerOutcomeCase):
             data = transcript.load(jp)
             data["segments"][0]["words"][0].update(w="тесть", edited="r9")
             data["edits"] = []
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
         self.over(legacy, {"option": 0}, ["другое", "слово"])
         self.over(legacy, {"text": "пятое"}, ["пятое", "слово"])
 

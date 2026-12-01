@@ -157,7 +157,7 @@ class ProposalInsteadOfRefusalTests(Base):
                 core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
                 data = transcript.load(jp)
                 next(i for i in data["review"] if i["id"] == "r4")["status"] = "resolved"
-                transcript.save(data, jp, md)
+                transcript.save(data, jp)
                 self.assertEqual(self.place_of(jp, "r4")["status"], "open")
                 self.assertIn("r4", [i["id"] for i in transcript.unresolved(transcript.load(jp))])
 
@@ -342,7 +342,7 @@ class ChoiceTests(Base):
                 rev = self.card(jp, "r4")["rev"]
                 data = transcript.load(jp)
                 next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")["w"] = "тота"
-                transcript.save(data, jp, md)
+                transcript.save(data, jp)
                 rep = core.apply_answers_files(jp, md)
                 self.assertNotEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
                 self.assertEqual(self.word(jp, "w5")["w"], "тота")
@@ -357,7 +357,7 @@ class ChoiceTests(Base):
             self.save(jp, version, "r4", rev=rev, text="те")
             data = transcript.load(jp)
             next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")["w"] = "тота"
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             rep = core.apply_answers_files(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "source_conflict", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "тота")
@@ -373,7 +373,7 @@ class ChoiceTests(Base):
             data = transcript.load(jp)
             w5 = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")
             w5["s"], w5["e"] = 3.01, 3.19
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             rep = core.apply_answers_files(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "тут")

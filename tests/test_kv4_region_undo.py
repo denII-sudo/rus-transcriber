@@ -147,7 +147,7 @@ class Snapshot(unittest.TestCase):
         current = transcript.load(self.jp)
         data = copy.deepcopy(data)
         data.update({k: current.get(k) for k in ("recording_id", "source_revision", "review_revision")})
-        transcript.save(data, self.jp, self.md)
+        transcript.save(data, self.jp)
 
     def answer(self, decision):
         before = transcript.load(self.jp)
@@ -605,7 +605,7 @@ class WordCountAnswer(base.AnswerOutcomeCase):
             # слово ответа изменено позже (edit_span над словом человека не пишет, а открывает противоречие)
             later = transcript.load(jp)
             later["segments"][0]["words"][0]["w"] = "ручное"
-            transcript.save(later, jp, md)
+            transcript.save(later, jp)
             later = transcript.load(jp)
             self.assertEqual(self.words(jp)[0], "ручное")
             self.save(jp, version, aid="r1", kind="revert")

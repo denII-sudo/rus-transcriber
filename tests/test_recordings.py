@@ -399,7 +399,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                     jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
                 else:
                     jp, md = layout["root"] / layout["paths"]["json"], layout["root"] / layout["paths"]["md"]
-                    transcript.save(data, jp, md)
+                    transcript.save(data, jp)
             finally:
                 if store:
                     store.close()
@@ -523,7 +523,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                             jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
                         else:
                             jp, md = layout["root"] / layout["paths"]["json"], layout["root"] / layout["paths"]["md"]
-                            transcript.save(data, jp, md)
+                            transcript.save(data, jp)
                         before = transcript.load(jp)
                         card = dict(before["review"][0])
                         card.pop("word_ids", None)

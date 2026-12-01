@@ -90,7 +90,7 @@ def put(json_path, data):
     current = transcript.load(json_path)
     data = dict(data)
     data.update({k: current.get(k) for k in ("recording_id", "source_revision", "review_revision", "file")})
-    transcript.save(data, json_path, Path(json_path).with_suffix(".md"))
+    transcript.save(data, json_path)
 
 
 def set_pack(json_path, manifest, answers=None):

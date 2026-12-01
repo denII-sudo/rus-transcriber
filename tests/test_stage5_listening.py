@@ -48,7 +48,7 @@ class ListeningTests(unittest.TestCase):
             data, _ = transcript.apply_review(self.jp, self.md, [{"id": "r1", "listened": "silence"}], by="human")
         data["segments"] = [{"speaker": "S", "start": 0.1, "end": 0.2, "text": "да",
                              "words": [{"w": "да", "s": 0.1, "e": 0.2}]}]
-        transcript.save(data, self.jp, self.md)
+        transcript.save(data, self.jp)
         item = transcript.load(self.jp)["review"][0]
         self.assertEqual(item["status"], "open")
         self.assertNotIn("listening", item)
@@ -85,14 +85,14 @@ class ListeningTests(unittest.TestCase):
         stored = review_pack.answers_state(self.jp)
         self.assertEqual(stored["answers"]["r1"]["diagnostic_id"], "missed-0001")
         # К-5: сохранение без смены слов интервала кнопку не отклоняет, смена слов интервала — отклоняет
-        transcript.save(transcript.load(self.jp), self.jp, self.md)
+        transcript.save(transcript.load(self.jp), self.jp)
         decisions, report = review_pack.decisions(self.jp)
         self.assertEqual([d["id"] for d in decisions], ["r1"])
         self.assertNotIn("source_conflict", report)
         data = transcript.load(self.jp)
         data["segments"] = [{"speaker": "S", "start": 0.1, "end": 0.2, "text": "да",
                              "words": [{"w": "да", "s": 0.1, "e": 0.2}]}]
-        transcript.save(data, self.jp, self.md)
+        transcript.save(data, self.jp)
         decisions, report = review_pack.decisions(self.jp)
         self.assertEqual(decisions, [])
         self.assertIn("source_conflict", report)

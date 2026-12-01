@@ -99,7 +99,7 @@ class ContradictionNote(cc.Base):
             place = next(i for i in data["review"] if i["id"] == "r4")
             transcript.settle_contradiction(place, "keep", "human")
             place["status"] = "resolved"
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             self.assertEqual(self.place_of(jp, "r4")["status"], "resolved")
             self.save(jp, version, "r4", rev=self.rev(jp), kind="human", human_note=NOTE)
             rep = core.apply_answers_files(jp, md)

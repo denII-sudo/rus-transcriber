@@ -37,7 +37,7 @@ def speaker_only(jp, md):
     word = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w1")
     word.pop("by", None)
     word["provenance"] = {"speaker": {"by": "human"}}
-    transcript.save(data, jp, md)
+    transcript.save(data, jp)
 
 
 class AgentKeepsOffWordTouchedBySpeaker(unittest.TestCase):
@@ -63,7 +63,7 @@ def by_human(jp, md):
     data = transcript.load(jp)
     word = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w1")
     word["by"] = "human"
-    transcript.save(data, jp, md)
+    transcript.save(data, jp)
 
 
 class AgentSpanEditKeepsOffHumanWord(unittest.TestCase):
