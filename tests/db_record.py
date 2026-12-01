@@ -79,8 +79,6 @@ def new_record(test, data, folder, name="x", *, actor="model"):
 def is_db_document(json_path):
     """Документ зарегистрирован в базе папки данных теста."""
     store, binding = recordings.open_for_document(os.fspath(json_path), readonly=True)
-    if store is None:
-        return False
     store.close()
     return binding is not None
 
