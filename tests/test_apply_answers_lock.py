@@ -114,10 +114,18 @@ class Cleanup(Base):
                 opened.append(store)
                 return store, binding
 
-            with mock.patch.object(recordings, "open_for_document", side_effect=spy),                     mock.patch.object(review_pack, "answers_state", side_effect=RuntimeError("сбой чтения ответов")):
+            closes = []
+            real_close = storage.Store.close
+
+            def counting_close(store_self):
+                closes.append(1)
+                return real_close(store_self)
+
+            with mock.patch.object(recordings, "open_for_document", side_effect=spy),                     mock.patch.object(storage.Store, "close", counting_close),                     mock.patch.object(review_pack, "answers_state", side_effect=RuntimeError("сбой чтения ответов")):
                 with self.assertRaises(RuntimeError):
                     core_apply._apply_once(jp, md)
             self.assertEqual(len(opened), 1)
+            self.assertEqual(closes, [1])               # ровно одно закрытие
             with self.assertRaises(Exception):          # закрытое соединение sqlite отказывает на любом запросе
                 opened[0].current_identity()
 
@@ -137,9 +145,17 @@ class Cleanup(Base):
             state = review_pack.answers_state(jp, {"answers": {}})
             forged = {"answers": {aid: {k: v for k, v in a.items() if k not in ("actor_kind", "confirmation_context")}
                                   for aid, a in state["answers"].items()}}
-            with mock.patch.object(recordings, "open_for_document", side_effect=spy),                     mock.patch.object(review_pack, "answers_state", return_value=forged):
+            closes = []
+            real_close = storage.Store.close
+
+            def counting_close(store_self):
+                closes.append(1)
+                return real_close(store_self)
+
+            with mock.patch.object(recordings, "open_for_document", side_effect=spy),                     mock.patch.object(storage.Store, "close", counting_close),                     mock.patch.object(review_pack, "answers_state", return_value=forged):
                 with self.assertRaises(core_apply.CoreError):
                     core_apply._apply_once(jp, md)
+            self.assertEqual(closes, [1])
             with self.assertRaises(Exception):
                 opened[0].current_identity()
 

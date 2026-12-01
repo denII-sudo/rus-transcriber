@@ -85,11 +85,13 @@ def _log(action, decision, how):
         return True
     except OSError as ex:
         log_failures += 1
-        try:
-            print(f"rus-transcriber: решение человека не записано в журнал подтверждений ({type(ex).__name__}); "
-                  "само решение действует как прежде", file=sys.stderr, flush=True)
-        except (OSError, ValueError, AttributeError):    # stderr закрыт или его нет (pythonw)
-            pass
+        # stderr нет (pythonw): print(file=None) писал бы в stdout, а это поток протокола MCP — тогда молчим
+        if sys.stderr is not None:
+            try:
+                print(f"rus-transcriber: решение человека не записано в журнал подтверждений ({type(ex).__name__}); "
+                      "само решение действует как прежде", file=sys.stderr, flush=True)
+            except (OSError, ValueError, AttributeError):    # stderr закрыт
+                pass
         return False
 
 
