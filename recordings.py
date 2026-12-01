@@ -689,11 +689,9 @@ def save_conspect_files(document_path, files, *, create=False):
             recording_id, conspect_id, name, source_revision, expected_revision,
              payload, json_bytes, md_bytes, json_relative, md_relative, binding["root_id"],
              str(uuid.uuid4()), current_operation_context(store))
-        completed = materialize_conspects(store, recording_id, conspect_id=conspect_id)
+        completed = materialize_saved_conspect(store, recording_id, conspect_id)
         if (conspect_id, result["conspect_revision"]) not in completed:
-            raise storage.StorageError(
-                "Свёртка записана в базу, но её файлы ещё не обновлены. Повторите действие позже: программа "
-                "допишет файлы при следующей записи (или запустите sync_recording_documents).")
+            raise conspect_not_written(store, conspect_id, result["conspect_revision"])
         return result
     finally:
         store.close()
@@ -740,10 +738,66 @@ def materialize_conspects(store, recording_id, *, conspect_id=None):
     return completed
 
 
+def _is_journal_stop(ex):
+    """Выгрузка остановлена журналом: файлы свёртки менялись после сбоя, и программа не продолжает сама."""
+    return isinstance(ex, ValueError) and "ручное восстановление" in str(ex)
+
+
+_CONSPECT_SAVED = "Свёртка записана в базу, но её файлы не обновлены: "
+_CONSPECT_NOTHING_LOST = "Ничего не потеряно: свёртка целиком хранится в базе. "
+
+
+def conspect_export_failure(ex):
+    """Понятная ошибка вместо голого OSError или ValueError выгрузки свёртки, уже записанной в базу.
+
+    Текст без путей к данным и без содержимого свёртки; исходная ошибка остаётся причиной (raise ... from ex).
+    Два случая: журнал остановил выгрузку из-за правки файлов вне программы (выхода на экране нет) и обычный
+    сбой записи (программа допишет файлы при следующей записи)."""
+    if _is_journal_stop(ex):
+        return documents.NotSynced(
+            _CONSPECT_SAVED + "после прерванной записи файлы свёртки были изменены вне программы (или повреждён "
+            "журнал записи), и программа не продолжает сама, чтобы не затереть вашу правку. " + _CONSPECT_NOTHING_LOST +
+            "Сохраните свою правку отдельно (скопируйте файл свёртки в другое место) и не удаляйте файлы свёртки "
+            "и файл с окончанием «.conspect.pending» рядом с записью. Повтор действия и sync_recording_documents "
+            "здесь не помогут, и на экране конфликтов такого случая нет: нужно ручное восстановление файлов "
+            "свёртки и журнала вне программы.", "stopped")
+    return documents.NotSynced(
+        _CONSPECT_SAVED + "запись файлов не удалась (возможно, файл открыт в другой программе, защищён от записи "
+        "или недоступен). " + _CONSPECT_NOTHING_LOST +
+        "Закройте программы, где открыты файлы записи, и повторите действие позже: программа допишет файлы "
+        "при следующей записи (или запустите sync_recording_documents).", "error")
+
+
+def materialize_saved_conspect(store, recording_id, conspect_id=None):
+    """materialize_conspects сразу после фиксации ревизии в базе: сбой записи файлов — понятная ошибка программы.
+
+    Ошибки до фиксации сюда не попадают и остаются прежними. Ошибки программы со своим русским текстом
+    (повреждённая копия, конфликт, занятость) проходят без изменений."""
+    try:
+        return materialize_conspects(store, recording_id, conspect_id=conspect_id)
+    except (OSError, ValueError) as ex:
+        raise conspect_export_failure(ex) from ex
+
+
+def conspect_not_written(store, conspect_id, revision):
+    """Ревизия в базе, а файлы не дописаны без исключения: исход словами (NotSynced), без совета «повторите»,
+    когда повтор не поможет."""
+    row = store.db.execute("SELECT state FROM conspect_outbox WHERE conspect_id=? AND revision=?",
+                           (conspect_id, revision)).fetchone()
+    if row is not None and row["state"] == "conflict":
+        return documents.NotSynced(
+            _CONSPECT_SAVED + "файл свёртки изменили вне программы, и он остался как есть. " + _CONSPECT_NOTHING_LOST +
+            "Откройте экран конфликтов (rt.py screen) и решите, что делать с этим файлом; список конфликтов "
+            "показывает и list_conspect_conflicts.", "changed")
+    return documents.NotSynced(
+        _CONSPECT_SAVED + "программа допишет их при следующей записи. Повторите действие позже "
+        "(или запустите sync_recording_documents).", "later")
+
+
 def refresh_conspects(store, recording_id, document_path):
     """Довести очередь и пересобрать только конспекты с устаревшей опорой."""
     import conspect
-    materialize_conspects(store, recording_id)
+    materialize_saved_conspect(store, recording_id)
     if store.db.execute(
             "SELECT 1 FROM conspect_outbox o JOIN conspects c USING(conspect_id) "
             "WHERE c.recording_id=? AND o.state!='synced' LIMIT 1", (recording_id,)).fetchone():
