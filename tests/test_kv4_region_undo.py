@@ -503,7 +503,7 @@ class ConfirmedThenUndoKeepsNeighbour(fcb.Base):
     возвращала реплику целиком и молча снимала второй внесённый ответ; теперь — только свои слова."""
 
     def test_undo_of_confirmed_answer_keeps_other_place_of_same_reply(self):
-        with fcb.files("sqlite") as (jp, md, version):
+        with fcb.files() as (jp, md, version):
             rep = fcb.ConflictOfLaptopAndCloud.conflicted(self, jp, md, version)        # r4: «та» → «тот»
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
             self.press(jp, version, "«дальнейшем»", "r3")                               # та же реплика, r3

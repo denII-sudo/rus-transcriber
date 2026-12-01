@@ -68,10 +68,8 @@ def fake_clip(_src, t1, _t2, out):
 
 
 @contextlib.contextmanager
-def files(backend, data=None, qs=None):
-    """Пара файлов стенограммы записи в базе (режим хранения только sqlite) и собранный пакет: (jp, md, версия)."""
-    if backend != "sqlite":
-        raise ValueError(f"режим {backend!r}: файловый режим из тестов убран (Л-3.2), нужен «sqlite»")
+def files(data=None, qs=None):
+    """Пара файлов стенограммы записи в базе и собранный пакет: (jp, md, версия)."""
     with tempfile.TemporaryDirectory(dir=_TMP) as temp:
         root = Path(temp)
         db, audio = root / "state.sqlite3", root / "sample.wav"
@@ -130,7 +128,7 @@ class Case(unittest.TestCase):
 class ReplaceTests(Case):
     def test_replace_keeps_version_and_the_other_answer_and_both_apply(self):
         """Тест 1 (прототип 22.11): версия прежняя, rev 2, pack_rev + 1; ответ на другую карточку цел."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.save(jp, version, "r3", option=1)
             self.save(jp, version, "r1", option=0)
             rep = review_pack.upsert_cards(jp, [question("r1", "вам", "Новый вопрос")], why="тест")
@@ -149,7 +147,7 @@ class ReplaceTests(Case):
 
     def test_answer_to_previous_revision_is_refused(self):
         """Тест 2: ответ на прежнюю редакцию — «вопрос обновлён» в rejected с rev; без rev — только к rev 1."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             review_pack.upsert_cards(jp, [question("r1", "вам")], why="тест")
             old = self.save(jp, version, "r1", rev=1, option=1)
             self.assertEqual(old["rejected"], [{"id": "r1", "why": review_pack.REV_STALE, "version": version,
@@ -168,7 +166,7 @@ class ReplaceTests(Case):
         """Тест 3: прежний ответ — в history (applied), снимка отмены и отметки применения нет; новый ответ
         сохраняется как обычный, а не «ждёт отмены прежнего». Применение поверх прежней правки человека —
         правило двух человеческих правок (13б), здесь не проверяется."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.save(jp, version, "r1", option=1)
             self.assertEqual(self.outcomes(core_apply.apply_answers(jp, md))["r1"], "applied")
             self.assertIn("r1", review_pack.answers_state(jp).get("undo_snapshots") or {})
@@ -191,7 +189,7 @@ class ReplaceTests(Case):
     def test_old_revision_answer_left_by_a_crash_is_never_applied(self):
         """Условие архитектора (1): ответ старой редакции, оставшийся в ответах (сбой между записями), не
         применяется молча и не показывается как ответ на новый вопрос; конфликты прежней редакции — в history."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.save(jp, version, "r1", option=1)
             stale = copy.deepcopy(review_pack.answers_state(jp)["answers"]["r1"])
             self.save(jp, version, "r3", option=0)
@@ -245,7 +243,7 @@ class ReplaceTests(Case):
         data = result()
         data["review"][1].update(reasons=["asr"], asr_problem={"model": "whisper", "state": "words_differ",
                                                                 "words_from": []})
-        with files("sqlite", data, [question("r1", "вон"), question("r2", "дальнейшем")]) as (jp, md, version):
+        with files(data, [question("r1", "вон"), question("r2", "дальнейшем")]) as (jp, md, version):
             self.save(jp, version, "r1", option=1)
             core_apply.apply_answers(jp, md)                  # ревизия стенограммы выросла
             # «Я прослушал: слова в стенограмме верны»; played — место прослушано на странице (раздел 10)
@@ -268,7 +266,7 @@ class ReplaceTests(Case):
 
     def test_repeat_of_the_same_card_writes_nothing(self):
         """Тест 5: тот же вопрос — ничего не пишется, pack_rev прежний, ревизия sqlite прежняя."""
-        with files("sqlite") as (jp, _md, _version):
+        with files() as (jp, _md, _version):
             before = review_pack.answers_state(jp).get("_expected_versions")
             with self.writes() as write:
                 rep = review_pack.upsert_cards(jp, [question("r1", "вон")], why="тест")
@@ -282,7 +280,7 @@ class AppendTests(Case):
     def test_append_fifty_cards_is_one_state_write_and_keeps_answers(self):
         """Тест 4 (задел PR 17): 50 новых карточек одним вызовом — одна запись состояния; ответы прежних целы."""
         with \
-                files("sqlite", result(52), [question("r1", "вон"), question("r2", "дальше-то")]) as (jp, _md, v):
+                files(result(52), [question("r1", "вон"), question("r2", "дальше-то")]) as (jp, _md, v):
             self.save(jp, v, "r1", option=1)
             with self.writes() as write:
                 rep = review_pack.upsert_cards(
@@ -302,7 +300,7 @@ class AppendTests(Case):
 class ClipTests(Case):
     def test_no_audio_or_failed_clip_gives_card_without_sound(self):
         """Тест 6: нет аудио или клип не нарезался → clip: null, ответ принимается; build без аудио — как раньше."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             with mock.patch.object(review_pack, "cut_clip",
                                    side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
                 rep = review_pack.upsert_cards(jp, [question("r2", "дальнейшем")], why="тест")
@@ -320,7 +318,7 @@ class ClipTests(Case):
 
     def test_new_revision_clip_does_not_overwrite_previous(self):
         """Тест 7: клип новой редакции — отдельный файл."""
-        with files("sqlite") as (jp, _md, _version):
+        with files() as (jp, _md, _version):
             pd = review_pack.pack_dir(jp)
             first = self.item(jp, "r1")["clip"]
             review_pack.upsert_cards(jp, [question("r1", "вам")], why="тест")
@@ -342,7 +340,7 @@ class ClipTests(Case):
             self.assertEqual((pd / second).read_text(encoding="utf-8"), "r1.r2.mp3@0.5")
 
     def test_sqlite_clip_goes_to_the_pack_clip_folder(self):
-        with files("sqlite") as (jp, _md, _version):
+        with files() as (jp, _md, _version):
             man = review_pack.manifest(jp)
             self.assertTrue(man["clips_dir"].startswith("clips/"))
             review_pack.upsert_cards(jp, [question("r2", "дальнейшем")], why="тест")
@@ -353,7 +351,7 @@ class CloudTests(Case):
     def test_cloud_bundle_carries_no_local_paths(self):
         """Находка П-13а-1: путь к голосовому файлу на этом компьютере (поле ответа audio) не уходит в облако —
         ни из ответов, ни из applied_answers, ни из ответов в истории карточки; других путей ноутбука тоже нет."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             user = "secret-user-13a"
             voice = str(Path(_TMP) / "Users" / user / "voice" / "r1.webm")
             self.save(jp, version, "r1", kind="free", text="вон", audio=voice, heard=True)
@@ -381,7 +379,7 @@ class CloudTests(Case):
 class OldPackTests(Case):
     def test_pack_without_rev_is_read_without_rewrite(self):
         """Тест 8: пакет до 13а (без rev, pack_rev, clips_dir) читается как rev 1 / pack_rev 0 без перезаписи."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             def strip(man):
                 for key in ("pack_rev", "clips_dir"):
                     man.pop(key, None)
@@ -402,7 +400,7 @@ class OldPackTests(Case):
 
 class EventTests(Case):
     def test_interaction_event_checks_revision(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             review_pack.upsert_cards(jp, [question("r1", "вам")], why="тест")
             for rev in (1, None):
                 with self.subTest(rev=rev), self.assertRaisesRegex(ValueError, review_pack.REV_STALE):

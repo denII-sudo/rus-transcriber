@@ -96,32 +96,30 @@ class HumanAnswerOverPriorEdit(base.AnswerOutcomeCase):
     """Кнопка и свой текст поверх прежней правки агента, другой карточки, отрезка человека, без автора."""
 
     def over(self, before, answer, words, outcome="applied"):
-        reps = {}
         with files(before) as (jp, md, version):
             self.save(jp, version, **answer)
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r1"], outcome)
             self.assertEqual(self.words(jp), words)
-            reps["sqlite"] = (rep, transcript.load(jp))
-        return reps
+            return rep, transcript.load(jp)
 
     def test_option_over_agent_edit_span(self):
-        for _, data in self.over(lambda jp, md: transcript.edit_span(jp, md, 0.2, 0.5, "тесть", by="claude",
-                                                                      resolve=False),
-                                 {"option": 0}, ["другое", "слово"]).values():
-            w = data["segments"][0]["words"][0]
-            self.assertEqual(w.get("model"), "тест", "слово забыло, что распознала модель")
-            self.assertEqual(w["provenance"]["text"]["by"], "human")
-            log = [(e["id"], e["by"]) for e in data["edits"]]
-            self.assertIn(("span@0.20", "claude"), log, "прежняя правка агента пропала из журнала")
-            self.assertIn(("r1", "human"), log)
+        _, data = self.over(lambda jp, md: transcript.edit_span(jp, md, 0.2, 0.5, "тесть", by="claude",
+                                                                 resolve=False),
+                            {"option": 0}, ["другое", "слово"])
+        w = data["segments"][0]["words"][0]
+        self.assertEqual(w.get("model"), "тест", "слово забыло, что распознала модель")
+        self.assertEqual(w["provenance"]["text"]["by"], "human")
+        log = [(e["id"], e["by"]) for e in data["edits"]]
+        self.assertIn(("span@0.20", "claude"), log, "прежняя правка агента пропала из журнала")
+        self.assertIn(("r1", "human"), log)
 
     def test_free_text_over_agent_edit_span(self):
-        for _, data in self.over(lambda jp, md: transcript.edit_span(jp, md, 0.2, 0.5, "тесть", by="claude",
-                                                                      resolve=False),
-                                 {"text": "пятое"}, ["пятое", "слово"]).values():
-            self.assertEqual(data["segments"][0]["words"][0].get("model"), "тест")
-            self.assertIn("span@0.20", [e["id"] for e in data["edits"]])
+        _, data = self.over(lambda jp, md: transcript.edit_span(jp, md, 0.2, 0.5, "тесть", by="claude",
+                                                                 resolve=False),
+                            {"text": "пятое"}, ["пятое", "слово"])
+        self.assertEqual(data["segments"][0]["words"][0].get("model"), "тест")
+        self.assertIn("span@0.20", [e["id"] for e in data["edits"]])
 
     def test_option_over_agent_answer_of_other_card(self):
         def agent(jp, md):
@@ -175,18 +173,18 @@ class HumanAnswerOverPriorEdit(base.AnswerOutcomeCase):
             transcript.apply_review(jp, md, [{"id": "r3", "text": "тесть"}], by="human")
         # Исход свободного текста — общий для неудачной правки слов (not_applied); причина та же.
         for answer, outcome in (({"option": 0}, "apply_conflict"), ({"text": "пятое"}, "not_applied")):
-            for rep, _ in self.over(human, answer, ["тесть", "слово"], outcome).values():
-                self.assertIn("r3", detail(rep, "r1"), "причина не называет карточку прежней правки")
+            rep, _ = self.over(human, answer, ["тесть", "слово"], outcome)
+            self.assertIn("r3", detail(rep, "r1"), "причина не называет карточку прежней правки")
 
     def test_human_edit_span_is_a_conflict_with_reason(self):
         # Обе правки — человеческие: выбирает человек, одинаково в обоих режимах.
         def human(jp, md):
             transcript.edit_span(jp, md, 0.2, 0.5, "ручной", by="human", resolve=False)
         for answer, outcome in (({"option": 0}, "apply_conflict"), ({"text": "пятое"}, "not_applied")):
-            for rep, _ in self.over(human, answer, ["ручной", "слово"], outcome).values():
-                why = detail(rep, "r1")
-                self.assertIn("правкой отрезка человека", why)
-                self.assertIn("span@0.20", why)
+            rep, _ = self.over(human, answer, ["ручной", "слово"], outcome)
+            why = detail(rep, "r1")
+            self.assertIn("правкой отрезка человека", why)
+            self.assertIn("span@0.20", why)
 
     def test_repeated_answer_of_same_card_is_applied(self):
         with files() as (jp, md, version):
@@ -245,7 +243,6 @@ class LeaveToHuman(base.AnswerOutcomeCase):
             self.assertFalse(has_human_mark(word(jp, "w2")))
 
     def test_place_closed_by_human_edit_span_stays_closed(self):
-        reps = {}
         with files() as (jp, md, version):
             self.save(jp, version, kind="human")
             self.apply(jp, md)
@@ -253,9 +250,8 @@ class LeaveToHuman(base.AnswerOutcomeCase):
             self.assertEqual(item(jp, "r1")["status"], "resolved")
             rep = self.apply(jp, md)
             self.assertEqual(item(jp, "r1")["status"], "resolved", "повтор вернул место человеку")
-            reps["sqlite"] = self.outcomes(rep)["r1"]
-        # Файловый режим убран (У-2а-1); в sqlite правку после сборки карточек ловит сверка ревизий раньше разбора мест.
-        self.assertEqual(reps, {"sqlite": "apply_conflict"})
+            # правку после сборки карточек ловит сверка ревизий раньше разбора мест
+            self.assertEqual(self.outcomes(rep)["r1"], "apply_conflict")
 
     def test_already_decided_has_reason_and_page_label(self):
         self.assertIn("already_decided", review_pack.OUTCOME_REASONS)

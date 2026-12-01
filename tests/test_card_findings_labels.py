@@ -63,7 +63,7 @@ class Texts(unittest.TestCase):
 class RepeatApply(six.Case):
     def test_second_apply_reports_unchanged(self):
         """К-14: повторное «Применить» отдаёт неменявшийся ответ в unchanged; страница — «Новых изменений нет»."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
             first = core_apply.apply_answers(jp, md)
             self.assertNotIn("r4", first.get("unchanged") or [])

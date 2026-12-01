@@ -44,7 +44,7 @@ class ContradictionNote(cc.Base):
         return self.card(jp, "r4")["rev"]
 
     def test_option_note_in_history(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             item = self.card(jp, "r4")
             option = next(n for n, o in enumerate(item["options"]) if o["label"].startswith(cc.ACCEPT))
@@ -55,7 +55,7 @@ class ContradictionNote(cc.Base):
             self.assertEqual(rep["notes_not_written"], [])
 
     def test_own_text_note_in_history_and_edits_log(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             self.save(jp, version, "r4", rev=self.rev(jp), text="те", human_note=NOTE)
             rep = core_apply.apply_answers(jp, md)
@@ -66,7 +66,7 @@ class ContradictionNote(cc.Base):
             self.assertEqual(rep["notes_not_written"], [])
 
     def test_left_to_human_note_keeps_the_choice_open(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             self.save(jp, version, "r4", rev=self.rev(jp), kind="human", human_note=NOTE)
             rep = core_apply.apply_answers(jp, md)
@@ -79,7 +79,7 @@ class ContradictionNote(cc.Base):
 
     def test_own_text_left_to_human_note_is_not_written(self):
         """Свой текст, который программа не поняла как решение и оставила человеку: примечание не записано."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             self.save(jp, version, "r4", rev=self.rev(jp), text="не Анна: тут", human_note=NOTE)
             rep = core_apply.apply_answers(jp, md)
@@ -92,7 +92,7 @@ class ContradictionNote(cc.Base):
             self.assertNotIn(NOTE, str(self.place_of(jp, "r4")["contradiction"].get("history")))
 
     def test_note_on_decided_place_is_not_written(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             # место решено другим путём, пока карточка была открыта: выбор записан, предложений больше нет
             # (с ожидающими предложениями сохранение снова открывает место)
@@ -116,14 +116,14 @@ class RepeatIsNotAnAnswer(six.Case):
     """К-12: «повтори» — не ответ: не сохраняется и с текстом; применённый ответ остаётся."""
 
     def test_heard_repeat_is_not_stored(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             rep = self.save(jp, version, "r4", text="повтори", heard=True)
             self.assertEqual(rep["accepted"][0]["stored"], False)
             self.assertEqual(rep["accepted"][0]["note"], review_pack.REPEAT_NOT_STORED)
             self.assertNotIn("r4", review_pack.answers_state(jp)["answers"])
 
     def test_cloud_repeat_with_text_over_applied_answer(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
             core_apply.apply_answers(jp, md)
             before = review_pack.answers_state(jp)
@@ -144,7 +144,7 @@ class UndoWithoutSnapshot(six.Case):
         core_apply.apply_answers(jp, md)
 
     def test_flag_only_without_snapshot(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.applied(jp, md, version)
             self.assertNotIn("undo", review_pack.answer_states(jp)["r4"])
             state = review_pack.answers_state(jp)
@@ -153,7 +153,7 @@ class UndoWithoutSnapshot(six.Case):
             self.assertIs(review_pack.answer_states(jp)["r4"]["undo"], False)
 
     def test_later_edit_detail_keeps_the_button(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.applied(jp, md, version)
             # К-В4: правка того же места (было — r2), без пересборки карточки
             transcript.edit_span(jp, md, 3.0, 3.0, "оно", by="human")

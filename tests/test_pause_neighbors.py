@@ -222,7 +222,7 @@ class PlacesOverlapTests(unittest.TestCase):
         self.assertFalse(transcript.places_overlap(place(1.0), bad))
 
 
-# ---------- записи в обоих режимах хранения ----------
+# ---------- записи в базе ----------
 AS_IS_REFUSAL = "в паузе нет слов — подтверждать «как есть» нечего; впишите услышанное в поле ответа («Имя: слова»)"
 SPEAKER_REFUSAL = "в паузе нет слов — подписывать говорящего нечему; впишите услышанное в поле ответа («Имя: слова»)"
 TEXT_REFUSAL = "вариант с текстом в пустую паузу не вписывается; впишите услышанное в поле ответа («Имя: слова»)"
@@ -250,10 +250,8 @@ def pause_questions(r1_decision=None):
 
 
 @contextlib.contextmanager
-def pause_files(backend, data=None, questions=None):
-    """Пара файлов стенограммы записи в базе (режим хранения только sqlite) и собранный пакет: (jp, md, версия)."""
-    if backend != "sqlite":
-        raise ValueError(f"режим {backend!r}: файловый режим из тестов убран (Л-3.2), нужен «sqlite»")
+def pause_files(data=None, questions=None):
+    """Пара файлов стенограммы записи в базе и собранный пакет: (jp, md, версия)."""
     with tempfile.TemporaryDirectory(dir=_TMP) as temp:
         root = Path(temp)
         db, audio = root / "state.sqlite3", root / "sample.wav"
@@ -332,7 +330,7 @@ class PauseAsIsTests(PauseCase):
                  ({"speaker": "Анна", "text": "вот"}, TEXT_REFUSAL))
         for decision, why in cases:
             with self.subTest(decision=decision), \
-                    pause_files("sqlite", questions=pause_questions(decision)) as (jp, md, version):
+                    pause_files(questions=pause_questions(decision)) as (jp, md, version):
                 before = transcript.load(jp)
                 self.save(jp, version, option=0)
                 rep = self.apply(jp, md)
@@ -350,7 +348,7 @@ class PauseAsIsTests(PauseCase):
         for decision, why in cases:
             for by in ("claude", "human"):
                 with self.subTest(decision=decision, by=by), \
-                        pause_files("sqlite") as (jp, md, _version):
+                        pause_files() as (jp, md, _version):
                     before = transcript.load(jp)
                     _, rep = transcript.apply_review(jp, md, [decision], by=by)
                     self.assertEqual(rep.get("conflicts"), [{"id": "r1", "why": why}])
@@ -360,7 +358,7 @@ class PauseAsIsTests(PauseCase):
 
     def test_pause_with_words_inside_confirms_only_its_own_words(self):
         with \
-                pause_files("sqlite", pause_result(inside=True)) as (jp, md, version):
+                pause_files(pause_result(inside=True)) as (jp, md, version):
             self.save(jp, version, option=0)
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
@@ -376,7 +374,7 @@ class PauseAsIsTests(PauseCase):
         data = pause_result()
         data["review"][0] = {"id": "r1", "status": "open", "t": 1.0, "t2": 2.0, "speaker": "Анна",
                              "reasons": ["missed"], "text": ""}
-        with pause_files("sqlite", data) as (jp, md, version):
+        with pause_files(data) as (jp, md, version):
             self.save(jp, version, aid="r2", option=0)
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "applied", rep.get("outcomes"))
@@ -387,18 +385,18 @@ class PauseAsIsTests(PauseCase):
                 data = pause_result()
                 data["review"][0] = {"id": "r1", "status": "open", "t": 1.0, "t1": bad, "t2": 2.0, "speaker": "Анна",
                                      "reasons": ["missed"], "text": ""}
-                with self.assertRaises(ValueError), pause_files("sqlite", data):
+                with self.assertRaises(ValueError), pause_files(data):
                     pass
 
     def test_build_does_not_give_pause_the_neighbor_word(self):
-        with pause_files("sqlite") as (jp, md, _version):
+        with pause_files() as (jp, md, _version):
             items = {i["id"]: i for i in review_pack.manifest(jp)["items"]}
             self.assertNotIn("word_ids", items["r1"])
             self.assertEqual(items["r2"]["word_ids"], ["w2"])
 
     def test_old_pack_with_neighbor_in_pause_word_ids_is_read_by_the_new_rule(self):
         """Старый пакет (так писал main) нёс у паузы ID соседнего слова; он не читается."""
-        with pause_files("sqlite") as (jp, md, version):
+        with pause_files() as (jp, md, version):
             state = review_pack.answers_state(jp)
             next(i for i in state["manifest"]["items"] if i["id"] == "r1")["word_ids"] = ["w2"]
             review_pack._write_answers(jp, state)
@@ -420,7 +418,7 @@ class PauseWithWordsTests(PauseCase):
         self.assertEqual(transcript._find_span(inside, place(2.0, word_ids=["w2"])), (0, 2, 3))
 
     def test_build_gives_a_pause_with_words_no_word_ids_either(self):
-        with pause_files("sqlite", pause_result(inside=True)) as (jp, _md, _v):
+        with pause_files(pause_result(inside=True)) as (jp, _md, _v):
             items = {i["id"]: i for i in review_pack.manifest(jp)["items"]}
             self.assertNotIn("word_ids", items["r1"])
             self.assertEqual(items["r2"]["word_ids"], ["w2"])
@@ -428,7 +426,7 @@ class PauseWithWordsTests(PauseCase):
     def test_old_pack_neighbor_edit_does_not_block_and_pause_word_does_in_sqlite(self):
         """Старый пакет с ID соседа в word_ids паузы: сверяются слова паузы, а не соседа."""
         for neighbor_edited in (True, False):
-            with self.subTest(neighbor_edited=neighbor_edited), pause_files("sqlite") as (jp, md, version):
+            with self.subTest(neighbor_edited=neighbor_edited), pause_files() as (jp, md, version):
                 state = review_pack.answers_state(jp)
                 next(i for i in state["manifest"]["items"] if i["id"] == "r1")["word_ids"] = ["w2"]
                 review_pack._write_answers(jp, state)
@@ -444,14 +442,14 @@ class PauseWithWordsTests(PauseCase):
 
 class PauseSqliteGuardTests(PauseCase):
     def test_free_answer_on_empty_pause_is_applied(self):
-        with pause_files("sqlite") as (jp, md, version):
+        with pause_files() as (jp, md, version):
             self.save(jp, version, text="Анна: угу")
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(self.texts(jp), ["начало", "угу", "Ну", "дальше"])
 
     def test_word_written_into_pause_after_build_blocks_the_answer_in_sqlite(self):
-        with pause_files("sqlite") as (jp, md, version):
+        with pause_files() as (jp, md, version):
             transcript.edit_span(jp, md, 1.4, 1.6, "ага", speaker="Анна", by="human")
             self.assertEqual(self.texts(jp), ["начало", "ага", "Ну", "дальше"])
             before = copy.deepcopy(transcript.load(jp)["segments"])
@@ -462,7 +460,7 @@ class PauseSqliteGuardTests(PauseCase):
             self.assertEqual(transcript.load(jp)["segments"], before)
 
     def test_unrelated_edit_next_to_pause_does_not_block_in_sqlite(self):
-        with pause_files("sqlite") as (jp, md, version):
+        with pause_files() as (jp, md, version):
             transcript.edit_span(jp, md, 2.5, 2.9, "далее", by="human")
             self.save(jp, version, text="Анна: угу")
             rep = self.apply(jp, md)
@@ -503,7 +501,7 @@ class ListeningFingerprintTests(PauseCase):
                            "asr_problem": {"model": "whisper", "state": "empty_unknown", "words_from": []},
                            "listening": {"by": "human", "result": "words", "at": "2026-11-23T10:00:00Z",
                                          "fingerprint": transcript._listening_fingerprint([self.W1])}}]
-        with pause_files("sqlite", data, []) as (jp, md, _version):
+        with pause_files(data, []) as (jp, md, _version):
             transcript.edit_span(jp, md, 2.5, 2.9, "далее", by="human")
             item = self.place_of(jp, "r9")
             self.assertEqual(item["status"], "resolved")
@@ -511,18 +509,18 @@ class ListeningFingerprintTests(PauseCase):
 
 
 class HeldPauseTests(PauseCase):
-    def held(self, backend):
-        return pause_files(backend, pause_result(r1_status="human"))
+    def held(self):
+        return pause_files(pause_result(r1_status="human"))
 
     def test_agent_may_edit_the_neighbor_of_a_held_pause(self):
-        with self.held("sqlite") as (jp, md, _version):
+        with self.held() as (jp, md, _version):
             _, rep = transcript.apply_review(jp, md, [{"id": "r2", "text": "ну"}], by="claude")
             self.assertFalse(rep.get("conflicts"), rep)
             self.assertEqual(self.word(jp, "w2")["w"], "ну")
             self.assertEqual(self.place_of(jp, "r1")["status"], "human")
 
     def test_agent_may_place_text_over_the_neighbor_but_not_inside_the_pause(self):
-        with self.held("sqlite") as (jp, md, _version):
+        with self.held() as (jp, md, _version):
             _, rep = transcript.apply_word_edits(
                 jp, md, [{"op": "place_text", "t1": 2.0, "t2": 2.5, "text": "ну дальше", "card": "a1",
                           "word_ids": ["w2", "w3"]}], by="claude")
@@ -600,10 +598,10 @@ def one_question(rid="r1"):
 
 
 class FreeAnswerCase(PauseCase):
-    def run_answer(self, backend, data, text, questions=None, aid="r1"):
+    def run_answer(self, data, text, questions=None, aid="r1"):
         """Ответ текстом на карточку aid; -> (отчёт, стенограмма) внутри открытых файлов не возвращается:
         возвращаются тексты слов, чтобы файлы можно было закрыть."""
-        with pause_files(backend, data, questions or one_question(aid)) as (jp, md, version):
+        with pause_files(data, questions or one_question(aid)) as (jp, md, version):
             self.save(jp, version, aid=aid, text=text)
             rep = self.apply(jp, md)
             return rep, self.texts(jp), transcript.load(jp)
@@ -615,7 +613,7 @@ class NeighborRecognitionTests(FreeAnswerCase):
         [gap(1.0, 2.0, id="r1")]))
 
     def test_neighbor_after_the_pause_is_recognized(self):
-        rep, texts, data = self.run_answer("sqlite", self.DATA(), "Анна: Вот. Ну")
+        rep, texts, data = self.run_answer(self.DATA(), "Анна: Вот. Ну")
         self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
         self.assertEqual(texts, ["начало", "Вот.", "Ну", "дальше"])
         neighbor = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w2")
@@ -624,11 +622,11 @@ class NeighborRecognitionTests(FreeAnswerCase):
 
     def test_neighbor_before_the_pause_is_recognized(self):
         data = custom_result([("w1", "Ну", 0.5, "Анна"), ("w3", "дальше", 2.5, "Анна")], [gap(1.0, 2.0, id="r1")])
-        rep, texts, _ = self.run_answer("sqlite", data, "Анна: Ну вот")
+        rep, texts, _ = self.run_answer(data, "Анна: Ну вот")
         self.assertEqual(texts, ["Ну", "вот", "дальше"])
 
     def test_one_answer_token_is_one_transcript_word(self):
-        rep, texts, _ = self.run_answer("sqlite", self.DATA(), "Анна: ну, ну")
+        rep, texts, _ = self.run_answer(self.DATA(), "Анна: ну, ну")
         self.assertEqual(texts, ["начало", "ну,", "Ну", "дальше"])
 
     def test_other_speaker_or_far_neighbor_is_not_recognized(self):
@@ -636,19 +634,19 @@ class NeighborRecognitionTests(FreeAnswerCase):
                               [gap(1.0, 2.0, id="r1")])
         far = custom_result([("w1", "начало", 0.5, "Анна"), ("w2", "Ну", 4.5, "Анна")], [gap(1.0, 2.0, id="r1")])
         with self.subTest(case="другой говорящий"):
-            _, texts, _ = self.run_answer("sqlite", other, "Анна: Вот. Ну")
+            _, texts, _ = self.run_answer(other, "Анна: Вот. Ну")
             self.assertEqual(texts, ["начало", "Вот.", "Ну", "Ну", "дальше"])
         with self.subTest(case="дальше предела"):
-            _, texts, _ = self.run_answer("sqlite", far, "Анна: Вот. Ну")
+            _, texts, _ = self.run_answer(far, "Анна: Вот. Ну")
             self.assertEqual(texts, ["начало", "Вот.", "Ну", "Ну"])
 
     def test_neighbor_before_the_pause_farther_than_the_limit_is_not_recognized(self):
         data = custom_result([("w1", "Ну", 0.5, "Анна"), ("w3", "дальше", 4.5, "Анна")], [gap(3.0, 4.0, id="r1")])
-        _, texts, _ = self.run_answer("sqlite", data, "Анна: Ну вот")
+        _, texts, _ = self.run_answer(data, "Анна: Ну вот")
         self.assertEqual(texts, ["Ну", "Ну", "вот", "дальше"])
 
     def test_answer_equal_to_the_neighbor_goes_to_human_with_reason(self):
-        rep, texts, data = self.run_answer("sqlite", self.DATA(), "Анна: Ну")
+        rep, texts, data = self.run_answer(self.DATA(), "Анна: Ну")
         self.assertEqual(texts, ["начало", "Ну", "дальше"])
         place_ = next(i for i in data["review"] if i["id"] == "r1")
         self.assertEqual(place_["status"], "human")
@@ -656,7 +654,7 @@ class NeighborRecognitionTests(FreeAnswerCase):
         self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "not_applied")
 
     def test_rebuilt_pack_with_the_same_answer_does_not_duplicate(self):
-        with pause_files("sqlite", self.DATA(), one_question()) as (jp, md, version):
+        with pause_files(self.DATA(), one_question()) as (jp, md, version):
             self.save(jp, version, text="Анна: вот")
             self.apply(jp, md)
             self.assertEqual(self.texts(jp), ["начало", "вот", "Ну", "дальше"])
@@ -669,7 +667,7 @@ class NeighborRecognitionTests(FreeAnswerCase):
     def test_open_pause_with_equal_words_is_closed_and_confirmed_by_human(self):
         """Ответ совпал со словами, уже стоящими в паузе: место закрывается, слова подтверждены, соседи — нет."""
         with \
-                pause_files("sqlite", pause_result(inside=True), one_question()) as (jp, md, version):
+                pause_files(pause_result(inside=True), one_question()) as (jp, md, version):
             self.save(jp, version, text="Анна: ага")
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
@@ -680,7 +678,7 @@ class NeighborRecognitionTests(FreeAnswerCase):
 
     def test_closed_pause_with_equal_words_changes_nothing(self):
         with \
-                pause_files("sqlite", pause_result(inside=True, r1_status="resolved"),
+                pause_files(pause_result(inside=True, r1_status="resolved"),
                             one_question()) as (jp, md, version):
             before = transcript.load(jp)
             self.save(jp, version, text="Анна: ага")
@@ -692,7 +690,7 @@ class NeighborRecognitionTests(FreeAnswerCase):
 
     def test_other_words_in_a_filled_pause_go_to_human_without_insert(self):
         with \
-                pause_files("sqlite", pause_result(inside=True), one_question()) as (jp, md, version):
+                pause_files(pause_result(inside=True), one_question()) as (jp, md, version):
             self.save(jp, version, text="Анна: вот")
             rep = self.apply(jp, md)
             self.assertEqual(self.texts(jp), ["начало", "ага", "Ну", "дальше"])
@@ -704,7 +702,7 @@ class NeighborRecognitionTests(FreeAnswerCase):
 
 class PauseOverlapAnswersTests(FreeAnswerCase):
     def test_pause_and_word_next_to_it_are_answered_together(self):
-        with pause_files("sqlite") as (jp, md, version):
+        with pause_files() as (jp, md, version):
             self.save(jp, version, aid="r1", text="Анна: вот")
             self.save(jp, version, aid="r2", option=0)
             rep = self.apply(jp, md)
@@ -740,7 +738,7 @@ class PauseOverlapAnswersTests(FreeAnswerCase):
             {"id": "r2", "question": "Проверьте", "recommended": 0,
              "options": [{"label": "ну", "decision": {"text": "ну"}}]},
             {"id": "r5", "question": "Проверьте", "recommended": 0, "options": [{"label": "Как есть", "decision": {}}]}]
-        with pause_files("sqlite", data, questions) as (jp, md, version):
+        with pause_files(data, questions) as (jp, md, version):
             self.save(jp, version, aid="r1", option=0)
             self.save(jp, version, aid="r2", option=0)
             self.save(jp, version, aid="r5", text="Анна: эээ")
@@ -753,7 +751,7 @@ class PauseOverlapAnswersTests(FreeAnswerCase):
 
 class NameOnPauseTests(FreeAnswerCase):
     def test_name_alone_on_empty_pause_goes_to_human_with_reason(self):
-        rep, texts, data = self.run_answer("sqlite", pause_result(), "Анна")
+        rep, texts, data = self.run_answer(pause_result(), "Анна")
         self.assertEqual(texts, ["начало", "Ну", "дальше"])
         item = next(i for i in data["review"] if i["id"] == "r1")
         self.assertEqual(item["status"], "human")
@@ -764,7 +762,7 @@ class NameOnPauseTests(FreeAnswerCase):
     def test_name_relabels_only_the_words_of_the_pause(self):
         data = custom_result([("w1", "начало", 0.5, "Анна"), ("w4", "ага", 1.4, "Борис"), ("w2", "Ну", 2.0, "Борис")],
                              [gap(1.0, 2.0, id="r1")])
-        rep, _texts, result = self.run_answer("sqlite", data, "Анна")
+        rep, _texts, result = self.run_answer(data, "Анна")
         speakers = {w["word_id"]: s["speaker"] for s in result["segments"] for w in s["words"]}
         self.assertEqual(speakers, {"w1": "Анна", "w4": "Анна", "w2": "Борис"})
 
@@ -784,7 +782,7 @@ class OldPackFreeAnswersTests(FreeAnswerCase):
                  ("имя", {"text": "Анна"}, ["начало", "Ну", "дальше"], "not_applied"),
                  ("слова", {"text": "Анна: Вот. Ну"}, ["начало", "Вот.", "Ну", "дальше"], "applied"))
         for name, answer, want_texts, want_outcome in cases:
-            with self.subTest(answer=name), pause_files("sqlite", data, one_question()) as (jp, md, version):
+            with self.subTest(answer=name), pause_files(data, one_question()) as (jp, md, version):
                 state = review_pack.answers_state(jp)
                 state["manifest"]["items"][0]["word_ids"] = ["w2"]
                 review_pack._write_answers(jp, state)
@@ -901,7 +899,7 @@ class OldPackSeventhPointTests(FreeAnswerCase):
                               ("w2", "Ну", 2.0, "Борис"), ("w3", "дальше", 2.5, "Борис")],
                              [gap(1.0, 2.0, id="r1")])
         for ids in (None, ["w2"], ["w4"]):
-            with self.subTest(word_ids=ids),                         pause_files("sqlite", data, one_question()) as (jp, md, version):
+            with self.subTest(word_ids=ids),                         pause_files(data, one_question()) as (jp, md, version):
                 if ids is not None:
                     state = review_pack.answers_state(jp)
                     state["manifest"]["items"][0]["word_ids"] = ids
@@ -925,7 +923,7 @@ class PauseConfirmRefusedTests(FreeAnswerCase):
         return data
 
     def test_open_place_with_asr_problem_goes_to_human_with_the_reason(self):
-        with pause_files("sqlite", self.data(), one_question()) as (jp, md, version):
+        with pause_files(self.data(), one_question()) as (jp, md, version):
             self.save(jp, version, text="Анна: ага")
             rep = self.apply(jp, md)
             row = self.outcomes(rep)["r1"]
@@ -938,7 +936,7 @@ class PauseConfirmRefusedTests(FreeAnswerCase):
             self.assertNotIn("r1", rep.get("successful_ids") or [])
 
     def test_place_without_asr_problem_still_closes(self):
-        with                     pause_files("sqlite", pause_result(inside=True), one_question()) as (jp, md, version):
+        with pause_files(pause_result(inside=True), one_question()) as (jp, md, version):
             self.save(jp, version, text="Анна: ага")
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
@@ -971,7 +969,7 @@ class UncaughtBreakageTests(FreeAnswerCase):
     def test_one_token_is_not_used_both_as_prefix_and_as_suffix(self):
         data = custom_result([("w1", "Ну", 0.5, "Анна"), ("w2", "Ну", 2.0, "Анна"), ("w3", "дальше", 2.5, "Анна")],
                              [gap(1.0, 2.0, id="r1")])
-        _rep, texts, result = self.run_answer("sqlite", data, "Анна: Ну")
+        _rep, texts, result = self.run_answer(data, "Анна: Ну")
         self.assertEqual(texts, ["Ну", "Ну", "дальше"])
         item = next(i for i in result["review"] if i["id"] == "r1")
         self.assertEqual(item["status"], "human")
@@ -979,7 +977,7 @@ class UncaughtBreakageTests(FreeAnswerCase):
         self.assertNotIn("Ну Ну", item.get("note", ""))
 
     def test_old_pack_neighbor_id_is_not_the_target_of_a_plain_text_answer(self):
-        with                     pause_files("sqlite", pause_result(inside=True), one_question()) as (jp, md, version):
+        with pause_files(pause_result(inside=True), one_question()) as (jp, md, version):
             state = review_pack.answers_state(jp)
             state["manifest"]["items"][0]["word_ids"] = ["w2"]
             review_pack._write_answers(jp, state)
@@ -1008,7 +1006,7 @@ class UncaughtBreakageTests(FreeAnswerCase):
         self.assertEqual(closed, {"r3": "r1"})
 
     def test_old_pack_neighbor_id_does_not_make_the_pause_overlap_the_word_card(self):
-        with pause_files("sqlite") as (jp, md, version):
+        with pause_files() as (jp, md, version):
             state = review_pack.answers_state(jp)
             next(i for i in state["manifest"]["items"] if i["id"] == "r1")["word_ids"] = ["w2"]
             review_pack._write_answers(jp, state)

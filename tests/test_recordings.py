@@ -424,7 +424,7 @@ class WorkerSnapshotTests(unittest.TestCase):
         return ([w["w"] for s in d["segments"] for w in s["words"]],
                 [s["speaker"] for s in d["segments"]], d["review"][0].get("status"))
 
-    def test_names_and_labels_in_both_storage_modes(self):
+    def test_names_and_labels(self):
         # Различий между режимами хранения в разборе ответа нет: один и тот же ожидаемый итог для обоих.
         cases = [
             ("Спикер 1:", "name", "Спикер 1"),
@@ -457,7 +457,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                         self.assertFalse(edits)
                         self.assertTrue(reports[0]["human"])
 
-    def test_name_answers_applied_in_both_storage_modes(self):
+    def test_name_answers_applied(self):
         # Сквозной путь: ответ сохранён и применён. Итог проверяется в sqlite.
         named = [("Спикер 1:", "Спикер 1"), ("Спикер 1", "Спикер 1"), ("Спикер 10", "Спикер 10"),
                  ("Анна", "Анна"), ("Анна Петровна", "Анна Петровна"), ("Борис, не Анна", "Борис"),
@@ -480,7 +480,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                     self.assertEqual(self.card_state(jp), (["тест"], ["Глеб"], "human"))
                     self.assertTrue(result["free_text"]["left_to_human"])
 
-    def test_negative_answers_remain_open_in_both_storage_modes(self):
+    def test_negative_answers_remain_open(self):
         negatives = ("неверно", "не верно", "неправильно", "не согласен",
                      "это неверно", "нет, неверно", "не согласен с этим")
         item = {"id": "r1", "options": [{"label": "верный вариант", "decision": {"text": "другое"}}],
@@ -526,7 +526,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                     if store:
                         store.close()
 
-    def test_negative_does_not_undo_applied_answer_in_both_modes(self):
+    def test_negative_does_not_undo_applied_answer(self):
         question = {"id": "r1", "question": "Проверьте", "options": [
             {"label": "Другое", "decision": {"text": "другое"}}]}
 
@@ -567,7 +567,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                  "совсем не верно", "нет-нет, неверно", "абсолютно неправильно", "неверно: слово",
                  "не согласен: слово", "НЕВЕРНО", "Неверно!")
 
-    def test_negative_answers_keep_place_open_in_both_modes(self):
+    def test_negative_answers_keep_place_open(self):
         for text in self.NEGATIVES:
             for heard in (False, True):
                 with self.subTest(answer=text, voice=heard), \
@@ -576,7 +576,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                     self.assertEqual(self.card_state(jp), (["тест"], ["Глеб"], "open"))
                     self.assertIn("слово", result["free_text"]["left_to_human"][0]["why"])
 
-    def test_negative_then_correct_answer_in_both_modes(self):
+    def test_negative_then_correct_answer(self):
         for negative in ("неверно", "совсем не верно", "неверно: слово"):
             for heard in (False, True):
                 with self.subTest(answer=negative, voice=heard, then="text"), \
@@ -635,7 +635,7 @@ class WorkerSnapshotTests(unittest.TestCase):
         ("наверно", ("наверно", "resolved"), ("наверно", "resolved")),
     )
 
-    def test_other_answers_behave_as_before_in_both_modes(self):
+    def test_other_answers_behave_as_before(self):
         for text, typed, voice in self.AS_BEFORE:
             for heard, (word, status) in ((False, typed), (True, voice)):
                 with self.subTest(answer=text, voice=heard), \

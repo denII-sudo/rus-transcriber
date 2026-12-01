@@ -67,7 +67,7 @@ class ProposalInsteadOfRefusalTests(Base):
     """Тесты 11, 12, 22: противоречие не пишет слова, место открыто, карточка в том же пакете."""
 
     def test_human_span_over_card_edit(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
             self.not_written(rep, "r4")
@@ -85,7 +85,7 @@ class ProposalInsteadOfRefusalTests(Base):
     def test_human_span_over_as_is(self):
         """Находка: «как есть» прежде молча перезаписывалось правкой отрезка человека."""
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r2_as_is(jp, md, version)
             rep = core.edit_span_files(jp, md, 2.0, 2.0, "вон", by="human")
             self.not_written(rep, "r2")
@@ -95,20 +95,20 @@ class ProposalInsteadOfRefusalTests(Base):
     def test_unchanged_text_is_not_a_contradiction(self):
         """Правка отрезка тем же текстом по подтверждённому слову — не противоречие (только «видел»)."""
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             rep = core.edit_span_files(jp, md, 3.0, 3.0, "тот", by="human")
             self.assertNotIn("contradiction", rep)
             self.assertNotIn("contradiction", self.place_of(jp, "r4"))
 
     def test_agent_span_and_agent_review_over_human_words(self):
-        with self.subTest(how="edit_span"), files("sqlite") as (jp, md, version):
+        with self.subTest(how="edit_span"), files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="claude")
             self.not_written(rep, "r4")
             self.assertEqual(self.word(jp, "w5")["w"], "тот")
             self.assertEqual([p["by"] for p in self.contradiction(jp, "r4")["proposals"]], ["claude"])
-        with self.subTest(how="apply_review"), files("sqlite") as (jp, md, version):
+        with self.subTest(how="apply_review"), files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             rep = core.apply_review_files(jp, md, [{"id": "r4", "text": "тут"}], by="claude")
             self.assertEqual([c.get("kept_edits") for c in rep.get("conflicts") or []], [["human"]])
@@ -119,7 +119,7 @@ class ProposalInsteadOfRefusalTests(Base):
 
     def test_agent_review_over_place_left_to_human(self):
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite") as (jp, md, _v):
+        with files() as (jp, md, _v):
             transcript.apply_review(jp, md, [{"id": "r2", "status": "human"}], by="human")
             rep = core.apply_review_files(jp, md, [{"id": "r2", "text": "вон"}], by="claude")
             self.assertEqual(rep.get("contradictions"), ["r2"])
@@ -137,7 +137,7 @@ class ProposalInsteadOfRefusalTests(Base):
                   provenance={"text": {"by": "claude", "edit": "span@3.00", "via": "edit_span"}})
         data["segments"][0]["text"] = " ".join(w["w"] for w in data["segments"][0]["words"])
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite", data) as (jp, md, version):
+        with files(data) as (jp, md, version):
             self.press(jp, version, "Заменить на «тот»", "r4")
             rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
@@ -146,7 +146,7 @@ class ProposalInsteadOfRefusalTests(Base):
 
     def test_saving_does_not_close_the_place(self):
         """Тест 22: до выбора текст прежний; сохранение и правка статуса место не закрывают."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
             data = transcript.load(jp)
@@ -158,7 +158,7 @@ class ProposalInsteadOfRefusalTests(Base):
     def test_repeat_of_the_same_proposal_creates_nothing_and_second_is_a_new_option(self):
         """Тест 18: повтор того же предложения ничего не создаёт; второе предложение — новый вариант."""
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
             before = (transcript.load(jp), review_pack.manifest(jp).get("pack_rev"))
@@ -173,7 +173,7 @@ class ProposalInsteadOfRefusalTests(Base):
 
     def test_word_without_place_gets_a_new_place(self):
         """Тест 19: слово без места разбора — новое место только с причиной «contradiction»."""
-        with files("sqlite") as (jp, md, _v):
+        with files() as (jp, md, _v):
             transcript.edit_span(jp, md, 0.5, 0.5, "начала", by="human")
             rep = core.edit_span_files(jp, md, 0.5, 0.5, "начало", by="claude")
             self.not_written(rep, "r5")
@@ -187,7 +187,7 @@ class ProposalInsteadOfRefusalTests(Base):
         """В-1, владелец: «Карточка противоречия (Recommended)». Человек правит отрезок поверх своей прежней
         правки отрезка (карточки не было): не прежний отказ, а противоречие на новом месте."""
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             transcript.edit_span(jp, md, 0.5, 0.5, "начала", by="human")
             rep = core.edit_span_files(jp, md, 0.45, 0.6, "начали", by="human")
             self.not_written(rep, "r5")
@@ -201,7 +201,7 @@ class ProposalInsteadOfRefusalTests(Base):
 
     def test_without_pack_the_card_waits_for_the_build(self):
         """Тест 20: пакета нет — место создаётся (card: pending); сборка сама добавляет его карточку."""
-        with files("sqlite") as (jp, md, _v):
+        with files() as (jp, md, _v):
             self.answer_r4_by_review(jp, md)
             with mock.patch.object(review_pack, "manifest", return_value=None):
                 rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
@@ -218,7 +218,7 @@ class ProposalInsteadOfRefusalTests(Base):
         исключением мимо MCP; повтор той же правки ставит карточку."""
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах). По одному виду
         # сбоя на место: RuntimeError MCP-обёртка не ловит; storage.Conflict — не RuntimeError и не OSError
-        with self.subTest(how="edit_span"), files("sqlite") as (jp, md, version):
+        with self.subTest(how="edit_span"), files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             with mock.patch.object(review_pack, "upsert_cards", side_effect=RuntimeError("занято")):
                 rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
@@ -230,7 +230,7 @@ class ProposalInsteadOfRefusalTests(Base):
             rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
             self.assertEqual(rep["card"], "updated")
             self.assertNotIn("cards_not_replaced", rep)
-        with self.subTest(how="apply_review"), files("sqlite") as (jp, md, version):
+        with self.subTest(how="apply_review"), files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             with mock.patch.object(review_pack, "upsert_cards",
                                    side_effect=storage.Conflict("запись изменилась")):
@@ -250,7 +250,7 @@ class ChoiceTests(Base):
         core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="claude")
 
     def test_options_and_signatures(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             labels = self.labels(jp, "r4")
             self.assertEqual([next(p for p in (KEEP, ACCEPT, RAW) if label.startswith(p)) for label in labels],
@@ -261,7 +261,7 @@ class ChoiceTests(Base):
             self.assertIn("«та»", labels[2])
             self.assertIsNone(self.card(jp, "r4")["recommended"])
             self.assertTrue(self.card(jp, "r4").get("seen_fp"))
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             # «как распознано» совпадает с подтверждённым — варианта нет
             self.answer_r2_as_is(jp, md, version)
             core.edit_span_files(jp, md, 2.0, 2.0, "вон", by="human")
@@ -271,7 +271,7 @@ class ChoiceTests(Base):
     def test_each_choice(self):
         cases = ((KEEP, "тот"), (ACCEPT, "тут"), (RAW, "та"))
         for prefix, text in cases:
-            with self.subTest(choice=prefix), files("sqlite") as (jp, md, version):
+            with self.subTest(choice=prefix), files() as (jp, md, version):
                 self.contradicted(jp, md, version)
                 self.choose(jp, version, "r4", prefix)
                 rep = core_apply.apply_answers(jp, md)
@@ -285,14 +285,14 @@ class ChoiceTests(Base):
                     self.assertEqual(self.word(jp, "w5")["provenance"]["text"].get("via"), "contradiction")
 
     def test_own_text_and_left_to_human(self):
-        with self.subTest(how="own"), files("sqlite") as (jp, md, version):
+        with self.subTest(how="own"), files() as (jp, md, version):
             self.contradicted(jp, md, version)
             self.save(jp, version, "r4", rev=self.card(jp, "r4")["rev"], text="те")
             rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "те")
             self.assertEqual(self.place_of(jp, "r4")["contradiction"]["proposals"], [])
-        with self.subTest(how="human"), files("sqlite") as (jp, md, version):
+        with self.subTest(how="human"), files() as (jp, md, version):
             self.contradicted(jp, md, version)
             self.save(jp, version, "r4", rev=self.card(jp, "r4")["rev"], kind="human")
             core_apply.apply_answers(jp, md)
@@ -304,7 +304,7 @@ class ChoiceTests(Base):
         """Исключение в overwrite_refusal — только для карточки противоречия этого слова: ответ другой карточки
         по тому же слову по-прежнему конфликт двух человеческих правок (тест 14)."""
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             # w1 исправлен правкой отрезка человека; агент предлагает другое — новое место r5
             transcript.edit_span(jp, md, 0.5, 0.5, "начала", by="human")
             core.edit_span_files(jp, md, 0.5, 0.5, "начало", by="claude")
@@ -320,7 +320,7 @@ class ChoiceTests(Base):
 
     def test_words_changed_after_showing(self):
         """Тест 17: слова места изменились после показа — ответ не применён, карточка — новая редакция."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             self.choose(jp, version, "r4", ACCEPT)
             rev = self.card(jp, "r4")["rev"]
@@ -335,7 +335,7 @@ class ChoiceTests(Base):
     def test_free_text_when_words_changed(self):
         """Свой текст на карточке противоречия сверяется с показанными словами так же, как вариант."""
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             rev = self.card(jp, "r4")["rev"]
             self.save(jp, version, "r4", rev=rev, text="те")
@@ -351,7 +351,7 @@ class ChoiceTests(Base):
         """Р2: изменилось только время слов — человек видел те же слова, выбор применяется (отпечаток
         показанного — ID и текст слов, без времени)."""
         # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             self.choose(jp, version, "r4", ACCEPT)
             data = transcript.load(jp)
@@ -371,7 +371,7 @@ class ChoiceTests(Base):
         r4.update(t=2.5, t1=2.5, text="дальше та", word_ids=["w3", "w5"])
         qs = [q for q in six.questions() if q["id"] != "r3"]
         # режимы хранения здесь не различаются: только sqlite (выбор в обоих режимах — test_each_choice)
-        with files("sqlite", data, qs) as (jp, md, version):
+        with files(data, qs) as (jp, md, version):
             self.press(jp, version, "Оставить как есть", "r4")
             core_apply.apply_answers(jp, md)
             rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
@@ -387,7 +387,7 @@ class ChoiceTests(Base):
 
     def test_undo_of_the_choice_returns_the_words(self):
         """Тест 23: «Отменить» применённый выбор возвращает прежние слова."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.contradicted(jp, md, version)
             self.choose(jp, version, "r4", ACCEPT)
             core_apply.apply_answers(jp, md)
@@ -406,7 +406,7 @@ class HumanNoteTests(Base):
     NOTE = "да, уточнил у Анны после встречи"
 
     def test_note_is_kept_locally_and_goes_nowhere_else(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="claude")
             item = self.card(jp, "r4")
@@ -429,7 +429,7 @@ class HumanNoteTests(Base):
             self.assertNotIn("seen_fp", cloud)
 
     def test_note_on_another_card_is_not_kept(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             self.save(jp, version, "r2", option=0, human_note=self.NOTE)
             self.assertNotIn("human_note", review_pack.answers_state(jp)["answers"]["r2"])
 

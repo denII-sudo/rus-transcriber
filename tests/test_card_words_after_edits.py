@@ -62,7 +62,7 @@ class CardWordsAfterEdits(six.Case):
             self.assertEqual(transcript.place_current_text(transcript.load(jp), row), EXPECTED[row["id"]])
 
     def test_edits_do_not_move_cards_to_foreign_words(self):
-        with files("sqlite", data(), QUESTIONS) as (jp, md, version):
+        with files(data(), QUESTIONS) as (jp, md, version):
             self.assert_cards_on_their_words(jp)
             core.edit_span_files(jp, md, A[1]["s"], A[1]["s"], "два с половиной ещё слова", by="human")   # 1 -> 4 слова
             self.assert_cards_on_their_words(jp)
@@ -72,7 +72,7 @@ class CardWordsAfterEdits(six.Case):
             self.assert_cards_on_their_words(jp)
 
     def test_card_added_after_edits_is_built_on_current_words(self):
-        with files("sqlite", data(), QUESTIONS) as (jp, md, version):
+        with files(data(), QUESTIONS) as (jp, md, version):
             core.edit_span_files(jp, md, A[1]["s"], A[1]["s"], "два с половиной ещё слова", by="human")
             doc = transcript.load(jp)
             doc["review"].append(place("r4", C[2], "Анна", 2, 2))
@@ -86,14 +86,14 @@ class CardWordsAfterEdits(six.Case):
             self.assertIn("с половиной ещё слова", item["before"])      # контекст собран из нынешнего текста
 
     def test_agent_edit_does_not_move_cards(self):
-        with files("sqlite", data(), QUESTIONS) as (jp, md, version):
+        with files(data(), QUESTIONS) as (jp, md, version):
             core.edit_span_files(jp, md, A[1]["s"], A[1]["s"], "два с половиной ещё слова", by="claude")
             self.assert_cards_on_their_words(jp)
 
     def test_deleting_the_place_word_itself_leaves_other_cards_and_refuses_its_answer(self):
         questions = [dict(q, options=[six.AS_IS, {"label": "Заменить", "decision": {"text": "четыре с плюсом"}}])
                      if q["id"] == "r1" else q for q in QUESTIONS]
-        with files("sqlite", data(), questions) as (jp, md, version):
+        with files(data(), questions) as (jp, md, version):
             self.press(jp, version, "Заменить", "r1")
             core.edit_span_files(jp, md, A[3]["s"], A[3]["s"], "", by="human")          # слово места r1 удалено
             self.assertNotIn("word_ids", self.place_of(jp, "r1"))                        # ссылки не осталось
@@ -106,7 +106,7 @@ class CardWordsAfterEdits(six.Case):
     def test_apply_with_replacement_by_three_words_keeps_other_cards(self):
         questions = [dict(q, recommended=1, options=[six.AS_IS, {"label": "Заменить", "decision": {"text": "восемь с половиной штук"}}])
                      if q["id"] == "r2" else q for q in QUESTIONS]
-        with files("sqlite", data(), questions) as (jp, md, version):
+        with files(data(), questions) as (jp, md, version):
             self.press(jp, version, "Заменить", "r2")
             rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "applied", rep["outcomes"])
@@ -117,7 +117,7 @@ class CardWordsAfterEdits(six.Case):
                              ["восемь", "с", "половиной", "штук"])                       # место взяло все новые слова
 
     def test_rebuild_after_edits_builds_cards_on_current_words(self):
-        with files("sqlite", data(), QUESTIONS) as (jp, md, version):
+        with files(data(), QUESTIONS) as (jp, md, version):
             core.edit_span_files(jp, md, A[1]["s"], A[1]["s"], "два с половиной ещё слова", by="human")
             review_pack.build(jp, copy.deepcopy(QUESTIONS))                  # полная пересборка пакета
             self.assert_cards_on_their_words(jp)

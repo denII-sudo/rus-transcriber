@@ -25,7 +25,7 @@ def two_speakers():
 
 class NeighborDupWarningTests(six.Case):
     def answer(self, text):
-        with files("sqlite", two_speakers()) as (jp, md, version):
+        with files(two_speakers()) as (jp, md, version):
             self.save(jp, version, text=text)
             rep = core_apply.apply_answers(jp, md)
             return rep, None, self.texts(jp)
@@ -73,7 +73,7 @@ class GluedWordsTests(six.Case):
 
     def test_glued_neighbor_word_is_not_doubled(self):
         """Н-9: «Анна: новое.вот» на пропуск перед «вот» того же говорящего — «вот» второй раз не вписан."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.save(jp, version, text="Анна: новое.вот")
             core_apply.apply_answers(jp, md)
             texts = self.texts(jp)
@@ -90,7 +90,7 @@ class GapCardTextTests(unittest.TestCase):
 
 class ContradictionReasonTests(cc.Base):
     def test_agent_note_reaches_card_and_message_explains_next_step(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", note="по смыслу фразы", by="claude")
             self.not_written(rep, "r4")
@@ -103,7 +103,7 @@ class ContradictionReasonTests(cc.Base):
 
     def test_each_proposal_option_has_its_own_reason(self):
         """Находка (1) проверки №257: причина у каждого варианта, а не только у последнего предложения."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", note="первая причина", by="claude")
             core.edit_span_files(jp, md, 3.0, 3.0, "там", note="вторая причина", by="claude")
@@ -115,7 +115,7 @@ class ContradictionReasonTests(cc.Base):
 
     def test_same_proposal_with_new_reason_is_kept(self):
         """Находка (2): повтор того же текста с новой причиной сохраняет и её."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", note="первая причина", by="claude")
             again = core.edit_span_files(jp, md, 3.0, 3.0, "тут", note="уточнённая причина", by="claude")
@@ -127,7 +127,7 @@ class ContradictionReasonTests(cc.Base):
 
     def test_message_follows_card_state(self):
         """Находка (3): без открытого пакета не обещать, что предложение отправлено карточкой."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             with mock.patch.object(review_pack, "contradiction_cards", return_value={"r4": "pending"}):
                 rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="claude")
@@ -140,7 +140,7 @@ class ContradictionReasonTests(cc.Base):
             self.assertIn("повторите ту же правку", rep["text"])
 
     def test_without_note_question_has_no_reason(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.answer_r4(jp, md, version)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="claude")
             self.assertNotIn("note", self.contradiction(jp, "r4")["proposals"][-1])
@@ -243,7 +243,7 @@ class ApplyPlanTests(unittest.TestCase):
 
     def test_card_preview_shows_three_words_around(self):
         import review_page
-        with files("sqlite", two_speakers()) as (jp, md, version):
+        with files(two_speakers()) as (jp, md, version):
             r = review_page.preview_answer(jp, md, "r1", "Борис: ну")
             self.assertEqual(r["context"]["before"], "начало")
             self.assertEqual(r["context"]["after"], "вот дальше та")
@@ -267,7 +267,7 @@ class T257RefreshOnlyFailedTests(cc.Base):
         """T257-1: обновление после «Применить» дописывает только карточки неудавшихся ответов. Карточка
         противоречия r4 устарела (замена не удалась), ответ человека на неё не вписан (ответ r3 на те же слова) —
         refresh по r3 её не трогает: редакция и ответ остаются; ответ r3 — в истории его новой карточки."""
-        with files("sqlite", two_speakers()) as (jp, md, version):
+        with files(two_speakers()) as (jp, md, version):
             self.answer_r4(jp, md, version)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", note="первая", by="claude")
             with mock.patch.object(review_pack, "contradiction_cards", side_effect=OSError("диск")):
@@ -358,7 +358,7 @@ class T257InnerEdgeDupTests(six.Case):
     def test_dup_next_to_matched_edge_word_is_warned(self):
         """T257-7: «Борис: вот Анна: вот» — «Анна: вот» совпало с соседним словом и не вставлено; вставленное
         «Борис: вот» встаёт рядом с ним — слово окажется дважды: предупреждение есть."""
-        with files("sqlite", two_speakers()) as (jp, md, version):
+        with files(two_speakers()) as (jp, md, version):
             self.save(jp, version, text="Борис: вот Анна: вот")
             rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.texts(jp).count("вот"), 2)
@@ -383,7 +383,7 @@ class T257PageTests(unittest.TestCase):
         apply_at = CARDS.index('$("apply").onclick')
         self.assertLess(CARDS.index("await refreshPlanNow()", apply_at), CARDS.index("if (!confirm(", apply_at))
         self.assertIn("async function refreshPlanNow()", CARDS)
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             mark = review_page.answers_payload(jp)["transcript_mark"]
             transcript.edit_span(jp, md, 2.5, 2.7, "иначе", by="claude")
             self.assertNotEqual(review_page.answers_payload(jp)["transcript_mark"], mark)
@@ -433,13 +433,13 @@ class T257bRefusedChoiceTests(six.Case):
     def test_refused_listen_button_is_not_shown_as_kept(self):
         """T257b-4: кнопка прослушивания, которую «Применить» не примет (слова отрезка изменились; место не
         прослушано), — «Не впишется» с причиной, а не «вы оставили прежнее»."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.press(jp, version, six.SILENCE)
             transcript.edit_span(jp, md, 0.5, 1.05, "начала", by="human")
             row = plan_rows(jp, md)["r1"]
             self.assertEqual((row["group"], row["why"]), ("blocked", review_pack.LISTEN_STALE))
             self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "source_conflict")
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1")
             self.save(jp, version, option=[o["label"] for o in item["options"]].index(six.SILENCE), played=False)
             row = plan_rows(jp, md)["r1"]
@@ -528,7 +528,7 @@ class T257cPlanTests(six.Case):
     def test_listen_button_after_not_heard_is_in_plan(self):
         """T257c-1: после отказа not_heard повторное «Применить» пробует тот же ответ — список его показывает:
         пока место не прослушано — «Не впишется» с причиной, после прослушивания — «Изменится»."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1")
             self.save(jp, version, option=[o["label"] for o in item["options"]].index(six.SILENCE), played=False)
             self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "not_heard")
@@ -541,7 +541,7 @@ class T257cPlanTests(six.Case):
     def test_replacement_matching_restored_words_closes_place(self):
         """T257c-2: «слова верны» внесено; свой ответ «Анна: ага» совпал со словами паузы — «Применить» закроет
         место «как есть», и список показывает «Изменится», а не «Не впишется»."""
-        with files("sqlite", six.result(inside=True)) as (jp, md, version):
+        with files(six.result(inside=True)) as (jp, md, version):
             self.save(jp, version, option=0)
             self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "applied")
             self.save(jp, version, text="Анна: ага")
