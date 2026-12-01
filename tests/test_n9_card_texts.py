@@ -11,7 +11,7 @@ from unittest import mock
 
 import test_contradiction_card as cc
 import test_pause_buttons_short_answers as six
-from test_pause_buttons_short_answers import BACKENDS, files
+from test_pause_buttons_short_answers import files
 
 core, core_apply, review_pack, transcript = six.core, six.core_apply, six.review_pack, six.transcript
 CARDS = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
@@ -24,36 +24,32 @@ def two_speakers():
 
 
 class NeighborDupWarningTests(six.Case):
-    def answer(self, backend, text):
-        with files(backend, two_speakers()) as (jp, md, version):
+    def answer(self, text):
+        with files("sqlite", two_speakers()) as (jp, md, version):
             self.save(jp, version, text=text)
             rep = core_apply.apply_answers(jp, md)
             return rep, None, self.texts(jp)
 
     def test_other_speaker_neighbor_word_is_written_with_warning(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                rep, _, texts = self.answer(backend, "Борис: вот")
-                self.assertEqual(texts.count("вот"), 2, texts)          # вписано, как прежде
-                (card,) = [c for c in rep["free_text"]["cards"] if c["id"] == "r1"]
-                (warn,) = card["warnings"]
-                self.assertIn("последнее слово ответа «вот»", warn)
-                self.assertIn("Анна, 2,00 с, карточка r2", warn)     # П1: соседнее слово — и его карточка
-                self.assertIn("будет вписано второй раз", warn)
-                (done,) = card["warnings_done"]                          # отчёт «Применить» — итог, не прогноз
-                self.assertIn("вписано второй раз", done)
-                self.assertNotIn("будет", done)
+        rep, _, texts = self.answer("Борис: вот")
+        self.assertEqual(texts.count("вот"), 2, texts)          # вписано, как прежде
+        (card,) = [c for c in rep["free_text"]["cards"] if c["id"] == "r1"]
+        (warn,) = card["warnings"]
+        self.assertIn("последнее слово ответа «вот»", warn)
+        self.assertIn("Анна, 2,00 с, карточка r2", warn)     # П1: соседнее слово — и его карточка
+        self.assertIn("будет вписано второй раз", warn)
+        (done,) = card["warnings_done"]                          # отчёт «Применить» — итог, не прогноз
+        self.assertIn("вписано второй раз", done)
+        self.assertNotIn("будет", done)
 
     def test_same_speaker_neighbor_is_not_inserted_and_not_warned(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                rep, _, texts = self.answer(backend, "Анна: новое вот")
-                self.assertEqual(texts.count("вот"), 1, texts)
-                (card,) = [c for c in rep["free_text"]["cards"] if c["id"] == "r1"]
-                self.assertNotIn("warnings", card)
+        rep, _, texts = self.answer("Анна: новое вот")
+        self.assertEqual(texts.count("вот"), 1, texts)
+        (card,) = [c for c in rep["free_text"]["cards"] if c["id"] == "r1"]
+        self.assertNotIn("warnings", card)
 
     def test_different_word_gives_no_warning(self):
-        rep, _, texts = self.answer("sqlite", "Борис: ну")
+        rep, _, texts = self.answer("Борис: ну")
         self.assertIn("ну", texts)
         (card,) = [c for c in rep["free_text"]["cards"] if c["id"] == "r1"]
         self.assertNotIn("warnings", card)
@@ -77,13 +73,12 @@ class GluedWordsTests(six.Case):
 
     def test_glued_neighbor_word_is_not_doubled(self):
         """Н-9: «Анна: новое.вот» на пропуск перед «вот» того же говорящего — «вот» второй раз не вписан."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend) as (jp, md, version):
-                self.save(jp, version, text="Анна: новое.вот")
-                core_apply.apply_answers(jp, md)
-                texts = self.texts(jp)
-                self.assertEqual(texts.count("вот"), 1, texts)
-                self.assertIn("новое.", texts)
+        with files("sqlite") as (jp, md, version):
+            self.save(jp, version, text="Анна: новое.вот")
+            core_apply.apply_answers(jp, md)
+            texts = self.texts(jp)
+            self.assertEqual(texts.count("вот"), 1, texts)
+            self.assertIn("новое.", texts)
 
 
 class GapCardTextTests(unittest.TestCase):
@@ -95,17 +90,16 @@ class GapCardTextTests(unittest.TestCase):
 
 class ContradictionReasonTests(cc.Base):
     def test_agent_note_reaches_card_and_message_explains_next_step(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend) as (jp, md, version):
-                self.answer_r4(jp, md, version)
-                rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", note="по смыслу фразы", by="claude")
-                self.not_written(rep, "r4")
-                self.assertIn("эти слова решил человек (карточка r4)", rep["text"])
-                self.assertIn("не повторяйте правку", rep["text"])
-                self.assertEqual(self.contradiction(jp, "r4")["proposals"][-1]["note"], "по смыслу фразы")
-                accept = [o for o in self.labels(jp, "r4") if o.startswith("Принять новое")]
-                self.assertEqual(len(accept), 1)
-                self.assertIn("причина: по смыслу фразы", accept[0])
+        with files("sqlite") as (jp, md, version):
+            self.answer_r4(jp, md, version)
+            rep = core.edit_span_files(jp, md, 3.0, 3.0, "тут", note="по смыслу фразы", by="claude")
+            self.not_written(rep, "r4")
+            self.assertIn("эти слова решил человек (карточка r4)", rep["text"])
+            self.assertIn("не повторяйте правку", rep["text"])
+            self.assertEqual(self.contradiction(jp, "r4")["proposals"][-1]["note"], "по смыслу фразы")
+            accept = [o for o in self.labels(jp, "r4") if o.startswith("Принять новое")]
+            self.assertEqual(len(accept), 1)
+            self.assertIn("причина: по смыслу фразы", accept[0])
 
     def test_each_proposal_option_has_its_own_reason(self):
         """Находка (1) проверки №257: причина у каждого варианта, а не только у последнего предложения."""
@@ -165,7 +159,7 @@ class RefreshAfterApplyTests(unittest.TestCase):
     def test_changed_place_gets_new_edition_with_same_id(self):
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             before = {it["id"]: it for it in review_pack.manifest(jp)["items"]}["r1"]
             transcript.edit_span(jp, md, 0.2, 0.5, "ручной текст", by="claude")
             case.save(jp, version, option=0)
@@ -180,7 +174,7 @@ class RefreshAfterApplyTests(unittest.TestCase):
         """Слова места поправил сам человек: вопрос тот же, карточка не меняется, ответ остаётся у него."""
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             transcript.edit_span(jp, md, 0.2, 0.5, "ручной", by="human")
             case.save(jp, version, option=0)
             rep = core.refresh_unapplicable_cards(jp, core_apply.apply_answers(jp, md))
@@ -201,21 +195,20 @@ class ApplyPlanTests(unittest.TestCase):
     def test_groups_and_context(self):
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        for backend in ao.BACKENDS:
-            with self.subTest(backend=backend), ao.answer_files(backend) as (jp, md, version):
-                case.save(jp, version, option=1)
-                case.save(jp, version, aid="r2", kind="skip", text="пропущено")
-                rows = self.plan(jp, md)
-                self.assertEqual(rows["r1"]["group"], "change")
-                self.assertEqual(rows["r1"]["context"], {"before": "", "center": "третье", "after": "слово"})
-                self.assertEqual((rows["r2"]["group"], rows["r2"]["kind"]), ("keep", "skip"))
+        with ao.answer_files() as (jp, md, version):
+            case.save(jp, version, option=1)
+            case.save(jp, version, aid="r2", kind="skip", text="пропущено")
+            rows = self.plan(jp, md)
+            self.assertEqual(rows["r1"]["group"], "change")
+            self.assertEqual(rows["r1"]["context"], {"before": "", "center": "третье", "after": "слово"})
+            self.assertEqual((rows["r2"]["group"], rows["r2"]["kind"]), ("keep", "skip"))
 
     def test_neighbor_changed_by_another_card_is_named(self):
         """К29-1: соседнее слово в «в тексте будет» берётся из текста до «Применить»; если его меняет другая карточка
         списка, строка называет её номер. Ответ одной карточки — без пометки; сам итог (центр строки) не менялся."""
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             case.save(jp, version, option=1)                    # r1 → «третье»
             case.save(jp, version, aid="r2", option=0)          # r2 → «новое»
             rows = self.plan(jp, md)
@@ -225,7 +218,7 @@ class ApplyPlanTests(unittest.TestCase):
             self.assertEqual(rows["r2"]["context"], {"before": "тест", "center": "новое", "after": ""})
             core_apply.apply_answers(jp, md)                    # после «Применить» оба места — итог, а не «слово»/«тест»
             self.assertEqual([w["w"] for s in transcript.load(jp)["segments"] for w in s["words"]], ["третье", "новое"])
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             case.save(jp, version, option=1)
             rows = self.plan(jp, md)
             self.assertNotIn("near", rows["r1"])                # соседняя карточка не меняется — оговорки нет
@@ -239,7 +232,7 @@ class ApplyPlanTests(unittest.TestCase):
     def test_free_answer_preview_and_changed_place(self):
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             case.save(jp, version, aid="r2", text="Глеб: иное")     # не сопоставляется — место останется человеку
             row = self.plan(jp, md)["r2"]
             self.assertEqual(row["group"], "blocked")
@@ -304,7 +297,7 @@ class T257PlanTests(unittest.TestCase):
         его показывает."""
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             state = review_pack.answers_state(jp)
             state["manifest"]["items"][1]["word_ids"] = ["w1"]
             review_pack._write_answers(jp, state)
@@ -324,7 +317,7 @@ class T257PlanTests(unittest.TestCase):
         «вы оставили прежнее»."""
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             case.save(jp, version, option=0)
             core_apply.apply_answers(jp, md)
             state = review_pack.answers_state(jp)
@@ -341,7 +334,7 @@ class T257PlanTests(unittest.TestCase):
         «Не впишется» с той же причиной, что даст «Применить»."""
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             case.save(jp, version, option=0)
             core_apply.apply_answers(jp, md)
             case.save(jp, version, kind="revert")
@@ -351,7 +344,7 @@ class T257PlanTests(unittest.TestCase):
             self.assertEqual((row["group"], row["was_now"]), ("change", "другое → тест"))
             self.assertEqual(row["context"]["center"], "тест")
             self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r1"), "reverted")
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             case.save(jp, version, option=0)
             core_apply.apply_answers(jp, md)
             transcript.edit_span(jp, md, 0.2, 0.5, "ручное", by="claude")
@@ -403,10 +396,10 @@ class T257bReplacePlanTests(unittest.TestCase):
         остаётся), «третье» правит восстановленное «тест». Файлового режима больше нет (У-2б)."""
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        cases = {("sqlite", "Глеб: тест"): ("blocked", None, "not_applied", ["другое", "слово"]),
-                 ("sqlite", "третье"): ("change", "Глеб: тест → Глеб: третье", "applied", ["третье", "слово"])}
-        for (backend, text), (group, was_now, outcome, words) in cases.items():
-            with self.subTest(backend=backend, text=text), ao.answer_files(backend) as (jp, md, version):
+        cases = {"Глеб: тест": ("blocked", None, "not_applied", ["другое", "слово"]),
+                 "третье": ("change", "Глеб: тест → Глеб: третье", "applied", ["третье", "слово"])}
+        for text, (group, was_now, outcome, words) in cases.items():
+            with self.subTest(text=text), ao.answer_files() as (jp, md, version):
                 case.save(jp, version, option=0)
                 core_apply.apply_answers(jp, md)
                 case.save(jp, version, kind="free", text=text)
@@ -422,7 +415,7 @@ class T257bReplacePlanTests(unittest.TestCase):
         """T257b-1: снять прежний ответ не удастся — «Не впишется» с причиной «Применить», а не «Изменится»."""
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
-        with ao.answer_files("sqlite") as (jp, md, version):
+        with ao.answer_files() as (jp, md, version):
             case.save(jp, version, option=0)
             core_apply.apply_answers(jp, md)
             case.save(jp, version, option=1)

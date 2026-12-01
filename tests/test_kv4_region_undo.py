@@ -24,8 +24,6 @@ import core_apply  # noqa: E402
 import review_pack  # noqa: E402
 import transcript  # noqa: E402
 
-BACKENDS = base.BACKENDS
-
 
 class BatchThenUndoEarlier(base.AnswerOutcomeCase):
     """КВ4-1: два ответа одним «Применить» — заменить и отменить можно оба, не только последний внесённый."""
@@ -39,67 +37,63 @@ class BatchThenUndoEarlier(base.AnswerOutcomeCase):
 
     def test_replace_first_applied_answer_of_batch(self):
         # «Применить» вносит ответы с конца записи: r2 внесён первым, r1 — после него в той же реплике
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                self.batch(jp, md, version)
-                self.save(jp, version, aid="r2", option=1)
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep), {"r1": "applied", "r2": "applied"})
-                self.assertEqual(rep["replaced"], ["r2"])
-                self.assertEqual(self.words(jp), ["другое", "иное"])
+        with base.answer_files() as (jp, md, version):
+            self.batch(jp, md, version)
+            self.save(jp, version, aid="r2", option=1)
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep), {"r1": "applied", "r2": "applied"})
+            self.assertEqual(rep["replaced"], ["r2"])
+            self.assertEqual(self.words(jp), ["другое", "иное"])
 
     def test_revert_first_applied_answer_keeps_the_other(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                self.batch(jp, md, version)
-                self.save(jp, version, aid="r2", kind="revert")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r2"], "reverted")
-                self.assertEqual(self.words(jp), ["другое", "слово"])
-                data = transcript.load(jp)
-                self.assertEqual({r["id"]: r["status"] for r in data["review"]}, {"r1": "resolved", "r2": "open"})
-                # КВ4-2: отменена только своя правка журнала, правка r1 — нет
-                self.assertEqual({e["id"]: bool(e.get("reverted")) for e in data["edits"]},
-                                 {"r1": False, "r2": True})
-                self.assertEqual(next(e for e in data["edits"] if e["id"] == "r1")["by"], "human")
-                # и r1 после этого тоже отменяется
-                self.save(jp, version, aid="r1", kind="revert")
-                self.assertEqual(self.outcomes(self.apply(jp, md))["r1"], "reverted")
-                self.assertEqual(self.words(jp), ["тест", "слово"])
+        with base.answer_files() as (jp, md, version):
+            self.batch(jp, md, version)
+            self.save(jp, version, aid="r2", kind="revert")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r2"], "reverted")
+            self.assertEqual(self.words(jp), ["другое", "слово"])
+            data = transcript.load(jp)
+            self.assertEqual({r["id"]: r["status"] for r in data["review"]}, {"r1": "resolved", "r2": "open"})
+            # КВ4-2: отменена только своя правка журнала, правка r1 — нет
+            self.assertEqual({e["id"]: bool(e.get("reverted")) for e in data["edits"]},
+                             {"r1": False, "r2": True})
+            self.assertEqual(next(e for e in data["edits"] if e["id"] == "r1")["by"], "human")
+            # и r1 после этого тоже отменяется
+            self.save(jp, version, aid="r1", kind="revert")
+            self.assertEqual(self.outcomes(self.apply(jp, md))["r1"], "reverted")
+            self.assertEqual(self.words(jp), ["тест", "слово"])
 
 
 class LaterChanges(base.AnswerOutcomeCase):
     """Правка после ответа: другого места — отмена проходит, чужая правка цела; того же места — отказ."""
 
     def test_later_edit_of_other_place_in_same_reply(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                self.save(jp, version, option=0)
-                self.apply(jp, md)
-                transcript.edit_span(jp, md, 0.7, 1.0, "ручное", by="human")      # место r2, та же реплика
-                self.save(jp, version, kind="revert")
-                rep = core_apply.apply_answers(jp, md)
-                self.check_outcomes(jp, rep)
-                self.assertEqual(self.outcomes(rep)["r1"], "reverted")
-                self.assertEqual(self.words(jp), ["тест", "ручное"])
-                edits = transcript.load(jp)["edits"]
-                manual = [e for e in edits if e.get("via") == "edit_span" or e.get("id") != "r1"]
-                self.assertTrue(manual, edits)
-                self.assertTrue(all(not e.get("reverted") and e.get("by") == "human" for e in manual), edits)
-                self.assertTrue(all(e.get("reverted") for e in edits if e.get("id") == "r1"), edits)
+        with base.answer_files() as (jp, md, version):
+            self.save(jp, version, option=0)
+            self.apply(jp, md)
+            transcript.edit_span(jp, md, 0.7, 1.0, "ручное", by="human")      # место r2, та же реплика
+            self.save(jp, version, kind="revert")
+            rep = core_apply.apply_answers(jp, md)
+            self.check_outcomes(jp, rep)
+            self.assertEqual(self.outcomes(rep)["r1"], "reverted")
+            self.assertEqual(self.words(jp), ["тест", "ручное"])
+            edits = transcript.load(jp)["edits"]
+            manual = [e for e in edits if e.get("via") == "edit_span" or e.get("id") != "r1"]
+            self.assertTrue(manual, edits)
+            self.assertTrue(all(not e.get("reverted") and e.get("by") == "human" for e in manual), edits)
+            self.assertTrue(all(e.get("reverted") for e in edits if e.get("id") == "r1"), edits)
 
     def test_later_edit_of_same_place_refuses(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                self.save(jp, version, option=0)
-                self.apply(jp, md)
-                transcript.edit_span(jp, md, 0.2, 0.5, "ручное", by="human")
-                later = transcript.load(jp)
-                self.save(jp, version, kind="revert")
-                rep = core_apply.apply_answers(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"], "undo_conflict")
-                self.assertEqual(transcript.load(jp)["segments"], later["segments"])
-                self.assertEqual(transcript.load(jp)["edits"], later["edits"])
+        with base.answer_files() as (jp, md, version):
+            self.save(jp, version, option=0)
+            self.apply(jp, md)
+            transcript.edit_span(jp, md, 0.2, 0.5, "ручное", by="human")
+            later = transcript.load(jp)
+            self.save(jp, version, kind="revert")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"], "undo_conflict")
+            self.assertEqual(transcript.load(jp)["segments"], later["segments"])
+            self.assertEqual(transcript.load(jp)["edits"], later["edits"])
 
 
 def word(w, s, wid):
@@ -411,7 +405,7 @@ class RollbackInDatabase(base.AnswerOutcomeCase):
 
     def test_previous_answer_returns(self):
         for name, answer in (("кнопка", {"option": 1}), ("свой текст", {"text": "пятое"})):
-            with self.subTest(case=name), base.answer_files("sqlite") as (jp, md, version):
+            with self.subTest(case=name), base.answer_files() as (jp, md, version):
                 before, rep = self.failing(jp, md, version, **answer)
                 row = next(r for r in rep["outcomes"] if r["id"] == "r1")
                 self.assertEqual(row["outcome"], "not_found")
@@ -442,7 +436,7 @@ class RollbackInDatabase(base.AnswerOutcomeCase):
     def test_evaluation_answer_does_not_say_place_is_open(self):
         """Приёмка: свой ответ «согласен» (оценка, не слова) поверх внесённого — подсказка; прежний возвращён,
         и ни причина, ни подсказка не говорят «место осталось открытым»: оно закрыто прежним ответом."""
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
             self.save(jp, version, option=0)
             self.apply(jp, md)
             before = self.words(jp)
@@ -476,7 +470,7 @@ class RollbackInDatabase(base.AnswerOutcomeCase):
         self.assertIsNone(review_pack.previous_kept_text(None))
 
     def test_back_restores_and_new_answer_drops_the_line(self):
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
             before, _ = self.failing(jp, md, version, option=1)
             self.save(jp, version, text="шестое")                     # новый ответ — строка уходит (решение 2А)
             view = review_pack.answer_states(jp)["r1"]
@@ -490,7 +484,7 @@ class RollbackInDatabase(base.AnswerOutcomeCase):
 
     def test_leave_to_human_still_replaces(self):
         """«Оставить человеку» поверх внесённого: место отдано человеку — замена состоялась, возврата нет."""
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
             self.save(jp, version, option=0)
             self.apply(jp, md)
             self.save(jp, version, kind="human")
@@ -580,15 +574,14 @@ class WordCountAnswer(base.AnswerOutcomeCase):
         self.assertEqual(now["review"], start["review"])
 
     def test_answer_changing_word_count_is_undone(self):
-        for backend in BACKENDS:
-            for option, case in enumerate(("два → одно", "два → три", "два → первое из них")):
-                with self.subTest(backend=backend, case=case), base.answer_files(backend) as (jp, md, version):
-                    start = transcript.load(jp)
-                    self.applied(jp, md, version, "r1", option)
-                    self.reverted(jp, md, version, "r1", start)
+        for option, case in enumerate(("два → одно", "два → три", "два → первое из них")):
+            with self.subTest(case=case), base.answer_files() as (jp, md, version):
+                start = transcript.load(jp)
+                self.applied(jp, md, version, "r1", option)
+                self.reverted(jp, md, version, "r1", start)
 
     def test_answer_changing_word_count_is_replaced(self):
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
             start = transcript.load(jp)
             self.applied(jp, md, version, "r1", 0)
             self.save(jp, version, aid="r1", option=1)
@@ -600,7 +593,7 @@ class WordCountAnswer(base.AnswerOutcomeCase):
 
     def test_word_of_answer_edited_later_refuses(self):
         """Защита прежняя: слово ответа после него правили — отмена отказывает, правка цела."""
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
             self.applied(jp, md, version, "r1", 0)
             # слово ответа изменено позже (edit_span над словом человека не пишет, а открывает противоречие)
             later = transcript.load(jp)
@@ -615,12 +608,11 @@ class WordCountAnswer(base.AnswerOutcomeCase):
 
     def test_answers_keeping_word_references_undo_as_before(self):
         """Контроль: одно слово → одно, удаление единственного слова места, смена говорящего — как прежде."""
-        for backend in BACKENDS:
-            for option, case in enumerate(("одно → одно", "удаление слова", "смена говорящего")):
-                with self.subTest(backend=backend, case=case), base.answer_files(backend) as (jp, md, version):
-                    start = transcript.load(jp)
-                    self.applied(jp, md, version, "r2", option)
-                    self.reverted(jp, md, version, "r2", start)
+        for option, case in enumerate(("одно → одно", "удаление слова", "смена говорящего")):
+            with self.subTest(case=case), base.answer_files() as (jp, md, version):
+                start = transcript.load(jp)
+                self.applied(jp, md, version, "r2", option)
+                self.reverted(jp, md, version, "r2", start)
 
 
 @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
