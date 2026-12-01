@@ -409,7 +409,7 @@ class EveryWritePathChecksFirst(unittest.TestCase):
         for name in ("save", "card", "answers", "restore"):
             for kind in KINDS:
                 with self.subTest(path=name, kind=kind):
-                    with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+                    with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
                         run = self.prepared(name, jp, md)
                         store, binding = recordings.open_for_document(jp)
                         try:
@@ -432,7 +432,7 @@ class EveryWritePathChecksFirst(unittest.TestCase):
                             store.close()
 
     def test_missing_file_is_restored_by_the_write(self):
-        with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+        with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
             md.unlink()
             self.edit_word(jp, md)
             self.assertIn("правка", md.read_text(encoding="utf-8"))
