@@ -30,10 +30,13 @@ import documents  # noqa: E402
 import recordings  # noqa: E402
 import server  # noqa: E402
 import storage  # noqa: E402
+import test_conflict_replace  # noqa: E402
+import test_p5_screen  # noqa: E402
 
 NAME = "demo"
 FILES = (".conspect.pending", ".conspect.json", ".conspect.md")
 SAVED = "Свёртка записана в базу, но её файлы не обновлены"
+STALE = "Файлы свёрток не обновлены"
 SECRET = "Секретный текст свёртки"
 
 
@@ -145,7 +148,9 @@ class ExportFailureAfterCommit(ConspectExportErrorBase):
                 recordings.refresh_conspects(store, binding["recording_id"], self.jp)
         finally:
             store.close()
-        self.assertIn(SAVED, str(caught.exception))
+        self.assertTrue(str(caught.exception).startswith(STALE), str(caught.exception))
+        self.assertNotIn("записана в базу", str(caught.exception))   # новой ревизии здесь никто не сохранял
+        self.assertIn("Ничего не потеряно", str(caught.exception))
         self.assert_clean_text(str(caught.exception))
         self.assertEqual(self.outbox(), [(1, "pending")])
 
@@ -226,6 +231,244 @@ class ExportFailureAfterCommit(ConspectExportErrorBase):
         self.assertEqual(set(report), {"error"})
         self.assertTrue(report["error"].startswith(SAVED), report)
         self.assertNotIn("NotSynced", report["error"])
+
+
+class JournalStopByOrigin(ConspectExportErrorBase):
+    """Остановка журналом определяется по происхождению отказа (`conspect.recover_pending`), а не по тексту ошибки:
+    битый JSON, неверное имя и неполная запись журнала — тоже «остановлено», повтор не обещан."""
+
+    def refresh_error(self, journal_bytes):
+        conspect.save_linked(self.jp, NAME, SECRET)
+        journal = conspect._journal_path(self.jp)
+        journal.write_bytes(journal_bytes)
+        snapshot = (self.cj.read_bytes(), self.cm.read_bytes(), journal.read_bytes())
+        store, binding = recordings.open_for_document(self.jp)
+        try:
+            with self.assertRaises(documents.NotSynced) as caught:
+                recordings.refresh_conspects(store, binding["recording_id"], self.jp)
+        finally:
+            store.close()
+        self.assertEqual((self.cj.read_bytes(), self.cm.read_bytes(), journal.read_bytes()), snapshot)  # не тронуты
+        return caught.exception
+
+    def assert_stopped(self, error):
+        text = str(error)
+        self.assertEqual(error.status, "stopped")
+        self.assertIsInstance(error.__cause__, recordings.JournalStop)
+        self.assertTrue(text.startswith(STALE), text)
+        self.assertIn("ручное восстановление", text)
+        self.assertIn("не помогут", text)
+        self.assertNotIn("допишет файлы", text)
+        self.assertNotIn("Закройте программы", text)
+        self.assertNotIn("записана в базу", text)
+        self.assert_clean_text(text)
+
+    def test_broken_json_journal_is_stopped(self):
+        error = self.refresh_error(b"not json")
+        self.assert_stopped(error)
+        self.assertIsInstance(error.__cause__.__cause__, json.JSONDecodeError)
+
+    def test_wrong_name_in_journal_is_stopped(self):
+        record = {"version": 1, "files": [{"name": "../other.conspect.json", "old": None,
+                                            "old_hash": "a", "new_hash": "b"}]}
+        error = self.refresh_error(json.dumps(record).encode("utf-8"))
+        self.assert_stopped(error)
+        self.assertIsInstance(error.__cause__.__cause__, ValueError)
+
+    def test_journal_missing_a_field_is_stopped(self):
+        error = self.refresh_error(json.dumps({"version": 1, "files": [{}]}).encode("utf-8"))
+        self.assert_stopped(error)
+        self.assertIsInstance(error.__cause__.__cause__, KeyError)
+
+    def test_failure_to_read_the_journal_is_an_ordinary_error_not_a_stop(self):
+        conspect.save_linked(self.jp, NAME, SECRET)
+        conspect._journal_path(self.jp).write_bytes(b"{}")
+        store, binding = recordings.open_for_document(self.jp)
+        try:
+            with patch.object(conspect, "recover_pending", side_effect=PermissionError(13, "занят")), \
+                    self.assertRaises(documents.NotSynced) as caught:
+                recordings.refresh_conspects(store, binding["recording_id"], self.jp)
+        finally:
+            store.close()
+        self.assertEqual(caught.exception.status, "error")
+        self.assertIn("повторите действие позже", str(caught.exception))
+
+
+class OtherValueErrorsAreNotFileWriteFailures(ConspectExportErrorBase):
+    """Проверка корня и пути (ValueError) не выдаётся за сбой записи файла; «записана в базу» — только после
+    действительного сохранения ревизии."""
+    BAD = ValueError("invalid relative path")
+
+    def refresh(self):
+        store, binding = recordings.open_for_document(self.jp)
+        try:
+            return recordings.refresh_conspects(store, binding["recording_id"], self.jp)
+        finally:
+            store.close()
+
+    def test_refresh_without_conspects_does_not_claim_a_saved_conspect(self):
+        self.assertIsNone(self.saved())
+        with patch.object(recordings, "materialize_conspects", side_effect=self.BAD), \
+                self.assertRaises(ValueError) as caught:
+            self.refresh()
+        self.assertIs(caught.exception, self.BAD)
+        self.assertNotIsInstance(caught.exception, documents.NotSynced)
+        with patch.object(recordings, "materialize_conspects", side_effect=PermissionError(13, "занят")), \
+                self.assertRaises(PermissionError):      # свёрток нет: прежнее поведение и для OSError
+            self.refresh()
+
+    def test_refresh_with_conspects_passes_a_path_error_unchanged(self):
+        conspect.save_linked(self.jp, NAME, SECRET)
+        with patch.object(recordings, "materialize_conspects", side_effect=self.BAD), \
+                self.assertRaises(ValueError) as caught:
+            self.refresh()
+        self.assertIs(caught.exception, self.BAD)
+
+    def test_path_error_after_saving_is_not_advice_to_close_programs(self):
+        with patch.object(recordings, "materialize_conspects", side_effect=self.BAD), \
+                self.assertRaises(ValueError) as caught:
+            conspect.save_linked(self.jp, NAME, SECRET)
+        self.assertIs(caught.exception, self.BAD)
+        self.assertNotIsInstance(caught.exception, documents.NotSynced)
+        self.assertEqual(self.saved()["revision"], 1)               # ревизия в базе, ничего не потеряно
+
+    def test_file_failure_after_saving_is_still_explained(self):
+        with fail_replace(lambda n: n == 3), self.assertRaises(documents.NotSynced) as caught:
+            conspect.save_linked(self.jp, NAME, SECRET)
+        self.assertIn(SAVED, str(caught.exception))
+        self.assertIn("Закройте программы", str(caught.exception))
+
+
+def resolve(scope, case):
+    return (core.resolve_document_conflict if scope == "document" else core.resolve_conspect_conflict)(
+        case.rid, case.id)
+
+
+class DecisionRecordedMessages(test_conflict_replace.ScreenCase):
+    """core_conflicts._resolve_for_agent: сбой до записи решения и после него говорят разное."""
+    DENIED = PermissionError(13, "Отказано в доступе", "D:\\секретная папка\\запись.md")
+    RECORDED = "Решение записано, но файл ещё не обновлён: "
+    NOT_RESOLVED = "Конфликт не разрешён: "
+
+    def assert_words(self, text):
+        for forbidden in ("Errno", "Отказано в доступе", "секретная папка", "запись.md", "Permission"):
+            self.assertNotIn(forbidden, text)
+
+    def test_failure_before_the_decision_says_not_resolved(self):
+        for scope in test_conflict_replace.SCOPES:
+            with self.subTest(scope=scope):
+                case = self.conflict(scope)
+                with patch.object(storage.Store, f"resolve_{scope}_conflict", side_effect=self.DENIED), \
+                        self.assertRaises(core.CoreError) as caught:
+                    resolve(scope, case)
+                text = str(caught.exception)
+                self.assertTrue(text.startswith(self.NOT_RESOLVED), text)
+                self.assertNotIn("Решение записано", text)
+                self.assert_words(text)
+                self.assertEqual(len(self.open_rows(case.rec, scope)), 1)      # решения в базе нет
+
+    def test_failure_after_the_decision_says_recorded(self):
+        for scope, materializer in (("document", "materialize_recording"), ("conspect", "materialize_conspects")):
+            with self.subTest(scope=scope):
+                case = self.conflict(scope)
+                with patch.object(recordings, materializer, side_effect=self.DENIED), \
+                        self.assertRaises(core.CoreError) as caught:
+                    resolve(scope, case)
+                text = str(caught.exception)
+                self.assertTrue(text.startswith(self.RECORDED), text)
+                self.assertIn("допишет файл", text)
+                self.assertNotIn("не разрешён", text)
+                self.assert_words(text)
+                self.assertEqual(self.open_rows(case.rec, scope), [])          # решение действительно в базе
+
+    def test_journal_stop_after_the_decision_gives_no_false_advice(self):
+        case = self.conflict("conspect")
+        stop = recordings.JournalStop("файлы конспекта изменились после сбоя; требуется ручное восстановление")
+        with patch.object(recordings, "materialize_conspects", side_effect=stop), \
+                self.assertRaises(core.CoreError) as caught:
+            resolve("conspect", case)
+        text = str(caught.exception)
+        self.assertTrue(text.startswith(self.RECORDED), text)
+        self.assertIn("ручное восстановление", text)
+        self.assertNotIn("допишет файл", text)
+        self.assertEqual(self.open_rows(case.rec, "conspect"), [])
+
+    def test_conspect_files_left_unwritten_are_told_in_words(self):
+        case = self.conflict("conspect")
+        with patch.object(recordings, "materialize_conspects", return_value=[]):
+            result = resolve("conspect", case)
+        self.assertIs(result["materialized"], False)
+        self.assertIn(result["outcome"], ("later", "changed"))
+        self.assertTrue(result["reason"].startswith("Свёртка записана в базу"), result["reason"])
+
+    def test_successful_resolution_keeps_its_answer(self):
+        for scope in test_conflict_replace.SCOPES:
+            with self.subTest(scope=scope):
+                case = self.conflict(scope)
+                result = resolve(scope, case)
+                self.assertIs(result["materialized"], True)
+                self.assertNotIn("outcome", result)
+
+
+class DisappearedAfterConfirmationIsInRussian(unittest.TestCase):
+    CODES = ("external conspect file disappeared after confirmation",
+             "external document disappeared after confirmation")
+
+    def test_both_codes_are_translated_with_the_real_way_out(self):
+        for code in self.CODES:
+            with self.subTest(code=code):
+                error = storage.Conflict(code)
+                for text in (core.explain_error(error), core.say_error(error)):
+                    self.assertRegex(text, "[А-Яа-я]")
+                    self.assertNotIn("disappeared", text)
+                    self.assertIn("пропал", text)
+                    self.assertIn("rt.py screen", text)
+                    self.assertIn("«Повторить»", text)
+                    self.assertIn("«Скачать мою правку»", text)
+        self.assertIn("свёртки", core.say_error(storage.Conflict(self.CODES[0])))
+        self.assertIn("документа", core.say_error(storage.Conflict(self.CODES[1])))
+        self.assertEqual(core.say_error(storage.Conflict("stale revisions")),
+                         "Запись изменилась после показа. Обновите её и повторите действие.")
+
+
+class RestoreRecordedMessages(unittest.TestCase):
+    setUp = test_p5_screen.P5ServiceTests.setUp
+    tearDown = test_p5_screen.P5ServiceTests.tearDown
+    make_recording = test_p5_screen.P5ServiceTests.make_recording
+    change_text = test_p5_screen.P5ServiceTests.change_text
+    DENIED = DecisionRecordedMessages.DENIED
+
+    def snapshot(self):
+        ident, root_id, _ = self.make_recording()
+        self.change_text(ident, root_id, "исправлено")
+        return ident, core.prepare_restore_snapshot(ident, 1, 1)
+
+    def assert_words(self, text):
+        for forbidden in ("Errno", "Отказано в доступе", "секретная папка"):
+            self.assertNotIn(forbidden, text)
+
+    def test_failure_before_the_return_says_not_done(self):
+        ident, snapshot = self.snapshot()
+        with patch.object(storage.Store, "restore_with_document", side_effect=self.DENIED), \
+                self.assertRaises(core.CoreError) as caught:
+            core.restore_recording_revision(snapshot)
+        text = str(caught.exception)
+        self.assertTrue(text.startswith("Возврат не выполнен: "), text)
+        self.assertNotIn("возвращена", text)
+        self.assert_words(text)
+        self.assertEqual(self.store.get_current(ident)["transcript"]["revision"], 2)
+
+    def test_failure_after_the_return_says_returned_in_the_base(self):
+        ident, snapshot = self.snapshot()
+        with patch.object(recordings, "materialize_recording", side_effect=self.DENIED), \
+                self.assertRaises(core.CoreError) as caught:
+            core.restore_recording_revision(snapshot)
+        text = str(caught.exception)
+        self.assertTrue(text.startswith("Версия возвращена в базе, но файл ещё не обновлён: "), text)
+        self.assertIn("допишет файл", text)
+        self.assert_words(text)
+        current = self.store.get_current(ident)["transcript"]
+        self.assertEqual((current["revision"], current["payload"]["segments"][0]["words"][0]["w"]), (3, "слово"))
 
 
 class ErrorsBeforeCommitAreUnchanged(ConspectExportErrorBase):
