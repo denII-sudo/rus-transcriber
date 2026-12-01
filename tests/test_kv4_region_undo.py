@@ -143,7 +143,7 @@ class Snapshot(unittest.TestCase):
 
     def put(self, data):
         """Вернуть стенограмму к состоянию `data`. В базе это новая ревизия поверх текущей (У-2а): ревизии и ID
-        записи берутся из текущей, остальное — из `data`; в файловом режиме было просто `transcript.save(data)`."""
+        записи берутся из текущей, остальное — из `data`; сохранение через `transcript.save(data, json_path)`."""
         current = transcript.load(self.jp)
         data = copy.deepcopy(data)
         data.update({k: current.get(k) for k in ("recording_id", "source_revision", "review_revision")})
