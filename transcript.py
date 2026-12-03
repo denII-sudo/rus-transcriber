@@ -1248,11 +1248,12 @@ def _ctx_text(seg, w1, w2):
                     + [w["w"] for w in ws[w2:]])
 
 
-def review_list(json_path, offset=0, limit=40, reasons=None, min_sec=0.0, brief=False, status="open"):
+def review_list(json_path, offset=0, limit=40, reasons=None, min_sec=0.0, brief=False, status="open",
+                order="source"):
     """Места разбора. По умолчанию открытые, с контекстом: соседние реплики и реплика с выделенным местом ⟦…⟧.
     reasons — только места с одной из этих причин (asr, conf, voice, overlap, gender, missed);
     min_sec — только места не короче (с); brief — кратко, без контекста (id, время, говорящий, текст, причины,
-    варианты); status — open | human | resolved | all."""
+    варианты); status — open | human | resolved | all; order — исходный порядок или приоритет до пагинации."""
     data = load(json_path)
     allr = data.get("review") or []
     want = set(reasons or [])
@@ -1266,6 +1267,10 @@ def review_list(json_path, offset=0, limit=40, reasons=None, min_sec=0.0, brief=
         dur = float(i.get("t2", i.get("t", 0))) - float(i.get("t1", i.get("t", 0)))
         return dur + 1e-9 >= float(min_sec or 0)
     items = [i for i in allr if ok(i)]
+    if order == "priority":
+        import priority
+
+        items.sort(key=lambda item: priority.LEVELS.index(priority.assess(item)["level"]))
     by_reason = {}
     for i in items:
         for r in i.get("reasons") or []:
@@ -1306,6 +1311,8 @@ def review_list(json_path, offset=0, limit=40, reasons=None, min_sec=0.0, brief=
         out.append(row)
     res = {"total": len(items), "offset": offset, "returned": len(out), "by_reason": by_reason, "items": out,
            "speakers": data.get("speakers")}
+    if order == "priority":
+        res["order"] = order
     if status == "open":
         res["total_open"] = len(items)
     if offset + limit < len(items):

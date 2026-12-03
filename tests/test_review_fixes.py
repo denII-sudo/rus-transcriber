@@ -926,6 +926,36 @@ class ReviewList(unittest.TestCase):
         self.assertEqual(T.review_list(c.json, limit=1)["next_offset"], 1)
 
 
+    def test_priority_mode_filters_then_sorts_all_items_before_pagination(self):
+        import core
+        import rt
+        import server
+
+        review = [item("r1", 0.0, 0.2, "Анна", "слово", ("conf",)),
+                  item("r2", 1.0, 1.2, "Анна", "было", ("voice",)),
+                  {**item("r3", 2.0, 4.5, "Анна", "", ("missed",)), "status": "resolved"},
+                  item("r4", 5.0, 5.2, "Анна", "ещё", ("voice",)),
+                  item("r5", 6.0, 8.5, "Анна", "", ("missed",))]
+        c = Case([seg("Анна", W("слово было ещё", 0.0))], review)
+        with mock.patch.object(core, "_done_json", return_value={"json": str(c.json)}):
+            normal = core.review_items("demo", limit=2)
+            self.assertEqual([row["id"] for row in normal["items"]], ["r1", "r2"])
+            self.assertNotIn("order", normal)
+            with mock.patch.object(rt, "out") as print_result:
+                rt.main(["review", "demo", "--order", "priority", "--limit", "2"])
+            first, = print_result.call_args.args
+            self.assertEqual([row["id"] for row in first["items"]], ["r5", "r2"])
+            self.assertEqual(first["order"], "priority")
+            self.assertEqual(first["total"], 4)
+            self.assertEqual(first["by_reason"], normal["by_reason"])
+            second = json.loads(server.review_items("demo", offset=first["next_offset"], limit=2,
+                                                   brief=True, order="priority"))
+            self.assertEqual([row["id"] for row in second["items"]], ["r4", "r1"])
+            self.assertNotIn("next_offset", second)
+            filtered = core.review_items("demo", reasons="voice", order="priority")
+            self.assertEqual([row["id"] for row in filtered["items"]], ["r2", "r4"])
+
+
 class SharedVocab(unittest.TestCase):
     def test_transcript_with_shared_vocab_never_feeds_group_profile(self):
         try:
