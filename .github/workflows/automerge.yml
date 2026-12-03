@@ -22,10 +22,10 @@ permissions: {}
 # Одно задание на PR за раз: два задания по одному PR (завершение Tests и снятие черновика) не вызывают
 # update-branch и не ждут запуск одновременно. Группа — номер PR; у PR из форков в workflow_run номера нет,
 # поэтому для них группа — репозиторий и ветка форка (для обоих событий одинаково). Проход по расписанию —
-# своя группа и может совпасть с заданием по PR. Обновление ветки идёт с expected_head_sha, но запрос
-# асинхронный: что GitHub отклонит второй запрос той же головы, не доказано. Худший случай — лишний коммит
-# обновления: он не пройдёт проверку «обновление ровно проверенной головы», в очередь не встанет и не будет
-# одобрен, дальше PR ведёт его собственный запуск Tests. cancel-in-progress: false — идущее задание нельзя
+# своя группа и может совпасть с заданием по PR: гонка возможна (expected_head_sha её не исключает, запрос
+# асинхронный). Её цена — лишний коммит обновления и лишний прогон Tests; защиту main она не обходит:
+# автослияние ставится только на сверенную голову, слияние — по требованиям GitHub. cancel-in-progress:
+# false — идущее задание нельзя
 # обрывать: оно может стоять между update-branch и одобрением запуска Tests, и PR застрял бы в
 # «action_required». Следующее задание ждёт; GitHub держит одно ожидающее, более новое заменяет старое.
 concurrency:
@@ -115,6 +115,11 @@ jobs:
           MAX_ROUNDS: "5"
           WATCH_MINUTES: "60"
         run: |
+          # The owner's token goes into an unexported shell variable and leaves the environment:
+          # only the update-branch call gets it (as GH_TOKEN), no other process sees it.
+          upd="${UPDATE_TOKEN:-}"
+          unset UPDATE_TOKEN
+
           pr_field() { gh pr view "$1" --repo "$REPOSITORY" --json "$2" --jq ".$2"; }
 
           # Result of the latest pull_request Tests run on a commit: none, a status or a conclusion.
@@ -173,11 +178,15 @@ jobs:
             [ "${decisions##*$'\n'}" = "APPROVED $2" ]
           }
 
-          # Do the files of PR $1 need the code owner's review? Only docs/ and README.md do not
-          # (.github/CODEOWNERS); when the file list cannot be read, assume they do.
+          # Do the files of PR $1 need the code owner's review? Conservatively, they do not only when
+          # every file is a .md outside .github/ and not one of the .md files .github/CODEOWNERS
+          # names; an incomplete or unreadable file list counts as needing review.
           needs_owner_review() {
-            [ "$(gh pr view "$1" --repo "$REPOSITORY" --json files \
-              --jq '[.files[].path | select(test("^(docs/|README[.]md$)") | not)] | length')" != "0" ]
+            [ "$(gh pr view "$1" --repo "$REPOSITORY" --json files,changedFiles --jq '
+              if .changedFiles != (.files | length) then 1 else
+                [.files[].path | select((test("[.]md$") and (startswith(".github/") | not) and
+                  . != "AGENTS.md" and . != "CLAUDE.md" and . != "THIRD_PARTY_NOTICES.md") | not)]
+                | length end')" != "0" ]
           }
 
           # Is $1 the commit GitHub made by merging main into $2 for the token user $3? Author $3,
@@ -196,25 +205,35 @@ jobs:
             esac
           }
 
+          # PUT update-branch for PR $1 with expected head $2 and token $3. On failure UPDATE_ERROR
+          # gets only gh's first error line - the API message and HTTP status, not the whole answer.
+          request_update() {
+            local err
+            if err="$(GH_TOKEN="$3" gh api -X PUT "repos/${REPOSITORY}/pulls/$1/update-branch" \
+                -f expected_head_sha="$2" 2>&1 > /dev/null)"; then
+              return 0
+            fi
+            err="${err%%$'\n'*}"
+            UPDATE_ERROR="${err:0:200}"
+            return 1
+          }
+
           # Ask GitHub to merge main into the branch of PR $1 whose head is $2 (expected_head_sha:
-          # a commit pushed meanwhile makes GitHub refuse): with the owner's token if it is set,
-          # otherwise or when it is refused with GITHUB_TOKEN. Sets UPDATE_HEAD and UPDATE_BY.
+          # a request for a head that already changed is refused): with the owner's token if it is
+          # set, otherwise or when it is refused with GITHUB_TOKEN. Sets UPDATE_HEAD and UPDATE_BY.
           update_branch() {
             local head
             UPDATE_HEAD=""
             UPDATE_BY=""
             UPDATE_ERROR=""
-            if [ -n "$UPDATE_TOKEN" ] &&
-                UPDATE_ERROR="$(GH_TOKEN="$UPDATE_TOKEN" gh api -X PUT "repos/${REPOSITORY}/pulls/$1/update-branch" \
-                  -f expected_head_sha="$2" 2>&1)"; then
+            if [ -n "$upd" ] && request_update "$1" "$2" "$upd"; then
               UPDATE_BY="owner"
             else
-              if [ -n "$UPDATE_TOKEN" ]; then
-                echo "::warning::PR #$1: update with AUTOMERGE_UPDATE_TOKEN refused (expired or missing rights?): ${UPDATE_ERROR:0:300}"
+              if [ -n "$upd" ]; then
+                echo "::warning::PR #$1: update with AUTOMERGE_UPDATE_TOKEN refused (expired or missing rights?): ${UPDATE_ERROR}"
                 echo "Trying the Actions token."
               fi
-              UPDATE_ERROR="$(gh api -X PUT "repos/${REPOSITORY}/pulls/$1/update-branch" -f expected_head_sha="$2" 2>&1)" ||
-                return 1
+              request_update "$1" "$2" "$GH_TOKEN" || return 1
               UPDATE_BY="actions"
             fi
             UPDATE_ERROR=""
@@ -230,21 +249,21 @@ jobs:
             return 1
           }
 
-          # A fork branch cannot be updated by this token when main changed
-          # .github/workflows: ask the author once, in a PR comment.
+          # A fork branch cannot be updated by these tokens when main changed .github/workflows.
+          # When GitHub's answer ($2) looks like that, ask the author once, in a PR comment.
           fork_update_refused() {
-            local pr="$1" marker="<!-- automerge: fork update refused -->" body
+            local pr="$1" answer="$2" marker="<!-- automerge: fork update refused -->" body
             # count with --jq, not "| grep -q": with pipefail an early grep exit fails gh
             if [ "$(gh pr view "$pr" --repo "$REPOSITORY" --json comments \
                 --jq "[.comments[].body | select(contains(\"${marker}\"))] | length")" != "0" ]; then
               return 0
             fi
-            body="${marker}"$'\n'"Автослияние не может подтянуть main в ветку этого PR: в main менялись файлы .github/workflows, а токену GitHub Actions менять их в ветке форка нельзя. Влейте, пожалуйста, свежий main в свою ветку (или нажмите «Update branch»): после проверок PR встанет в очередь как обычно."$'\n\n'"Auto-merge cannot update this branch: main changed files in .github/workflows, which the Actions token may not push to a fork. Please merge the latest main into your branch (or use Update branch)."
+            body="${marker}"$'\n'"Автослияние не смогло подтянуть main в ветку этого PR — вероятно, из-за изменений в .github/workflows: токенам автослияния менять эти файлы в ветке форка нельзя. Влейте, пожалуйста, свежий main в свою ветку (или нажмите «Update branch»): после проверок PR встанет в очередь как обычно."$'\n\n'"Auto-merge could not update this branch, probably because main changed files in .github/workflows, which its tokens may not push to a fork. Please merge the latest main into your branch (or use Update branch)."$'\n\n'"Ответ GitHub / GitHub's answer:"$'\n'"> ${answer}"
             gh pr comment "$pr" --repo "$REPOSITORY" --body "$body"
           }
 
-          # Why did the update of PR $1 (head $2) fail? Only a refusal whose answer names workflow
-          # files gets a comment for the author.
+          # Why did the update of PR $1 (head $2) fail? Only a refusal with GitHub's known text about
+          # workflow files ("... to create or update workflow ...") gets a comment for the author.
           update_failed() {
             local pr="$1" fork="$3"
             if [ "$(pr_field "$pr" headRefOid)" != "$2" ]; then
@@ -252,17 +271,17 @@ jobs:
             elif [ "$(pr_field "$pr" mergeable)" = "CONFLICTING" ]; then
               echo "::warning::PR #${pr}: conflicts with main; the author has to merge main."
             elif [ -z "$fork" ]; then
-              echo "::warning::PR #${pr}: branch update refused: ${UPDATE_ERROR:0:300}"
+              echo "::warning::PR #${pr}: branch update refused: ${UPDATE_ERROR}"
             elif [ "$(pr_field "$pr" maintainerCanModify)" != "true" ]; then
               echo "::warning::PR #${pr}: the author does not allow edits by maintainers; the branch cannot be updated here."
             else
               case "$UPDATE_ERROR" in
-                *[Ww]orkflow*)
-                  echo "::warning::PR #${pr}: fork branch update refused because of workflow files: ${UPDATE_ERROR:0:300}"
-                  fork_update_refused "$pr" || true
+                *"to create or update workflow"*)
+                  echo "::warning::PR #${pr}: fork branch update refused, probably because of workflow files: ${UPDATE_ERROR}"
+                  fork_update_refused "$pr" "$UPDATE_ERROR" || true
                   ;;
                 *)
-                  echo "::warning::PR #${pr}: fork branch update refused: ${UPDATE_ERROR:0:300}"
+                  echo "::warning::PR #${pr}: fork branch update refused: ${UPDATE_ERROR}"
                   ;;
               esac
             fi
