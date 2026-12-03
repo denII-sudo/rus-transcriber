@@ -272,6 +272,35 @@ def assess(item, context=None):
                       "conf_only": conf_only, "filler": filler}}
 
 
+def card_priority(item):
+    """Пояснение к карточке выводится отдельно от вопроса и не участвует в его редакции."""
+    assessment = assess(item)
+    level, kind, signs = assessment["level"], assessment["kind"], assessment["signs"]
+    labels = {"required": "обязательно", "wanted": "желательно", "optional": "по желанию"}
+    reasons = {
+        "tech": "Проход распознавания не обработал этот фрагмент полностью.",
+        "long_gap": "Возможный пропуск от 2 секунд.",
+        "short_gap": "Возможный короткий пропуск.",
+        "root": "Варианты слов различаются по корню.",
+        "gender": "Слова и подпись говорящего могут расходиться.",
+        "voice_word": "Есть сомнения в словах и говорящем.",
+        "voice": "Есть сомнение в том, кто говорит.",
+        "dispute": "Варианты распознавания различаются.",
+        "conf": "У распознавания низкая уверенность в словах.",
+        "other": "Других признаков высокого приоритета нет.",
+    }
+    if level == "required" and kind not in {"tech", "long_gap"}:
+        reason = ("Варианты важного слова различаются по корню." if signs["important_root"]
+                  else "При наложении голосов есть важное слово.")
+    elif signs["overlap"] and level == "optional":
+        reason = "При наложении голосов важное слово не выделено."
+    elif level == "optional" and signs["filler"] and kind not in {"long_gap", "short_gap"}:
+        reason = "Варианты похожи на короткие междометия или слова-паразиты."
+    else:
+        reason = reasons[kind]
+    return {"label": labels[level], "reason": reason}
+
+
 def budget_minutes(duration_seconds, per_hour=PER_HOUR_MINUTES, floor=MIN_MINUTES):
     """Минуты разбора по длительности записи: per_hour на час, не меньше floor.
     Длительность неизвестна или неверна — None: минуты не угадываются, их спрашивают у человека."""

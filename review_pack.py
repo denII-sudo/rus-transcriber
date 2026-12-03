@@ -334,6 +334,8 @@ def contradiction_cards(json_path, ids, why="противоречие"):
 def _card(T, data, it, q):
     """Карточка пакета для места it по вопросу q — без клипа; одна для build и upsert_cards.
     -> (карточка, (t1, t2)) или (None, причина пропуска)."""
+    from priority import card_priority
+
     opts = q.get("options") or []
     gap = T.gap_interval(it) if T.is_gap_place(it) else None
     contradiction = T.contradiction_pending(it)
@@ -392,7 +394,7 @@ def _card(T, data, it, q):
         "question": question,
         "options": [{"label": str(o.get("label", "")), "decision": o.get("decision") or {}} for o in opts],
         "recommended": None if it.get("asr_problem") or gap or contradiction else q.get("recommended"),
-        "note": note}
+        "note": note, "priority": card_priority(it)}
     if contradiction:
         # варианты привязаны к словам, которые видел человек: ответ сверяется с ними при «Применить»
         manifest_item["seen_fp"] = _seen_fp(data, it)

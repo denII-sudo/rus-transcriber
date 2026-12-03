@@ -76,6 +76,18 @@ class ModuleShape(unittest.TestCase):
 
 
 class Assess(unittest.TestCase):
+    def test_card_priority_explains_the_signal_that_raised_the_level(self):
+        for other_reason in ("missed", "overlap"):
+            with self.subTest(other_reason=other_reason):
+                item = root_place(1, 10.0, important=True, reasons=["asr", other_reason])
+                item["t2"] = 11.0
+                self.assertEqual(P.card_priority(item), {"label": "обязательно",
+                                                        "reason": "Варианты важного слова различаются по корню."})
+        item = overlap_place(2, 20.0, text="было 15")
+        item.update(reasons=["overlap", "missed"], t2=21.0)
+        self.assertEqual(P.card_priority(item), {"label": "обязательно",
+                                                "reason": "При наложении голосов есть важное слово."})
+
     def test_repeat_gives_same_answer_and_input_unchanged(self):
         items = mixed_places()
         before = copy.deepcopy(items)

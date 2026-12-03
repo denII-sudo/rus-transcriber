@@ -311,6 +311,7 @@ class Risky(Base):
             for item in store["manifest"]["items"]:
                 item.pop("source_revision", None)
                 item.pop("rev", None)
+                item.pop("priority", None)
             review_pack._write_answers(jp, store)
             old_dir = review_pack._pack_clips_dir(store["manifest"])
             rep = self.append(jp)
@@ -318,6 +319,8 @@ class Risky(Base):
                              (version, 1, ["r3", "r4"]))
             man = review_pack.manifest(jp)
             self.assertEqual(man["clips_dir"], old_dir, "клипы порции не в папке клипов пакета")
+            self.assertTrue(all("priority" not in item for item in man["items"][:2]))
+            self.assertTrue(all("priority" in item for item in man["items"][2:]))
 
 
 class NeutralPriority(Base):
@@ -343,6 +346,13 @@ class NeutralPriority(Base):
                 cards = review_pack.manifest(jp)["items"]
                 self.assertEqual([card["id"] for card in cards], ["late", "r3", "r2", "r4"])
                 self.assertEqual(cards[1]["answer_mode"], "speaker")
+                self.assertEqual(cards[0]["priority"], {"label": "обязательно",
+                                                        "reason": "Возможный пропуск от 2 секунд."})
+                self.assertEqual(cards[1]["priority"], {"label": "желательно",
+                                                        "reason": "Есть сомнение в том, кто говорит."})
+                self.assertEqual(cards[2]["priority"]["label"], "по желанию")
+                before_priority = {k: v for k, v in cards[0].items() if k != "priority"}
+                self.assertTrue(review_pack._same_question(before_priority, cards[0]))
                 self.assertIn("Кто говорит", cards[1]["question"])
                 self.assertEqual(cards[1]["note"], "Объединение групп")
                 self.assertEqual(cards[2]["options"], [six.AS_IS])
