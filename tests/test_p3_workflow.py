@@ -1171,6 +1171,57 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(after["questions"], [])
         self.assertEqual(after["remaining"], 1)
 
+    def test_question_priority_fills_only_unused_slots_after_a_question_closes(self):
+        import paths
+        import review_pack
+
+        request = workflow.create(self.store, self.source, {"question_budget": 3})
+        workflow.claim_start(self.store, request)
+        recording = self.make_recording(review=[
+            {"id": "r1", "status": "open", "text": "первое"},
+            {"id": "r2", "status": "open", "text": "слово", "t": 0, "t1": 0, "t2": 1,
+             "seg": 0, "w1": 0, "w2": 1},
+            {"id": "r3", "status": "resolved", "text": "третье"},
+            {"id": "r4", "status": "resolved", "text": "", "reasons": ["missed"], "t1": 10, "t2": 13},
+        ])
+        self.attach_recording(request, recording)
+        workflow.observe(self.store, request, {"state": "done", "recording_id": recording})
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)):
+            before = core.workflow_questions(request)
+        self.assertEqual([q["id"] for q in before["questions"]], ["r1", "r2"])
+        binding = recordings.document_binding(self.store, recording)
+        jp = binding["root"] / binding["paths"]["json"]
+        with mock.patch.object(paths, "STATE_DB", dbpath), \
+                mock.patch.object(review_pack, "cut_clip", return_value=0):
+            pack = review_pack.build(jp, [{"id": "r2", "options": [{"label": "Оставить как есть", "decision": {}}]}])
+            review_pack.add_answers(jp, [{"id": "r2", "version": pack["version"], "text": "услышал слово"}],
+                                    "local", trusted_actor="human")
+            saved = review_pack.answers_state(jp)["answers"]["r2"]
+            self.assertEqual(saved["text"], "услышал слово")
+
+        current = self.store.get_current(recording)
+        review = current["review"]["payload"]
+        for item, status in zip(review["review"], ("resolved", "open", "open", "open"), strict=True):
+            item["status"] = status
+        self.store.commit_change_with_document(
+            recording, {"source_revision": current["transcript"]["revision"],
+                        "review_revision": current["review"]["revision"]},
+            str(uuid.uuid4()), recordings.operation_context(self.store, "human"),
+            review=review, root_id=binding["root_id"], generated_at="2026-01-01T00:00:01Z")
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)):
+            after = core.workflow_questions(request)
+            self.assertEqual(core.workflow_questions(request), after)
+        self.assertEqual([q["id"] for q in after["questions"]], ["r2", "r4"])
+        self.assertEqual(after["questions"][0], before["questions"][1])
+        self.assertEqual(after["remaining"], 1)
+        with mock.patch.object(paths, "STATE_DB", dbpath):
+            self.assertEqual(review_pack.answers_state(jp)["answers"]["r2"], saved)
+        slots = self.store.db.execute(
+            "SELECT slot, question_id FROM workflow_question_slots WHERE request_id=? ORDER BY slot",
+            (request,)).fetchall()
+        self.assertEqual([tuple(row) for row in slots], [(1, "r1"), (2, "r2"), (3, "r4")])
+
     def test_one_start_through_worker_client_and_status(self):
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \

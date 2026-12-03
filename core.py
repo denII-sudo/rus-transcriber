@@ -746,6 +746,7 @@ def workflow_change_policy(request_id, policy, expected_revision):
 
 def workflow_questions(request_id):
     """Показать ограниченный пакет добровольных уточнений без автоматического ответа."""
+    import priority
     import recordings
     import storage
     import transcript
@@ -771,7 +772,11 @@ def workflow_questions(request_id):
                                      "WHERE request_id=? ORDER BY slot", (request_id,)).fetchall()
             seen = {slot["question_id"] for slot in slots}
             next_slot = max((slot["slot"] for slot in slots), default=0)
-            for item in items:
+            candidates = ()
+            if next_slot < budget:
+                candidates = sorted((item for item in items if item["id"] not in seen),
+                                    key=lambda item: priority.LEVELS.index(priority.assess(item)["level"]))
+            for item in candidates:
                 if next_slot >= budget:
                     break
                 if item["id"] not in seen:
