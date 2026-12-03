@@ -70,6 +70,14 @@ jobs:
       # merged. Branch protection remains responsible for the code-owner
       # approval requirement.
       #
+      # A branch is updated with the owner's fine-grained token from the
+      # AUTOMERGE_UPDATE_TOKEN secret (this repository only; Contents and Pull
+      # requests: write; no Workflows). The update commit is then the owner's:
+      # its Tests run needs no approval, and its completion starts this
+      # workflow again, which queues the PR. The token is passed only to the
+      # update-branch call. Without the secret, or when GitHub refuses it,
+      # the branch is updated with GITHUB_TOKEN as before:
+      #
       # The update commit is pushed by github-actions[bot]. Its pull_request
       # run waits for manual approval ("first-time contributor" policy). The
       # workflow approves that waiting run (actions: write) only when the
@@ -96,6 +104,8 @@ jobs:
       - name: Update or queue the passing PR
         shell: bash
         env:
+          # Owner's token for update-branch only; empty when the secret is not set.
+          UPDATE_TOKEN: ${{ secrets.AUTOMERGE_UPDATE_TOKEN }}
           MAX_ROUNDS: "5"
           WATCH_MINUTES: "60"
         run: |
@@ -142,19 +152,32 @@ jobs:
           }
 
           # Ask GitHub to merge main into the branch of PR $1 whose head is $2 (expected_head_sha:
-          # a commit pushed meanwhile makes GitHub refuse). Prints the new head; messages go to stderr.
+          # a commit pushed meanwhile makes GitHub refuse): with the owner's token if it is set,
+          # otherwise or when it is refused with GITHUB_TOKEN. Sets UPDATE_HEAD and UPDATE_BY.
           update_branch() {
             local head
-            gh api -X PUT "repos/${REPOSITORY}/pulls/$1/update-branch" -f expected_head_sha="$2" > /dev/null || return 1
+            UPDATE_HEAD=""
+            UPDATE_BY=""
+            if [ -n "$UPDATE_TOKEN" ] &&
+                GH_TOKEN="$UPDATE_TOKEN" gh api -X PUT "repos/${REPOSITORY}/pulls/$1/update-branch" \
+                  -f expected_head_sha="$2" > /dev/null; then
+              UPDATE_BY="owner"
+            else
+              if [ -n "$UPDATE_TOKEN" ]; then
+                echo "::warning::PR #$1: update with AUTOMERGE_UPDATE_TOKEN refused (expired or missing rights?); trying the Actions token."
+              fi
+              gh api -X PUT "repos/${REPOSITORY}/pulls/$1/update-branch" -f expected_head_sha="$2" > /dev/null || return 1
+              UPDATE_BY="actions"
+            fi
             for _ in $(seq 1 30); do
               head="$(pr_field "$1" headRefOid)"
               if [ "$head" != "$2" ]; then
-                echo "$head"
+                UPDATE_HEAD="$head"
                 return 0
               fi
               sleep 5
             done
-            echo "PR #$1: branch update did not appear in time; leaving it as is." >&2
+            echo "PR #$1: branch update did not appear in time; leaving it as is."
             return 1
           }
 
@@ -250,19 +273,26 @@ jobs:
             APPROVED_RUN="$run_id"
           }
 
-          # Update the behind PR $1 (head $2), queue it, approve the waiting Tests run on the
-          # update and, unless this is the scheduled pass, wait for it. Sets UPDATED_HEAD.
+          # Update the behind PR $1 (head $2) and queue it. After an update with the owner's token
+          # the Tests run on it starts this workflow again: returns 1 to stop watching. After an
+          # update with GITHUB_TOKEN: approve the waiting Tests run on it and, unless this is the
+          # scheduled pass, wait for it. Sets UPDATED_HEAD.
           update_and_test() {
             local pr="$1" old="$2" fork="$3" head
             UPDATED_HEAD=""
             echo "PR #${pr} is behind main; requesting a branch update."
-            if ! head="$(update_branch "$pr" "$old")"; then
+            if ! update_branch "$pr" "$old"; then
               update_failed "$pr" "$old" "$fork"
               return 1
             fi
-            echo "PR #${pr} updated to ${head}."
+            head="$UPDATE_HEAD"
+            echo "PR #${pr} updated to ${head} (token: ${UPDATE_BY})."
             # GitHub merges only after "tests" passes on the new head and the review requirement is met.
             queue_pr "$pr"
+            if [ "$UPDATE_BY" = "owner" ]; then
+              echo "PR #${pr}: Tests on ${head} need no approval; their completion queues the PR again."
+              return 1
+            fi
             approve_update_run "$pr" "$head" "$fork" || return 1
             # The scheduled pass does not wait: the next pass queues the PR once the run passed.
             [ -z "$SWEEP" ] || return 0
