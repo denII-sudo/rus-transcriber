@@ -4,7 +4,9 @@ on:
   workflow_run:
     workflows: ["Tests"]
     types: [completed]
-  # A draft marked ready is queued by the result its commit already has. This event has a
+  # A draft marked ready is queued by the result its commit already has - if the repository's
+  # Actions event policy allows pull_request_target (GitHub blocks it by default in public
+  # repositories since 2026-12-02); otherwise the scheduled pass picks the PR up. This event has a
   # write token also for forks: never add a checkout or run pull-request code here.
   pull_request_target:
     branches: [main]
@@ -50,9 +52,10 @@ jobs:
       github.event.workflow_run.conclusion == 'success')))
     runs-on: ubuntu-latest
     # The owner's token is a secret of this environment only, which the owner limits to the branch
-    # main (docs/ci-automerge.md). Every trigger above runs with ref main (pull_request_target,
-    # workflow_run and schedule use the default branch); a workflow from a PR branch or a dispatch on
-    # another branch does not get the secret. deployment: false - no deployment records.
+    # main (docs/ci-automerge.md). pull_request_target, workflow_run and schedule run with ref main
+    # (the default branch); a dispatch may pick another branch or tag, and such a run, like a
+    # workflow from a PR branch, is not admitted to the environment. deployment: false - no
+    # deployment records.
     environment:
       name: automerge-update
       deployment: false
@@ -155,7 +158,11 @@ jobs:
           queue_pr() {
             local state
             for _ in $(seq 1 30); do
-              state="$(pr_field "$1" mergeStateStatus)"
+              # an API error skips this PR (and, in the scheduled pass, only this PR)
+              if ! state="$(pr_field "$1" mergeStateStatus)"; then
+                echo "::warning::PR #$1: could not read its merge state; not queued."
+                return 0
+              fi
               case "$state" in
                 UNKNOWN) sleep 2 ;;
                 *) break ;;
@@ -213,15 +220,16 @@ jobs:
           }
 
           # PUT update-branch for PR $1 with expected head $2 and token $3. On failure UPDATE_ANSWER
-          # keeps gh's whole error output in memory (to recognise the reason; never printed) and
-          # UPDATE_ERROR only its first line - the API message and HTTP status - for the log.
+          # collects gh's whole stderr of every failed attempt in memory (to recognise the reason;
+          # never printed; the response body on stdout is not kept) and UPDATE_ERROR only its first
+          # line - the API message and HTTP status - for the log.
           request_update() {
             local err
             if err="$(GH_TOKEN="$3" gh api -X PUT "repos/${REPOSITORY}/pulls/$1/update-branch" \
                 -f expected_head_sha="$2" 2>&1 > /dev/null)"; then
               return 0
             fi
-            UPDATE_ANSWER="$err"
+            UPDATE_ANSWER="${UPDATE_ANSWER}${err}"$'\n'
             err="${err%%$'\n'*}"
             UPDATE_ERROR="${err:0:200}"
             return 1
@@ -497,7 +505,8 @@ jobs:
             --jq ".[] | select(.headRefOid == \"${TESTED_SHA}\" and .isDraft == false) | .number")"
           if [ -z "$prs" ]; then
             # Draft PRs are left alone: GitHub refuses auto-merge for drafts.
-            # Marking a PR ready for review starts this workflow again (pull_request_target).
+            # Marking a PR ready for review starts this workflow again (pull_request_target, if the
+            # Actions event policy allows it; otherwise the scheduled pass picks the PR up).
             echo "No open non-draft pull request for tested commit ${TESTED_SHA}."
             exit 0
           fi
