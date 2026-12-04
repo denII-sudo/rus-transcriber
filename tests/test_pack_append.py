@@ -19,6 +19,7 @@ if "paths" not in sys.modules:          # временная папка данн
     os.environ["RUS_TRANSCRIBER_DATA"] = _TMP
 
 import copy  # noqa: E402
+import json  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -179,9 +180,9 @@ class Races(Base):
             real_card = review_pack._card
             calls = []
 
-            def card(T, data, it, q):
+            def card(T, data, it, q, context):
                 calls.append(it["id"])
-                out = real_card(T, data, it, q)
+                out = real_card(T, data, it, q, context)
                 if it["id"] == "r4" and calls.count("r4") == 2 and out[0]:
                     out[0]["text"] = "изменилось"
                 return out
@@ -395,6 +396,51 @@ class NeutralPriority(Base):
                 self.assertEqual(card["question"], "Уточните говорящего")
                 self.assertEqual(card["note"], "Примечание клиента")
                 self.assertEqual(card.get("answer_mode"), "speaker" if reasons == ["voice"] else None)
+
+    def test_group_vocab_term_raises_overlap_to_required(self):
+        """T331-1: строчный термин словаря группы делает одновременную речь обязательной; без словаря — прежний уровень."""
+        overlap = {"id": "term", "status": "open", "t": 3.0, "t1": 3.0, "t2": 3.2, "w1": 1, "speaker": "Анна",
+                   "reasons": ["overlap"], "text": "лисицын"}
+        with tempfile.TemporaryDirectory(dir=_TMP) as temp:
+            vocab_path = Path(temp) / "rus-transcriber.vocab.json"
+            vocab_path.write_text(json.dumps({"group": "demo", "terms": ["Лисицын"]}, ensure_ascii=False),
+                                  encoding="utf-8")
+            legacy_path = Path(temp) / "legacy.json"
+            legacy_path.write_text(json.dumps({"terms": ["Лисицын"]}), encoding="utf-8")
+            fallback = ["late", "r3", "r2", "r4", "term"]
+            raised = ["late", "term", "r3", "r2", "r4"]
+            cases = ((str(vocab_path), "demo", raised),
+                     (str(vocab_path), "different", fallback),
+                     (str(legacy_path), "demo", fallback),
+                     (str(legacy_path), None, raised),
+                     (None, "demo", fallback),
+                     (str(Path(temp) / "missing.json"), "demo", fallback),
+                     ("~rt_nonexistent_test_user/vocab.json", "demo", fallback))
+            for ref, group, expected in cases:
+                data = self.result()
+                data["group"] = group
+                data["review"].append(dict(overlap))
+                if ref:
+                    data["quality"]["vocab"] = ref
+                with self.subTest(vocab=ref, group=group), files(data, qs=[]) as (jp, _md, _version), \
+                        mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+                    core.build_review_pack("demo", rebuild=True)
+                    self.assertEqual(ids(jp), expected)
+                    card = next(row for row in review_pack.manifest(jp)["items"] if row["id"] == "term")
+                    self.assertEqual(card["priority"], (
+                        {"label": "обязательно", "reason": "При наложении голосов есть важное слово."}
+                        if expected == raised else
+                        {"label": "по желанию", "reason": "При наложении голосов важное слово не выделено."}
+                    ))
+            # пополнение открытого пакета берёт тот же порядок: со словарём первым из новых идёт термин
+            data = self.result()
+            data["review"].append(dict(overlap))
+            data["quality"]["vocab"] = str(vocab_path)
+            with files(data, qs=[q for q in first() if q["id"] == "r2"]) as (jp, _md, _version), \
+                    mock.patch.object(core, "_done_json", return_value={"json": str(jp)}), \
+                    mock.patch.object(review_pack, "APPEND_LIMIT", 3):
+                core.build_review_pack("demo")
+                self.assertEqual(ids(jp), ["r2", "late", "term"])
 
     def test_overlapping_answers_have_same_outcomes_in_both_card_orders(self):
         data = self.result(r2_word="срок")

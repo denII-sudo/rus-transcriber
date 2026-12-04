@@ -88,6 +88,12 @@ class Assess(unittest.TestCase):
         self.assertEqual(P.card_priority(item), {"label": "обязательно",
                                                 "reason": "При наложении голосов есть важное слово."})
 
+    def test_card_priority_explains_filler_without_model_variants(self):
+        item = {"id": "filler", "text": "угу", "reasons": ["conf"]}
+        self.assertEqual(P.card_priority(item), {
+            "label": "по желанию", "reason": "В этом месте слышится короткое междометие или слово-паразит.",
+        })
+
     def test_repeat_gives_same_answer_and_input_unchanged(self):
         items = mixed_places()
         before = copy.deepcopy(items)

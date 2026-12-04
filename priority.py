@@ -272,9 +272,9 @@ def assess(item, context=None):
                       "conf_only": conf_only, "filler": filler}}
 
 
-def card_priority(item):
+def card_priority(item, context=None):
     """Пояснение к карточке выводится отдельно от вопроса и не участвует в его редакции."""
-    assessment = assess(item)
+    assessment = assess(item, context)
     level, kind, signs = assessment["level"], assessment["kind"], assessment["signs"]
     labels = {"required": "обязательно", "wanted": "желательно", "optional": "по желанию"}
     reasons = {
@@ -295,7 +295,7 @@ def card_priority(item):
     elif signs["overlap"] and level == "optional":
         reason = "При наложении голосов важное слово не выделено."
     elif level == "optional" and signs["filler"] and kind not in {"long_gap", "short_gap"}:
-        reason = "Варианты похожи на короткие междометия или слова-паразиты."
+        reason = "В этом месте слышится короткое междометие или слово-паразит."
     else:
         reason = reasons[kind]
     return {"label": labels[level], "reason": reason}
