@@ -395,15 +395,18 @@ class NeutralPriority(Base):
             vocab_path = Path(temp) / "rus-transcriber.vocab.json"
             vocab_path.write_text(json.dumps({"group": "demo", "terms": ["Лисицын"]}, ensure_ascii=False),
                                   encoding="utf-8")
-            cases = ((str(vocab_path), ["late", "term", "r3", "r2", "r4"]),
-                     (None, ["late", "r3", "r2", "r4", "term"]),
-                     (str(Path(temp) / "нет.json"), ["late", "r3", "r2", "r4", "term"]))
-            for ref, expected in cases:
+            fallback = ["late", "r3", "r2", "r4", "term"]
+            cases = ((str(vocab_path), "demo", ["late", "term", "r3", "r2", "r4"]),
+                     (str(vocab_path), "different", fallback),
+                     (None, "demo", fallback),
+                     (str(Path(temp) / "missing.json"), "demo", fallback))
+            for ref, group, expected in cases:
                 data = self.result()
+                data["group"] = group
                 data["review"].append(dict(overlap))
                 if ref:
                     data["quality"]["vocab"] = ref
-                with self.subTest(vocab=ref), files(data, qs=[]) as (jp, _md, _version), \
+                with self.subTest(vocab=ref, group=group), files(data, qs=[]) as (jp, _md, _version), \
                         mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
                     core.build_review_pack("demo", rebuild=True)
                     self.assertEqual(ids(jp), expected)
