@@ -1227,6 +1227,22 @@ class WorkflowTests(unittest.TestCase):
             (request,)).fetchall()
         self.assertEqual([tuple(row) for row in slots], [(1, "r1"), (2, "r2"), (3, "r3")])
 
+    def test_question_priority_rejects_vocabulary_of_another_group(self):
+        request = workflow.create(self.store, self.source, {"question_budget": 1})
+        workflow.claim_start(self.store, request)
+        dictionary = self.root / "vocab.json"
+        dictionary.write_text(json.dumps({"group": "other", "terms": ["Лисицын"]}), encoding="utf-8")
+        recording = self.make_recording(vocab_path=dictionary, review=[
+            {"id": "r1", "status": "open", "text": "лисицын", "reasons": ["overlap"]},
+            {"id": "r2", "status": "open", "text": "слово", "reasons": ["voice"]},
+        ])
+        self.attach_recording(request, recording)
+        workflow.observe(self.store, request, {"state": "done", "recording_id": recording})
+        dbpath = self.root / "state.sqlite3"
+        with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)):
+            result = core.workflow_questions(request)
+        self.assertEqual([q["id"] for q in result["questions"]], ["r2"])
+
     def test_one_start_through_worker_client_and_status(self):
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \

@@ -775,7 +775,8 @@ def workflow_questions(request_id):
             next_slot = max((slot["slot"] for slot in slots), default=0)
             candidates = ()
             if next_slot < budget:
-                context = vocab.priority_context(current["transcript"]["payload"])
+                document = recordings.transcript_document(current["transcript"]["payload"])
+                context = vocab.priority_context(document)
                 candidates = sorted((item for item in items if item["id"] not in seen),
                                     key=lambda item: priority.LEVELS.index(priority.assess(item, context)["level"]))
             for item in candidates:
