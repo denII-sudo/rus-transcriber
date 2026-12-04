@@ -955,6 +955,30 @@ class ReviewList(unittest.TestCase):
             filtered = core.review_items("demo", reasons="voice", order="priority")
             self.assertEqual([row["id"] for row in filtered["items"]], ["r2", "r4"])
 
+    def test_priority_mode_uses_recording_vocabulary(self):
+        import core
+
+        with tempfile.TemporaryDirectory(dir=_TMP) as temp:
+            path = Path(temp) / "vocab.json"
+            path.write_text(json.dumps({"group": "demo", "terms": ["Лисицын"]}), encoding="utf-8")
+            data = {
+                "file": str(Path(temp) / "synthetic.wav"), "duration": "00:00:02", "speakers": ["Анна"],
+                "segments": [seg("Анна", W("слово лисицын", 0.0))], "group": "demo",
+                "quality": {"vocab": str(path)}, "review": [
+                    item("r1", 0.0, 0.2, "Анна", "слово", ("voice",)),
+                    item("r2", 1.0, 1.2, "Анна", "лисицын", ("overlap",)),
+                ],
+            }
+            jp, _, _ = DB.new_record(None, data, Path(temp))
+            with mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+                for brief in (False, True):
+                    result = core.review_items("demo", order="priority", brief=brief)
+                    self.assertEqual([(row["id"], row["priority"]) for row in result["items"]],
+                                     [("r2", "required"), ("r1", "wanted")])
+                with self.assertRaisesRegex(core.CoreError, "order"):
+                    core.review_items("demo", order="unknown")
+
+
 
 class SharedVocab(unittest.TestCase):
     def test_transcript_with_shared_vocab_never_feeds_group_profile(self):

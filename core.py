@@ -1151,8 +1151,10 @@ def build_review_pack(job_id, items=None, rebuild=False):
         import priority
 
         data = transcript.load(jp)
+        import vocab
+        context = vocab.priority_context(data)
         places = [place for place in data.get("review", []) if transcript.place_unresolved(place)]
-        places.sort(key=lambda place: priority.LEVELS.index(priority.assess(place)["level"]))
+        places.sort(key=lambda place: priority.LEVELS.index(priority.assess(place, context)["level"]))
         items = []
         for place in places:
             card = {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",
