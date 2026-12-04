@@ -395,11 +395,17 @@ class NeutralPriority(Base):
             vocab_path = Path(temp) / "rus-transcriber.vocab.json"
             vocab_path.write_text(json.dumps({"group": "demo", "terms": ["Лисицын"]}, ensure_ascii=False),
                                   encoding="utf-8")
+            legacy_path = Path(temp) / "legacy.json"
+            legacy_path.write_text(json.dumps({"terms": ["Лисицын"]}), encoding="utf-8")
             fallback = ["late", "r3", "r2", "r4", "term"]
-            cases = ((str(vocab_path), "demo", ["late", "term", "r3", "r2", "r4"]),
+            raised = ["late", "term", "r3", "r2", "r4"]
+            cases = ((str(vocab_path), "demo", raised),
                      (str(vocab_path), "different", fallback),
+                     (str(legacy_path), "demo", fallback),
+                     (str(legacy_path), None, raised),
                      (None, "demo", fallback),
-                     (str(Path(temp) / "missing.json"), "demo", fallback))
+                     (str(Path(temp) / "missing.json"), "demo", fallback),
+                     ("~rt_nonexistent_test_user/vocab.json", "demo", fallback))
             for ref, group, expected in cases:
                 data = self.result()
                 data["group"] = group

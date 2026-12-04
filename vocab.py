@@ -101,7 +101,11 @@ def inspect(path, source):
     if not isinstance(path, (str, Path)) or not str(path).strip():
         return {"path": None, "source": source, "status": "invalid",
                 "group": None, "reason": "invalid_path"}, None
-    p = Path(path).expanduser()
+    try:
+        p = Path(path).expanduser()
+    except RuntimeError:
+        return {"path": None, "source": source, "status": "invalid",
+                "group": None, "reason": "invalid_path"}, None
     try:
         p = p.resolve()
     except (OSError, RuntimeError):
