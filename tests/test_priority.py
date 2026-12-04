@@ -88,6 +88,14 @@ class Assess(unittest.TestCase):
         self.assertEqual(P.card_priority(item), {"label": "обязательно",
                                                 "reason": "При наложении голосов есть важное слово."})
 
+    def test_card_priority_names_short_gap_before_overlap(self):
+        """T333-4: короткий пропуск при одновременной речи называет пропуск, а не наложение."""
+        item = gap_place(1, 10.0, 1.2)
+        item["reasons"] = ["missed", "overlap"]
+        self.assertEqual(P.card_priority(item), {"label": "по желанию", "reason": "Возможный короткий пропуск."})
+        self.assertEqual(P.card_priority(overlap_place(2, 20.0)), {
+            "label": "по желанию", "reason": "При наложении голосов важное слово не выделено."})
+
     def test_card_priority_explains_filler_without_model_variants(self):
         item = {"id": "filler", "text": "угу", "reasons": ["conf"]}
         self.assertEqual(P.card_priority(item), {

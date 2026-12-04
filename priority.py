@@ -292,7 +292,7 @@ def card_priority(item, context=None):
     if level == "required" and kind not in {"tech", "long_gap"}:
         reason = ("Варианты важного слова различаются по корню." if signs["important_root"]
                   else "При наложении голосов есть важное слово.")
-    elif signs["overlap"] and level == "optional":
+    elif signs["overlap"] and level == "optional" and kind != "short_gap":
         reason = "При наложении голосов важное слово не выделено."
     elif level == "optional" and signs["filler"] and kind not in {"long_gap", "short_gap"}:
         reason = "В этом месте слышится короткое междометие или слово-паразит."
