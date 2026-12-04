@@ -750,6 +750,7 @@ def workflow_questions(request_id):
     import recordings
     import storage
     import transcript
+    import vocab
     import workflow
     store = recordings.open_store()
     try:
@@ -774,8 +775,9 @@ def workflow_questions(request_id):
             next_slot = max((slot["slot"] for slot in slots), default=0)
             candidates = ()
             if next_slot < budget:
+                context = vocab.priority_context(current["transcript"]["payload"])
                 candidates = sorted((item for item in items if item["id"] not in seen),
-                                    key=lambda item: priority.LEVELS.index(priority.assess(item)["level"]))
+                                    key=lambda item: priority.LEVELS.index(priority.assess(item, context)["level"]))
             for item in candidates:
                 if next_slot >= budget:
                     break
@@ -1153,8 +1155,10 @@ def build_review_pack(job_id, items=None, rebuild=False):
         import priority
 
         data = transcript.load(jp)
+        import vocab
+        context = vocab.priority_context(data)
         places = [place for place in data.get("review", []) if transcript.place_unresolved(place)]
-        places.sort(key=lambda place: priority.LEVELS.index(priority.assess(place)["level"]))
+        places.sort(key=lambda place: priority.LEVELS.index(priority.assess(place, context)["level"]))
         items = []
         for place in places:
             card = {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",

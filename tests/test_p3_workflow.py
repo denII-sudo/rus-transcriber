@@ -33,7 +33,7 @@ class WorkflowTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
 
-    def make_recording(self, count=1, review=None, segments=None, speaker_names=None):
+    def make_recording(self, count=1, review=None, segments=None, speaker_names=None, vocab_path=None):
         layout = recordings.document_layout(self.source, "")
         layout["root"].mkdir()
         root_id, paths = recordings.prepare_new_layout(self.store, layout["root"], layout["paths"])
@@ -42,6 +42,9 @@ class WorkflowTests(unittest.TestCase):
                 "quality": {}, "review": review or [], "review_done": False,
                 "segments": segments or [{"start": 0, "end": count, "speaker": "Спикер 1",
                                           "words": [{"w": "слово", "s": i, "e": i + 1} for i in range(count)]}]}
+        if vocab_path is not None:
+            data["group"] = "demo"
+            data["quality"]["vocab"] = str(vocab_path)
         if speaker_names:
             data["speaker_names"] = speaker_names
         recordings.commit_worker_result(
@@ -1177,11 +1180,13 @@ class WorkflowTests(unittest.TestCase):
 
         request = workflow.create(self.store, self.source, {"question_budget": 3})
         workflow.claim_start(self.store, request)
-        recording = self.make_recording(review=[
+        dictionary = self.root / "vocab.json"
+        dictionary.write_text(json.dumps({"group": "demo", "terms": ["Лисицын"]}), encoding="utf-8")
+        recording = self.make_recording(vocab_path=dictionary, review=[
             {"id": "r1", "status": "open", "text": "первое"},
             {"id": "r2", "status": "open", "text": "слово", "t": 0, "t1": 0, "t2": 1,
              "seg": 0, "w1": 0, "w2": 1},
-            {"id": "r3", "status": "resolved", "text": "третье"},
+            {"id": "r3", "status": "resolved", "text": "лисицын", "reasons": ["overlap"]},
             {"id": "r4", "status": "resolved", "text": "", "reasons": ["missed"], "t1": 10, "t2": 13},
         ])
         self.attach_recording(request, recording)
@@ -1212,7 +1217,7 @@ class WorkflowTests(unittest.TestCase):
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)):
             after = core.workflow_questions(request)
             self.assertEqual(core.workflow_questions(request), after)
-        self.assertEqual([q["id"] for q in after["questions"]], ["r2", "r4"])
+        self.assertEqual([q["id"] for q in after["questions"]], ["r2", "r3"])
         self.assertEqual(after["questions"][0], before["questions"][1])
         self.assertEqual(after["remaining"], 1)
         with mock.patch.object(paths, "STATE_DB", dbpath):
@@ -1220,7 +1225,7 @@ class WorkflowTests(unittest.TestCase):
         slots = self.store.db.execute(
             "SELECT slot, question_id FROM workflow_question_slots WHERE request_id=? ORDER BY slot",
             (request,)).fetchall()
-        self.assertEqual([tuple(row) for row in slots], [(1, "r1"), (2, "r2"), (3, "r4")])
+        self.assertEqual([tuple(row) for row in slots], [(1, "r1"), (2, "r2"), (3, "r3")])
 
     def test_one_start_through_worker_client_and_status(self):
         dbpath = self.root / "state.sqlite3"
