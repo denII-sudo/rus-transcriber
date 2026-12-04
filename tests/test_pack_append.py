@@ -397,10 +397,14 @@ class NeutralPriority(Base):
                                   encoding="utf-8")
             legacy_path = Path(temp) / "legacy.json"
             legacy_path.write_text(json.dumps({"terms": ["Лисицын"]}), encoding="utf-8")
+            broken_path = Path(temp) / "broken.json"
+            broken_path.write_text("{", encoding="utf-8")
             fallback = ["late", "r3", "r2", "r4", "term"]
             raised = ["late", "term", "r3", "r2", "r4"]
             cases = ((str(vocab_path), "demo", raised),
                      (str(vocab_path), "different", fallback),
+                     (str(vocab_path), None, raised),
+                     (str(broken_path), "demo", fallback),
                      (str(legacy_path), "demo", fallback),
                      (str(legacy_path), None, raised),
                      (None, "demo", fallback),
