@@ -71,7 +71,6 @@ _NUMBER_WORDS = re.compile(
     r"|(перв|втор|трет|четверт|пят|шест|седьм|восьм|девят|десят)"
     r"(ый|ой|ая|ое|ые|ого|ому|ым|ом|ую|ых|ыми|ий|ья|ье|ьи|ьего|ьему|ьим|ьем|ью|ьих))")
 _TOKEN = re.compile(r"\w+(?:-\w+)*")
-_SENTENCE_END = re.compile(r"[.!?…]")
 
 
 def _norm(word):
@@ -114,48 +113,86 @@ def _filler_text(tokens):
     return 0 < len(tokens) <= FILLER_MAX_WORDS and all(is_filler(raw) for raw, _ in tokens)
 
 
+# Сокращения с точкой, после которых предложение обычно продолжается («г. Москва», «ул. Ленина», «т. е.»).
+_ABBREVIATIONS = frozenset({
+    "г", "гг", "т", "е", "д", "др", "пр", "им", "ул", "пер", "просп", "обл", "пос", "кв", "см", "ср", "стр",
+    "рис", "напр", "тыс", "млн", "млрд", "руб", "коп", "проф", "акад", "доц", "св", "ст", "р", "ж", "н", "э",
+    "вв", "мин", "сек", "прим", "сокр"})
+_CLOSERS = "\"'»)]"
+
+
+def _closes_sentence(word, tail):
+    """Слово word с знаками tail после него заканчивает предложение: «!» или «?», либо одна точка не после
+    сокращения или инициала. Многоточие — пауза или оборванное слово, не граница."""
+    marks = tail.strip().rstrip(_CLOSERS).strip()
+    if not marks or "…" in marks or ".." in marks:
+        return False
+    if "!" in marks or "?" in marks:
+        return True
+    if marks != ".":
+        return False
+    norm = _norm(word)
+    return not (norm in _ABBREVIATIONS or (len(norm) == 1 and norm.isalpha()))
+
+
 def _sentence_starts(text, first):
-    """Для каждого слова строки: начинает ли оно предложение. first — для первого слова; остальные —
-    после «.», «!», «?» или «…» между ним и предыдущим словом."""
+    """Для каждого слова строки: начинает ли оно предложение. first — для первого слова; остальные — если
+    предыдущее слово закрывает предложение (`_closes_sentence`) и после знаков есть пробел: «3.5», «сло...во»
+    — одно место в слове, не граница."""
     if not isinstance(text, str):
         return []
     out, prev = [], None
     for m in _TOKEN.finditer(text):
-        out.append(first if prev is None else bool(_SENTENCE_END.search(text[prev:m.start()])))
-        prev = m.end()
+        if prev is None:
+            out.append(first)
+        else:
+            tail = text[prev.end():m.start()]
+            out.append(bool(tail) and tail[-1].isspace() and _closes_sentence(prev.group(0), tail))
+        prev = m
     return out
 
 
 def _ends_sentence(word):
-    return isinstance(word, str) and bool(_SENTENCE_END.search(word.rstrip().rstrip("\"'»)]")[-1:]))
+    """Слово стенограммы (с прилипшими знаками) закрывает предложение."""
+    if not isinstance(word, str):
+        return False
+    tokens = list(_TOKEN.finditer(word))
+    return bool(tokens) and _closes_sentence(tokens[-1].group(0), word[tokens[-1].end():])
 
 
 def sentence_start_places(segments, places):
     """ID мест, первое слово которых начинает предложение внутри реплики: предыдущее слово той же реплики
-    кончается на «.», «!», «?» или «…». Слово места — первое из word_ids, иначе по seg/w1, если время слова
-    совпадает с началом места. Место привязать нельзя — его нет в ответе."""
+    закрывает предложение (`_ends_sentence`). Первое слово места — из word_ids по порядку стенограммы
+    (не по порядку списка), иначе по seg/w1, если у места есть w1 и время слова совпадает с t1 (оба времени
+    заданы). Место привязать нельзя — его нет в ответе (оценка прежняя)."""
     segments = segments if isinstance(segments, list) else []
-    previous = {}
+    position, previous = {}, {}
+    n = 0
     for seg in segments:
         words = seg.get("words") if isinstance(seg, dict) else None
         for k, w in enumerate(words if isinstance(words, list) else []):
-            if isinstance(w, dict) and w.get("word_id") and k:
-                previous[w["word_id"]] = words[k - 1]
+            n += 1
+            if isinstance(w, dict) and isinstance(w.get("word_id"), str) and w["word_id"]:
+                position[w["word_id"]] = n
+                previous[w["word_id"]] = words[k - 1] if k else None
     out = set()
     for place in places if isinstance(places, list) else []:
         if not isinstance(place, dict) or not isinstance(place.get("id"), str):
             continue
         ids = place.get("word_ids")
+        prev = None
         if isinstance(ids, list) and ids:
-            prev = previous.get(ids[0]) if isinstance(ids[0], str) else None
+            found = [x for x in ids if isinstance(x, str) and x in position]
+            if found:
+                prev = previous[min(found, key=position.get)]
         else:
             seg, w1 = place.get("seg"), place.get("w1")
             words = (segments[seg].get("words") if isinstance(seg, int) and not isinstance(seg, bool)
                      and 0 <= seg < len(segments) and isinstance(segments[seg], dict) else None)
-            prev = None
             if (isinstance(words, list) and isinstance(w1, int) and not isinstance(w1, bool)
                     and 0 < w1 < len(words) and isinstance(words[w1], dict)
-                    and words[w1].get("s") == place.get("t1")):
+                    and _finite(words[w1].get("s")) and _finite(place.get("t1"))
+                    and words[w1]["s"] == place["t1"]):
                 prev = words[w1 - 1]
         if isinstance(prev, dict) and _ends_sentence(prev.get("w")):
             out.add(place["id"])
@@ -166,16 +203,18 @@ _TERM_CACHE = {}
 
 
 def _term_tokens_of(terms):
-    if terms not in _TERM_CACHE:
+    value = _TERM_CACHE.get(terms)            # одно чтение: параллельная очистка не роняет вызов
+    if value is None:
         out = set()
         for term in terms:
             for _, norm in _tokens(term):
                 if len(norm) >= 3:
                     out.add(norm)
+        value = frozenset(out)
         if len(_TERM_CACHE) >= 16:
             _TERM_CACHE.clear()
-        _TERM_CACHE[terms] = frozenset(out)
-    return _TERM_CACHE[terms]
+        _TERM_CACHE[terms] = value
+    return value
 
 
 def _term_tokens(context):
@@ -210,15 +249,16 @@ def _variants(item):
 
 
 def _root_pairs(text_tokens, variant_tokens):
-    """Слова вариантов без пары одного корня в тексте места -> [(слово варианта, ближайшее слово текста)].
-    Вариант содержит только слова со своим вариантом, поэтому слово текста без варианта расхождением не считается."""
+    """Слова вариантов без пары одного корня в тексте места -> [(номер слова варианта, номер ближайшего слова
+    текста или None)]. Вариант содержит только слова со своим вариантом, поэтому слово текста без варианта
+    расхождением не считается."""
     out = []
-    for raw, norm in variant_tokens:
+    for i, (raw, norm) in enumerate(variant_tokens):
         if is_filler(raw) and any(is_filler(t) for t, _ in text_tokens):
             continue
-        best = max(text_tokens, key=lambda tok: _common_prefix(norm, tok[1]), default=None)
-        if best is None or not same_root(norm, best[1]):
-            out.append(((raw, norm), best))
+        best = max(range(len(text_tokens)), key=lambda k: _common_prefix(norm, text_tokens[k][1]), default=None)
+        if best is None or not same_root(norm, text_tokens[best][1]):
+            out.append((i, best))
     return out
 
 
@@ -266,21 +306,23 @@ def assess(item, context=None):
         return [kind for i, (raw, norm) in enumerate(tokens)
                 if (kind := important_word(raw, norm, terms, sentence_start=starts[i]))]
 
+    variant_starts = [_sentence_starts(v, True) for v in _variants(item)]
     important_any = important_in(text_tokens, text_starts)
-    for v in _variants(item):
-        important_any += important_in(_tokens(v), _sentence_starts(v, True))
-    pairs = [p for tokens in variant_tokens for p in _root_pairs(text_tokens, tokens)] if text_tokens else []
-    root = bool(pairs)
+    for tokens, starts in zip(variant_tokens, variant_starts):
+        important_any += important_in(tokens, starts)
     important_root = []
-    for (raw, norm), best in pairs:
-        kind = important_word(raw, norm, terms, sentence_start=True)
-        if kind:
-            important_root.append(kind)
-        if best is not None:
-            index = text_tokens.index(best)
-            kind = important_word(best[0], best[1], terms, sentence_start=text_starts[index])
+    root = False
+    for tokens, starts in (zip(variant_tokens, variant_starts) if text_tokens else ()):
+        for i, best in _root_pairs(text_tokens, tokens):
+            root = True
+            # фактическое положение слова варианта: заглавная после первого слова предложения важна (T341-3)
+            kind = important_word(*tokens[i], terms, sentence_start=starts[i])
             if kind:
                 important_root.append(kind)
+            if best is not None:
+                kind = important_word(*text_tokens[best], terms, sentence_start=text_starts[best])
+                if kind:
+                    important_root.append(kind)
 
     all_texts = [text_tokens] + variant_tokens
     filler = bool(text_tokens) and all(_filler_text(t) for t in all_texts if t)
@@ -311,9 +353,11 @@ def assess(item, context=None):
         kind = "other"
 
     queue, pool = QUEUE_MAIN, "words"
-    # междометие без иного важного слова (filler: все слова места — междометия) не поднимается до «обязательно»
+    # междометие, важное только заглавной буквой, не поднимается до «обязательно»; термин словаря, число
+    # или отрицание поднимают и междометие (T341-4)
+    weak_filler = filler and set(important_any) | set(important_root) <= {"capital"}
     if tech or long_gap or contradiction or (
-            not filler and ((root and important_root) or (overlap and important_any))):
+            not weak_filler and ((root and important_root) or (overlap and important_any))):
         level = "required"
     elif overlap:
         level, queue, pool = "optional", QUEUE_OVERLAP, "other"
