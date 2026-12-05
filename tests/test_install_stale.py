@@ -33,9 +33,10 @@ class InstallStaleFilesTests(unittest.TestCase):
     def test_bom_sensitive_regression_in_a_console_with_code_page_65001(self):
         # Все сценарии установщика проверяются выше. Здесь повторяется только L: обновление в консоли 65001
         # и чтение файла списка с BOM. Установщик передаёт список файлом без BOM, не через конвейер.
-        command = ('chcp 65001 >nul & "%s" -NoProfile -ExecutionPolicy Bypass -File "%s" -Script "%s" '
-                   '-CodePageRegressionOnly'
-                   % (_shell(), ROOT / "tests" / "install_stale_harness.ps1", ROOT / "install.ps1"))
+        # Ежедневный прогон CI (RT_TESTS_EXTENDED=1) повторяет под 65001 все сценарии, как до сокращения.
+        only = "" if os.environ.get("RT_TESTS_EXTENDED") == "1" else " -CodePageRegressionOnly"
+        command = ('chcp 65001 >nul & "%s" -NoProfile -ExecutionPolicy Bypass -File "%s" -Script "%s"%s'
+                   % (_shell(), ROOT / "tests" / "install_stale_harness.ps1", ROOT / "install.ps1", only))
         result = subprocess.run('cmd /d /s /c "' + command + '"',  # одна строка: свои кавычки cmd
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=600)
