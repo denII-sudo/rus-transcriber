@@ -9,6 +9,8 @@
 Выбор — ядро ALWAYS и тесты «по теме» изменённых файлов:
   * изменённый или добавленный модуль тестов сам;
   * модули тестов, которые напрямую импортируют изменённый модуль (корня или вспомогательный из tests/);
+  * модули тестов, импортирующие фасад core, если изменена его часть (модуль, который core импортирует на верхнем
+    уровне: core_apply, core_screen, data_io…), — тесты зовут её функции через core;
   * модули тестов, в тексте которых названо имя изменённого файла (`rt.py`, `cards.html`, `install_stale_harness.ps1`);
   * при изменении документов (*.md) — модули, читающие документы (как шаг «только документы» в tests.yml).
 Полный набор, если изменён общий механизм (FULL_MODULES, установщик, запускатель тестов, помощник эталонов,
@@ -39,7 +41,12 @@ ALWAYS = (
 DOCS = ("test_text_hygiene", "test_user_texts", "test_agent_conspect_quote_marks", "test_screen_quote_marks",
         "test_long_parts", "test_repo_clean")
 # Общий механизм хранения, путей, настроек и сборки: правка — полный набор до слияния.
-FULL_MODULES = ("paths", "settings", "storage", "dbguard", "recordings", "jobslots", "buildinfo")
+FULL_MODULES = ("paths", "settings", "storage", "dbguard", "recordings", "jobslots", "buildinfo",
+                # резервы, восстановление и копия резерва (core_conflicts: backup_store, restore_from_backup)
+                "core_conflicts", "autobackup", "automirror")
+# Фасады: тесты зовут функции частей через них (core.backup_store живёт в core_conflicts). Правка модуля, который
+# фасад импортирует на верхнем уровне, выбирает и тесты, импортирующие фасад.
+FACADES = ("core",)
 # Файлы и папки, правка которых меняет сам способ проверки или установку: полный набор.
 FULL_FILES = ("install.ps1", "tests/run_parallel.py", "tests/select_tests.py")
 FULL_PREFIXES = (".github/", "tests/behavior/")
@@ -85,6 +92,23 @@ def imported_names(text):
     return names
 
 
+def top_level_imports(text):
+    """Имена, которые модуль импортирует на верхнем уровне (не внутри функций): его реэкспорт."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            body = ast.parse(text).body
+    except SyntaxError:
+        return None
+    names = set()
+    for node in body:
+        if isinstance(node, ast.Import):
+            names.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.split(".")[0])
+    return names
+
+
 def mentions(text, name):
     """Имя файла названо в тексте отдельным словом (`rt.py`, но не `start.py`)."""
     return re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", text) is not None
@@ -108,6 +132,12 @@ def select(root, files, *, durations=None):
             broken.append(m)
     chosen = {m: "ядро PR" for m in ALWAYS if m in sources}
     reasons, full = [], []
+    # None — фасад не разобрался: правка любого модуля корня выбирает его импортёров (осторожно, не пропуск).
+    reexports = {}
+    for facade in FACADES:
+        path = root / f"{facade}.py"
+        if path.is_file():
+            reexports[facade] = top_level_imports(path.read_text(encoding="utf-8", errors="replace"))
 
     def take(module, why):
         if module in sources and module not in chosen:
@@ -142,6 +172,13 @@ def select(root, files, *, durations=None):
             for m in every:
                 if imports[m] and stem in imports[m]:
                     take(m, f"импортирует {stem} ({path})")
+        # Часть фасада (core_apply, core_screen, data_io…): тесты зовут её функции через фасад.
+        if stem and not top:
+            for facade, parts in reexports.items():
+                if parts is None or stem in parts:
+                    for m in every:
+                        if imports[m] and facade in imports[m]:
+                            take(m, f"зовёт {stem} через {facade} ({path})")
         # Имя файла в тексте теста: запуск rt.py, чтение cards.html, гарнитура .ps1, данные tests/*.json.
         keys = {name}
         if top == "tests" and path.count("/") >= 2:

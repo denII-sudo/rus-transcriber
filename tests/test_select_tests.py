@@ -97,6 +97,23 @@ class SelectionTests(Synthetic):
         self.assertEqual(self.extra("tools/move_data.ps1"), {"test_tool"})
         self.assertEqual(self.extra("lab/README.md"), set(st.DOCS) - set(st.ALWAYS))
 
+    def test_part_of_the_core_facade_selects_the_tests_that_call_it_through_core(self):
+        # T342-2: тест зовёт core.backup_store, а функция живёт в части core; лениво импортированное core — не часть
+        self.write("core.py", "import core_part\nfrom core_screen import shown\n\n\ndef late():\n    import lazy_mod\n")
+        self.write("tests/test_via_core.py", "import core\n")
+        self.assertEqual(self.extra("core_part.py"), {"test_via_core"})
+        self.assertEqual(self.extra("core_screen.py"), {"test_via_core"})
+        self.assertEqual(self.extra("lazy_mod.py"), set())
+
+    def test_unparsable_facade_selects_its_importers_for_any_root_module(self):
+        self.write("core.py", "def (:\n")
+        self.write("tests/test_via_core.py", "import core\n")
+        self.assertEqual(self.extra("lonely.py"), {"test_via_core"})
+
+    def test_backup_and_restore_run_everything(self):
+        for path in ("core_conflicts.py", "autobackup.py", "automirror.py"):
+            self.assertTrue(self.pick(path)[1], path)
+
     def test_unknown_or_empty_change_list_runs_everything(self):
         every = set(st.test_modules(self.root / "tests"))
         for files in (None, []):
@@ -141,8 +158,31 @@ class RealSuiteTests(unittest.TestCase):
         self.assertEqual(sorted(line.split("unittest -v", 1)[1].split()), sorted(st.DOCS))
 
     def test_full_modules_are_program_modules(self):
-        for name in st.FULL_MODULES:
+        for name in st.FULL_MODULES + st.FACADES:
             self.assertTrue((REAL_ROOT / f"{name}.py").exists(), name)
+
+    def test_backup_damaged_runs_for_every_part_of_core(self):
+        # T342-2 на настоящем наборе: test_backup_damaged зовёт резервы через core
+        parts = st.top_level_imports((REAL_ROOT / "core.py").read_text(encoding="utf-8"))
+        self.assertIn("core_conflicts", parts)
+        for part in sorted(parts - set(st.FULL_MODULES)):
+            if (REAL_ROOT / f"{part}.py").exists():
+                modules, full, _ = st.select(REAL_ROOT, [f"{part}.py"])
+                self.assertTrue(full or "test_backup_damaged" in modules, part)
+        self.assertTrue(st.select(REAL_ROOT, ["core_conflicts.py"])[1])
+
+    def test_daily_gate_counts_exactly_the_two_control_steps_of_job_tests(self):
+        # T342-1: daily-gate засчитывает контроль по двум шагам «Run unit tests (control …)» задания tests;
+        # переименование шага или задания без правки запроса сделало бы пропуск невозможным или ложным
+        workflow = (REAL_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        prefix = "Run unit tests (control "
+        steps = [line.split("name:", 1)[1].strip() for line in workflow.splitlines()
+                 if line.strip().startswith("- name: " + prefix)]
+        self.assertEqual(len(steps), 2, steps)
+        self.assertIn('startswith("' + prefix + '")', workflow)
+        self.assertIn('select(.name == "tests")', workflow)
+        self.assertIn('[ "$done_steps" = "2" ]', workflow)
+        self.assertIn("\n  tests:\n    name: tests\n", workflow)
 
 
 if __name__ == "__main__":

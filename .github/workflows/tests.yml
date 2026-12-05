@@ -11,7 +11,7 @@ on:
   # dependency between modules shows as "green in parallel, red in sequence"), then again in parallel groups in a
   # shuffled order, with the extended installer checks (RT_TESTS_EXTENDED=1). A merge by automerge.yml (GITHUB_TOKEN)
   # starts no push run, so for such merges the daily schedule is the control. The schedule skips the run when the
-  # head of main already had a completed control run (no new commits since): job daily-gate. The control also fills
+  # head of main already passed a green full control (no new commits since): job daily-gate. The control also fills
   # the dependency cache that every PR can read. automerge.yml ignores these runs: it queues only pull_request ones.
   push:
     branches: [main]
@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       skip_if_checked:
-        description: Skip like the schedule when this commit already had a completed control run
+        description: Skip like the schedule when this commit already passed a green full control
         type: boolean
         default: false
 
@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   # Только расписание (и ручной запуск с skip_if_checked): пропустить контроль, если голова ветки уже прошла
-  # завершённый (success или failure) контрольный прогон — коммитов с тех пор не было. Сбой запроса — не пропуск.
+  # зелёный полный контроль (оба шага тестов) — коммитов с тех пор не было. Сбой запроса — не пропуск.
   # В PR задание пропускается и обязательную проверку tests не задерживает.
   daily-gate:
     name: daily-gate
@@ -53,24 +53,35 @@ jobs:
           SHA: ${{ github.sha }}
           BRANCH: ${{ github.ref_name }}
           RUN_ID: ${{ github.run_id }}
+        # Контролем считается только запуск этой головы, в последней попытке которого ОБА шага «Run unit tests
+        # (control …)» задания tests завершились success. Не считаются: пропущенный (tests skipped), упавший до тестов
+        # (установка, сеть), с красным шагом тестов — такой контроль повторяется каждый день, пока голова не станет
+        # зелёной. Имена шагов сверяет tests/test_select_tests.py.
         run: |
           set -u
-          if prior="$(gh api "repos/${REPOSITORY}/actions/workflows/tests.yml/runs?head_sha=${SHA}&branch=${BRANCH}&per_page=100" \
-                --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and .event != \"pull_request\" and
-                       (.conclusion == \"success\" or .conclusion == \"failure\"))] | sort_by(.created_at) | first | .html_url // \"\"")"; then
-            :
+          api="repos/${REPOSITORY}/actions"
+          prior=""
+          if ids="$(gh api "${api}/workflows/tests.yml/runs?head_sha=${SHA}&branch=${BRANCH}&status=completed&per_page=100" \
+                --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and .event != \"pull_request\")] | sort_by(.created_at) | .[].id")"; then
+            for id in $ids; do
+              done_steps="$(gh api "${api}/runs/${id}/jobs" --jq '[.jobs[] | select(.name == "tests") | .steps[]
+                  | select((.name | startswith("Run unit tests (control ")) and .conclusion == "success")] | length')" || continue
+              if [ "$done_steps" = "2" ]; then
+                prior="https://github.com/${REPOSITORY}/actions/runs/${id}"
+                break
+              fi
+            done
           else
             echo "::warning::Could not list earlier Tests runs: the control runs."
-            prior=""
           fi
           if [ -n "$prior" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "Daily control SKIPPED: ${BRANCH} head ${SHA} had no new commits since the control run ${prior}"
-            printf '### Ежедневный контроль пропущен\n\nНовых коммитов нет: голова `%s` (`%s`) уже прошла контроль %s.\n' \
+            echo "Daily control SKIPPED: ${BRANCH} head ${SHA} already passed the full control ${prior}"
+            printf '### Ежедневный контроль пропущен\n\nНовых коммитов нет: голова `%s` (`%s`) уже прошла зелёный контроль %s.\n' \
               "$BRANCH" "$SHA" "$prior" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "Daily control runs: ${BRANCH} head ${SHA} has no completed control run yet."
+            echo "Daily control runs: ${BRANCH} head ${SHA} has no green full control run yet."
           fi
 
   tests:
@@ -206,18 +217,26 @@ jobs:
         if: steps.scope.outputs.scope == 'pr'
         shell: pwsh
         run: |
+          # Выбор только скриптом базового коммита. Нет его в базе (первое внедрение), сбой git ls-tree или чтения -
+          # полный набор (пустой modules), а не скрипт из PR: PR не может сузить собственную выборку.
           $out = Join-Path $env:RUNNER_TEMP "pr-test-modules.txt"
-          $script = "tests/select_tests.py"
-          $inBase = git ls-tree --name-only "HEAD^1" -- $script
-          if ($LASTEXITCODE -eq 0 -and $inBase) {
-            $script = Join-Path $env:RUNNER_TEMP "base-select-tests.py"
-            python -B -c "import subprocess, sys; open(sys.argv[2], 'wb').write(subprocess.run(['git', 'show', sys.argv[1]], check=True, capture_output=True).stdout)" "HEAD^1:tests/select_tests.py" $script
-            if ($LASTEXITCODE -ne 0) { $script = "tests/select_tests.py" }
-          }
-          python -B $script --root . --base "HEAD^1" --head HEAD --out $out
+          $script = Join-Path $env:RUNNER_TEMP "base-select-tests.py"
+          $inBase = git ls-tree --name-only "HEAD^1" -- "tests/select_tests.py"
           if ($LASTEXITCODE -ne 0) {
-            Write-Output "::warning::Test selection failed: the full suite runs."
-            Remove-Item $out -ErrorAction SilentlyContinue
+            Write-Output "::warning::Could not list the base commit (HEAD^1): the full suite runs."
+          } elseif (-not $inBase) {
+            Write-Output "::notice::tests/select_tests.py is not in the base commit (HEAD^1): the full suite runs."
+          } else {
+            python -B -c "import subprocess, sys; open(sys.argv[2], 'wb').write(subprocess.run(['git', 'show', sys.argv[1]], check=True, capture_output=True).stdout)" "HEAD^1:tests/select_tests.py" $script
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::warning::Could not read tests/select_tests.py from the base commit (HEAD^1): the full suite runs."
+            } else {
+              python -B $script --root . --base "HEAD^1" --head HEAD --out $out
+              if ($LASTEXITCODE -ne 0) {
+                Write-Output "::warning::Test selection failed: the full suite runs."
+                Remove-Item $out -ErrorAction SilentlyContinue
+              }
+            }
           }
           "modules=$(if (Test-Path $out) { $out } else { '' })" >> $env:GITHUB_OUTPUT
           exit 0
