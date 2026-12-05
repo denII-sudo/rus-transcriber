@@ -1,10 +1,11 @@
-"""automerge.yml: сливается только голова, принятая шлюзом, или её штатное обновление от main.
+"""automerge.yml: сливается только голова, принятая шлюзом для этого PR, или её штатное обновление от main.
 
-Зачем: шлюз владельца (ops tools/pr-ready.sh) ставит на принятую голову статус pr-gate/accepted; задание
-automerge.yml сливает PR напрямую с привязкой к голове и только если голова принята (docs/ci-automerge.md,
-«Сверка принятой головы»). Любой сбой сверки — не сливать. Тест вынимает функции шага из automerge.yml
-(до строки «--- main part ---») и запускает их в bash с поддельным gh: GitHub не вызывается, данные синтетические.
-Фильтры --jq поддельный gh не исполняет — он отдаёт уже отфильтрованный ответ; проверяется логика оболочки.
+Зачем: шлюз владельца (ops tools/pr-ready.sh N) ставит на принятую голову статус pr-gate/accepted/pr-N; задание
+automerge.yml сливает PR напрямую с привязкой к голове и только если голова принята для этого PR
+(docs/ci-automerge.md, «Сверка принятой головы»), а автослияние GitHub выключает. Отрицательная или нечитаемая
+метка — не сливать. Тест вынимает скрипт шага из automerge.yml (функции — до строки «--- main part ---») и
+запускает в bash с поддельным gh: GitHub не вызывается, данные синтетические. Фильтры --jq поддельный gh не
+исполняет — он отдаёт уже отфильтрованный ответ (по контексту метки в фильтре); проверяется логика оболочки.
 """
 import os
 import shutil
@@ -25,6 +26,7 @@ U2 = "c" * 40         # обновление U1 от main
 M = "d" * 40          # коммит main
 X = "e" * 40          # коммит чужой ветки, не из main
 Y = "f" * 40          # коммит в ветку после принятия
+OK = "success " + OWNER
 
 
 def find_bash():
@@ -46,23 +48,22 @@ def find_bash():
 BASH = find_bash()
 
 
-def step_functions():
-    """Текст скрипта шага до основной части, без отступа YAML."""
+def step_script(full=False):
+    """Скрипт шага без отступа YAML: функции до строки MARKER или (full) весь."""
     lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
     start = next(i for i, line in enumerate(lines) if line.strip() == STEP)
     run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
     indent = len(lines[run + 1]) - len(lines[run + 1].lstrip())
     body = []
     for line in lines[run + 1:]:
-        if line.strip() == "":
-            body.append("")
-            continue
-        if len(line) - len(line.lstrip()) < indent:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
             break
-        if line.strip().startswith(MARKER):
+        if line.strip().startswith(MARKER) and not full:
             return "\n".join(body)
         body.append(line[indent:])
-    raise AssertionError("в шаге automerge.yml нет строки " + MARKER)
+    if not full:
+        raise AssertionError("в шаге automerge.yml нет строки " + MARKER)
+    return "\n".join(body)
 
 
 def sq(text):
@@ -75,8 +76,16 @@ def commit(sha, author, parent1, parent2, committer="web-flow", verified="true",
                                                                          parent1, parent2))))
 
 
-def mark(sha, answer):
-    return ("api repos/o/r/commits/%s/statuses" % sha, "echo %s" % sq(answer))
+def plain(sha):
+    """Обычный коммит (не обновление от main)."""
+    return commit(sha, OWNER, M, "-", committer=OWNER, verified="false", parents="1")
+
+
+def mark(sha, answer, pr=7):
+    """Метка шлюза PR pr на коммите sha (контекст pr-gate/accepted/pr-N в фильтре); None — ошибка API.
+    Метки, которой нет в ответах, на коммите нет (ответ «none -»)."""
+    command = "return 1" if answer is None else "echo %s" % sq(answer)
+    return (("api repos/o/r/commits/%s/statuses" % sha, 'pr-gate/accepted/pr-%d"' % pr), command)
 
 
 def compare_to_main(sha, status):
@@ -90,14 +99,16 @@ class HeadCheck(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
 
-    def run_bash(self, answers, body, sweep=""):
-        """answers — пары (начало строки аргументов gh, команда bash); первое совпадение отвечает."""
-        cases = "\n".join("    %s*) %s ;;" % (sq(prefix), command) for prefix, command in answers)
+    def run_bash(self, answers, body, sweep="", full=False):
+        """answers — пары (начало строки аргументов gh или кортеж её кусков по порядку, команда bash);
+        первое совпадение отвечает."""
+        cases = "\n".join("    %s*) %s ;;" % ("*".join(sq(x) for x in (p if isinstance(p, tuple) else (p,))), c)
+                          for p, c in answers)
         script = "\n".join([
             "set -eo pipefail",
             "REPOSITORY=o/r CODE_OWNER=%s GH_TOKEN=t SWEEP=%s UPDATE_TOKEN=''" % (OWNER, sq(sweep)),
+            "TESTED_SHA='' READY_PR=''",
             "MAX_ROUNDS=5 WATCH_MINUTES=60 RETRY_SECONDS=300",
-            step_functions(),
             # паузы не ждём; зациклившееся наблюдение обрывается с кодом 3
             "SLEEPS=0",
             "sleep() { SLEEPS=$((SLEEPS + 1)); [ \"$SLEEPS\" -lt 100 ] || { echo 'endless loop' >&2; exit 3; }; }",
@@ -105,74 +116,88 @@ class HeadCheck(unittest.TestCase):
             "  printf '%s\\n' \"$*\" >> gh.log",
             "  case \"$*\" in",
             cases,
+            "    'api repos/o/r/commits/'*'/statuses?per_page=100 '*) echo 'none -' ;;",
             "    *) echo \"unexpected gh $*\" >&2; return 1 ;;",
             "  esac",
             "}",
             "touch gh.log",
             body,
+            step_script(full) if full else "",
         ]) + "\n"
+        if not full:
+            script = script.replace("touch gh.log\n", step_script() + "\ntouch gh.log\n", 1)
         (self.tmp / "case.sh").write_text(script, encoding="utf-8", newline="\n")
         result = subprocess.run([BASH, "case.sh"], cwd=self.tmp, capture_output=True, text=True,
                                 encoding="utf-8", timeout=60)
         log = (self.tmp / "gh.log").read_text(encoding="utf-8") if (self.tmp / "gh.log").exists() else ""
         return result, log
 
-    def accepted(self, answers, sha):
-        result, _ = self.run_bash(answers, "if head_accepted %s; then echo ACCEPTED; else echo REJECTED; fi" % sha)
+    def accepted(self, answers, sha, pr=7):
+        result, _ = self.run_bash(answers, "if head_accepted %d %s; then echo ACCEPTED; else echo REJECTED; fi"
+                                  % (pr, sha))
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip().splitlines()[-1] == "ACCEPTED"
 
     # --- head_accepted ---
 
     def test_marked_head_is_accepted(self):
-        self.assertTrue(self.accepted([mark(H, "success " + OWNER)], H))
+        self.assertTrue(self.accepted([mark(H, OK)], H))
+
+    def test_mark_of_another_pr_does_not_accept(self):
+        # T343-3: метка принадлежит паре «PR — голова»; та же голова в PR 7 не принята.
+        answers = [mark(H, OK, pr=8), plain(H)]
+        self.assertTrue(self.accepted(answers, H, pr=8))
+        self.assertFalse(self.accepted(answers, H, pr=7))
 
     def test_update_of_marked_head_is_accepted(self):
-        answers = [mark(H, "success " + OWNER), mark(U1, "none -"), mark(U2, "none -"),
-                   commit(U1, BOT, H, M), commit(U2, OWNER, U1, M), compare_to_main(M, "ahead")]
+        answers = [mark(H, OK), commit(U1, BOT, H, M), commit(U2, OWNER, U1, M), compare_to_main(M, "ahead")]
         self.assertTrue(self.accepted(answers, U1))
         self.assertTrue(self.accepted(answers, U2))
 
     def test_update_identical_to_main_is_accepted(self):
-        answers = [mark(H, "success " + OWNER), mark(U1, "none -"), commit(U1, OWNER, H, M),
-                   compare_to_main(M, "identical")]
+        answers = [mark(H, OK), commit(U1, OWNER, H, M), compare_to_main(M, "identical")]
         self.assertTrue(self.accepted(answers, U1))
 
+    def test_negative_or_unreadable_mark_on_update_stops_the_chain(self):
+        # T343-4: failure или ошибка чтения на самом обновлении — отказ, а не старая метка родителя.
+        base = [mark(H, OK), commit(U1, OWNER, H, M), compare_to_main(M, "ahead")]
+        for answer in ("failure " + OWNER, "error " + OWNER, "pending " + OWNER, "success " + BOT, None):
+            with self.subTest(answer=answer):
+                self.assertFalse(self.accepted([mark(U1, answer)] + base, U1))
+
+    def test_revoked_mark_on_marked_head_rejects_its_updates(self):
+        answers = [mark(H, "failure " + OWNER), commit(U1, OWNER, H, M), compare_to_main(M, "ahead")]
+        self.assertFalse(self.accepted(answers, U1))
+
     def test_unmarked_commit_after_acceptance_is_rejected(self):
-        answers = [mark(Y, "none -"), commit(Y, OWNER, H, "-", committer=OWNER, verified="false", parents="1")]
-        self.assertFalse(self.accepted(answers, Y))
+        self.assertFalse(self.accepted([plain(Y)], Y))
 
     def test_branch_merged_in_not_from_main_is_rejected(self):
         # Слияние чужой ветки через API merges токеном владельца: тот же вид, но второй родитель не из main.
-        answers = [mark(H, "success " + OWNER), mark(Y, "none -"), commit(Y, OWNER, H, X),
-                   compare_to_main(X, "diverged")]
+        answers = [mark(H, OK), commit(Y, OWNER, H, X), compare_to_main(X, "diverged")]
         self.assertFalse(self.accepted(answers, Y))
 
     def test_compare_error_is_rejected(self):
-        answers = [mark(H, "success " + OWNER), mark(Y, "none -"), commit(Y, OWNER, H, M),
-                   ("api repos/o/r/compare/", "return 1")]
+        answers = [mark(H, OK), commit(Y, OWNER, H, M), ("api repos/o/r/compare/", "return 1")]
         self.assertFalse(self.accepted(answers, Y))
 
-    def test_mark_by_actions_token_is_rejected(self):
-        self.assertFalse(self.accepted([mark(H, "success " + BOT), commit(H, OWNER, M, "-", committer=OWNER,
-                                                                         parents="1")], H))
-
-    def test_latest_mark_not_success_is_rejected(self):
-        self.assertFalse(self.accepted([mark(H, "failure " + OWNER), commit(H, OWNER, M, "-", committer=OWNER,
-                                                                           parents="1")], H))
+    def test_mark_by_actions_token_or_not_success_is_rejected(self):
+        for answer in ("success " + BOT, "failure " + OWNER):
+            with self.subTest(answer=answer):
+                self.assertFalse(self.accepted([mark(H, answer), plain(H)], H))
 
     def test_api_errors_are_rejected(self):
         self.assertFalse(self.accepted([("api repos/o/r/commits/", "return 1")], H))
 
     def test_update_by_someone_else_or_unsigned_is_rejected(self):
-        base = [mark(H, "success " + OWNER), mark(U1, "none -"), compare_to_main(M, "ahead")]
+        base = [mark(H, OK), compare_to_main(M, "ahead")]
         self.assertFalse(self.accepted(base + [commit(U1, "eve", H, M)], U1))
         self.assertFalse(self.accepted(base + [commit(U1, OWNER, H, M, verified="false")], U1))
         self.assertFalse(self.accepted(base + [commit(U1, OWNER, H, M, committer=OWNER)], U1))
 
     def test_chain_longer_than_ten_updates_is_rejected(self):
         shas = ["%040x" % (i + 1) for i in range(13)]
-        answers = [mark(shas[0], "success " + OWNER)] + [mark(s, "none -") for s in shas[1:]]
+        answers = [mark(shas[0], OK)]
         answers += [commit(shas[i], OWNER, shas[i - 1], M) for i in range(1, 13)] + [compare_to_main(M, "ahead")]
         self.assertTrue(self.accepted(answers, shas[10]))
         self.assertFalse(self.accepted(answers, shas[12]))
@@ -188,7 +213,7 @@ class HeadCheck(unittest.TestCase):
 
     # --- handle_pr / merge_pr / disable_auto ---
 
-    def pr_answers(self, head, auto="false", merge="return 0"):
+    def pr_answers(self, auto="false", merge="return 0"):
         return [
             ("pr view 7 --repo o/r --json state ", "cat state"),
             ("pr view 7 --repo o/r --json isDraft ", "echo false"),
@@ -201,54 +226,74 @@ class HeadCheck(unittest.TestCase):
             ("api repos/o/r/compare/main...", "echo 0"),
         ]
 
+    def handle(self, answers, head, sweep=""):
+        return self.run_bash(answers, "echo OPEN > state; echo %s > head\nhandle_pr 7 %s" % (head, head), sweep=sweep)
+
     def test_accepted_head_is_merged_directly_with_head_binding(self):
-        answers = [mark(H, "success " + OWNER)] + self.pr_answers(H, merge="echo MERGED > state")
-        result, log = self.run_bash(answers, "echo OPEN > state; echo %s > head\nhandle_pr 7 %s" % (H, H))
+        result, log = self.handle([mark(H, OK)] + self.pr_answers(merge="echo MERGED > state"), H)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pr merge 7 --repo o/r --squash --match-head-commit " + H, log)
         self.assertNotIn("--auto", log)
         self.assertNotIn("--admin", log)
 
+    def test_auto_merge_is_turned_off_also_on_accepted_head(self):
+        # T343-2: сливает только задание; включённое автослияние выключается и на принятой голове.
+        result, log = self.handle([mark(H, OK)] + self.pr_answers(auto="true", merge="echo MERGED > state"), H)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pr merge 7 --repo o/r --disable-auto", log)
+        self.assertLess(log.index("--disable-auto"), log.index("--squash"))
+
     def test_unaccepted_head_is_not_merged_and_auto_merge_is_turned_off(self):
-        answers = [mark(Y, "none -"), commit(Y, OWNER, H, "-", committer=OWNER, verified="false", parents="1")]
-        answers += self.pr_answers(Y, auto="true")
+        answers = [plain(Y)] + self.pr_answers(auto="true")
         for sweep in ("", "1"):
             with self.subTest(sweep=sweep):
                 (self.tmp / "gh.log").unlink(missing_ok=True)
-                result, log = self.run_bash(answers, "echo OPEN > state; echo %s > head\nhandle_pr 7 %s" % (Y, Y),
-                                            sweep=sweep)
+                result, log = self.handle(answers, Y, sweep=sweep)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("--squash", log)
                 self.assertIn("pr merge 7 --repo o/r --disable-auto", log)
                 self.assertIn("not merged", result.stdout)
 
     def test_auto_merge_off_is_left_alone(self):
-        answers = [mark(Y, "none -"), commit(Y, OWNER, H, "-", committer=OWNER, verified="false", parents="1")]
-        answers += self.pr_answers(Y, auto="false")
-        result, log = self.run_bash(answers, "echo OPEN > state; echo %s > head\nhandle_pr 7 %s" % (Y, Y))
+        result, log = self.handle([plain(Y)] + self.pr_answers(auto="false"), Y)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("--disable-auto", log)
         self.assertNotIn("--squash", log)
 
-    def test_new_unaccepted_head_while_watching_turns_off_auto_merge(self):
-        # GitHub ещё не сливает (merge отказ), в ветку приходит Y: наблюдение снимает автослияние и выходит.
-        answers = [mark(H, "success " + OWNER), mark(Y, "none -"),
-                   commit(Y, OWNER, H, "-", committer=OWNER, verified="false", parents="1")]
-        answers += self.pr_answers(H, auto="true", merge="echo %s > head; return 1" % Y)
-        result, log = self.run_bash(answers, "echo OPEN > state; echo %s > head\nhandle_pr 7 %s" % (H, H))
+    def test_scheduled_pass_turns_off_auto_merge_on_head_without_green_tests(self):
+        # T343-2: проход по расписанию выключает автослияние и у PR, чьи Tests ещё не прошли.
+        answers = self.pr_answers(auto="true") + [
+            ("pr list --repo o/r --state open", "echo '7 %s'" % Y),
+            ("run list --repo o/r --workflow tests.yml --commit %s" % Y, "echo in_progress"),
+        ]
+        result, log = self.run_bash(answers, "", sweep="1", full=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pr merge 7 --repo o/r --disable-auto", log)
+        self.assertNotIn("--squash", log)
+
+    def test_new_head_while_watching_turns_off_auto_merge(self):
+        # GitHub ещё не сливает (отказ), в ветку приходит Y: наблюдение выключает автослияние и выходит.
+        answers = [mark(H, OK), plain(Y)]
+        answers += self.pr_answers(auto="true", merge="echo %s > head; return 1" % Y)
+        result, log = self.handle(answers, H)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(log.count("--squash"), 1)
-        self.assertIn("--disable-auto", log)
+        self.assertGreaterEqual(log.count("--disable-auto"), 2)
         self.assertIn("new commit " + Y, result.stdout)
 
-    def test_merge_pr_refuses_head_other_than_accepted(self):
-        answers = self.pr_answers(Y)
-        result, log = self.run_bash(answers, "echo %s > head\nACCEPTED_HEAD=%s\nrc=0; merge_pr 7 %s || rc=$?\necho rc=$rc"
-                                    % (Y, H, Y))
-        self.assertIn("rc=1", result.stdout, result.stderr)
+    def test_revoked_mark_before_merge_stops_it(self):
+        # T343-4: метку отозвали (failure) после первой сверки — перед слиянием она читается снова.
+        flip = ('n=$(( $(cat mc 2>/dev/null || echo 0) + 1 )); echo $n > mc; '
+                '[ $n -le 1 ] && echo %s || echo %s' % (sq(OK), sq("failure " + OWNER)))
+        answers = [(mark(H, OK)[0], flip)] + self.pr_answers()
+        result, log = self.handle(answers, H)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("--squash", log)
-        result, log = self.run_bash(answers, "echo %s > head\nACCEPTED_HEAD=''\nrc=0; merge_pr 7 %s || rc=$?\necho rc=$rc"
-                                    % (Y, Y))
+        self.assertIn("no longer accepted", result.stdout)
+
+    def test_merge_pr_refuses_unaccepted_head(self):
+        result, log = self.run_bash([plain(Y)] + self.pr_answers(),
+                                    "echo %s > head\nrc=0; merge_pr 7 %s || rc=$?\necho rc=$rc" % (Y, Y))
         self.assertIn("rc=1", result.stdout, result.stderr)
         self.assertNotIn("--squash", log)
 
