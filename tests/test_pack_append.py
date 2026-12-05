@@ -446,6 +446,35 @@ class NeutralPriority(Base):
                 core.build_review_pack("demo")
                 self.assertEqual(ids(jp), ["r2", "late", "term"])
 
+    def test_contradiction_card_goes_first_with_its_reason(self):
+        """O51-1: место из propose_contradiction — «обязательно» с причиной расхождения, первым уровнем."""
+        data = self.result()
+        words = [w for seg in data["segments"] for w in seg["words"] if w.get("word_id")][:1]
+        place_id, _new = six.transcript.propose_contradiction(data, words, {"text": "иначе", "by": "model",
+                                                                            "via": "apply_review"})
+        with files(data, qs=[]) as (jp, _md, _version), \
+                mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+            core.build_review_pack("demo", rebuild=True)
+            cards = review_pack.manifest(jp)["items"]
+            levels = [card["priority"]["label"] for card in cards]
+            self.assertEqual(levels, sorted(levels, key=["обязательно", "желательно", "по желанию"].index))
+            card = next(card for card in cards if card["id"] == place_id)
+            self.assertEqual(card["priority"], {"label": "обязательно",
+                                                "reason": "Предложение расходится с вашим решением."})
+            listed = six.transcript.review_list(jp, brief=True, order="priority")["items"]
+            self.assertIn((place_id, "required"), [(row["id"], row["priority"]) for row in listed])
+
+    def test_same_level_keeps_source_order_against_time_and_id(self):
+        """T331-3: внутри уровня — порядок списка мест, а не время или ID."""
+        data = self.result()
+        extra = [{"id": f"x{n}", "status": "open", "t": t, "t1": t, "t2": t + 0.2, "w1": 1, "speaker": "Анна",
+                  "reasons": ["conf"], "text": "слово"} for n, t in ((3, 0.5), (1, 5.0), (2, 2.0))]
+        data["review"].extend(extra)
+        with files(data, qs=[]) as (jp, _md, _version), \
+                mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+            core.build_review_pack("demo", rebuild=True)
+            self.assertEqual([i for i in ids(jp) if i.startswith("x")], ["x3", "x1", "x2"])
+
     def test_overlapping_answers_have_same_outcomes_in_both_card_orders(self):
         data = self.result(r2_word="срок")
         early = data["review"][1]

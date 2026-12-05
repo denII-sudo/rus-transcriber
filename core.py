@@ -761,6 +761,9 @@ def workflow_questions(request_id):
         current = store.get_current(request["recording_id"])
         items = [item for item in (current["review"]["payload"].get("review") or [])
                  if transcript.place_unresolved(item) and isinstance(item.get("id"), str)]
+        # словарь читается с диска до транзакции базы (T336-4); места — из той же пары, что items
+        document = recordings.transcript_document(current["transcript"]["payload"])
+        context = vocab.priority_context({**document, "review": current["review"]["payload"].get("review") or []})
         with store._transaction():
             store.current_identity()
             head = recordings.recording_head(store, request["recording_id"])
@@ -775,8 +778,6 @@ def workflow_questions(request_id):
             next_slot = max((slot["slot"] for slot in slots), default=0)
             candidates = ()
             if next_slot < budget:
-                document = recordings.transcript_document(current["transcript"]["payload"])
-                context = vocab.priority_context(document)
                 candidates = sorted((item for item in items if item["id"] not in seen),
                                     key=lambda item: priority.LEVELS.index(priority.assess(item, context)["level"]))
             for item in candidates:

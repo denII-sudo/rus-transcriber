@@ -232,19 +232,21 @@ def _transcript_binding(data):
 
 
 def priority_context(data):
-    """Термины и имена из словаря записи для оценки приоритета сомнений."""
+    """Контекст оценки приоритета сомнений (`priority.assess`): термины и имена из словаря записи и места,
+    которые начинают предложение внутри реплики. Нечего передать — None."""
+    import priority
     try:
         binding, dictionary = _transcript_binding(data)
     except ValueError:
         return None
-    if not dictionary or binding["conflict"]:
-        return None
-    if binding["embedded_group"] and not binding["vocab_group"]:
-        return None
-    terms = dictionary.get("terms", []) + [
-        person["name"] for person in dictionary.get("participants", []) if person.get("name")
-    ]
-    return {"terms": terms} if terms else None
+    terms = []
+    if dictionary and not binding["conflict"] and not (binding["embedded_group"] and not binding["vocab_group"]):
+        terms = dictionary.get("terms", []) + [
+            person["name"] for person in dictionary.get("participants", []) if person.get("name")
+        ]
+    after = priority.sentence_start_places(data.get("segments"), data.get("review"))
+    context = {**({"terms": terms} if terms else {}), **({"after_sentence": after} if after else {})}
+    return context or None
 
 
 def related_candidates(audio_path=None, transcript_path=None, quality_path=None):

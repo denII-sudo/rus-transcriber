@@ -102,6 +102,60 @@ class Assess(unittest.TestCase):
             "label": "по желанию", "reason": "В этом месте слышится короткое междометие или слово-паразит.",
         })
 
+    def test_contradiction_is_required_with_its_own_reason(self):
+        """O51-1: предложение модели или агента расходится с решением человека — «обязательно» при любых признаках."""
+        record = {"words": ["w1"], "proposals": [{"text": "иначе", "by": "model"}]}
+        for name, base in (("only", {"id": "c", "text": "встреча переносится", "reasons": ["contradiction"]}),
+                           ("with conf", {**conf_place(1, 1.0, text="угу"), "reasons": ["conf", "contradiction"]}),
+                           ("with overlap", {**overlap_place(2, 2.0), "reasons": ["overlap", "contradiction"]})):
+            with self.subTest(name):
+                self.assertNotEqual(P.assess(base)["level"], "required")
+                item = {**base, "contradiction": record}
+                self.assertEqual(P.assess(item)["level"], "required")
+                self.assertEqual(P.card_priority(item), {"label": "обязательно",
+                                                        "reason": "Предложение расходится с вашим решением."})
+        settled = {"id": "c", "text": "встреча переносится", "reasons": ["contradiction"],
+                   "contradiction": {"words": ["w1"], "proposals": [], "history": [{"choice": "keep"}]}}
+        self.assertEqual(P.assess(settled)["level"], "optional")
+
+    def test_capital_at_sentence_start_is_not_important(self):
+        """O51-2: четыре случая отчёта перепроверки и место после точки предыдущего слова реплики."""
+        cases = [
+            ({"id": "a", "text": "Угу.", "reasons": ["overlap"], "w1": 4}, None, "optional"),
+            ({"id": "b", "text": "угу", "reasons": ["overlap"], "w1": 4}, None, "optional"),
+            ({"id": "c", "text": "так. Потом", "reasons": ["overlap"], "w1": 2}, None, "optional"),
+            ({"id": "d", "text": "Угу.", "reasons": ["overlap"], "w1": 0}, None, "optional"),
+            ({"id": "e", "text": "Потом", "reasons": ["overlap"], "w1": 2}, {"after_sentence": frozenset({"e"})},
+             "optional"),
+            ({"id": "f", "text": "Потом", "reasons": ["overlap"], "w1": 2}, None, "required"),
+            ({"id": "g", "text": "так сказал Петров", "reasons": ["overlap"], "w1": 2}, None, "required"),
+            ({"id": "h", "text": "так. Петров сказал", "reasons": ["overlap"], "w1": 2}, {"terms": ["Петров"]},
+             "required"),
+        ]
+        for item, context, level in cases:
+            with self.subTest(item["id"]):
+                self.assertEqual(P.assess(item, context)["level"], level)
+        self.assertEqual(P.card_priority(cases[0][0]), {
+            "label": "по желанию", "reason": "При наложении голосов важное слово не выделено."})
+
+    def test_filler_is_not_raised_to_required(self):
+        """Заглавное междометие внутри реплики с вариантом-междометием: важное только по заглавной — не «обязательно»."""
+        item = {"id": "a", "text": "Ага", "alt_ctc": "Угу", "reasons": ["overlap", "asr"], "w1": 3}
+        self.assertTrue(P.assess(item)["signs"]["filler"])
+        self.assertEqual(P.assess(item)["level"], "optional")
+        item["text"] = "Ага пять"
+        self.assertEqual(P.assess(item)["level"], "required")
+
+    def test_sentence_start_places_finds_previous_word_of_the_reply(self):
+        segments = [{"words": [{"word_id": "a", "w": "Так.", "s": 0.0}, {"word_id": "b", "w": "Потом", "s": 0.5},
+                               {"word_id": "c", "w": "Петров", "s": 1.0}]},
+                    {"words": [{"word_id": "d", "w": "Да?", "s": 2.0}, {"word_id": "e", "w": "Нет", "s": 2.5}]}]
+        places = [{"id": "r1", "word_ids": ["b"], "t1": 0.5}, {"id": "r2", "word_ids": ["c"], "t1": 1.0},
+                  {"id": "r3", "seg": 1, "w1": 1, "t1": 2.5}, {"id": "r4", "seg": 1, "w1": 1, "t1": 9.0},
+                  {"id": "r5", "word_ids": ["a"], "t1": 0.0}, {"id": "r6", "seg": 7, "w1": 1, "t1": 2.5}]
+        self.assertEqual(P.sentence_start_places(segments, places), frozenset({"r1", "r3"}))
+        self.assertEqual(P.sentence_start_places(None, places), frozenset())
+
     def test_repeat_gives_same_answer_and_input_unchanged(self):
         items = mixed_places()
         before = copy.deepcopy(items)
