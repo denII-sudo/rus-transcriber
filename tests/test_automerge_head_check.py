@@ -82,10 +82,11 @@ def plain(sha):
 
 
 def mark(sha, answer, pr=7):
-    """Метка шлюза PR pr на коммите sha (контекст pr-gate/accepted/pr-N в фильтре); None — ошибка API.
-    Метки, которой нет в ответах, на коммите нет (ответ «none -»)."""
-    command = "return 1" if answer is None else "echo %s" % sq(answer)
-    return (("api repos/o/r/commits/%s/statuses" % sha, 'pr-gate/accepted/pr-%d"' % pr), command)
+    """Метка шлюза PR pr на коммите sha (контекст pr-gate/accepted/pr-N в фильтре): строки статусов этого
+    контекста со всех страниц, новые первыми; None — ошибка API. Метки, которой нет в ответах, на коммите нет
+    (пустой ответ)."""
+    command = "return 1" if answer is None else "printf '%%s\\n' %s" % " ".join(sq(x) for x in answer.split("\n"))
+    return (("api --paginate repos/o/r/commits/%s/statuses" % sha, 'pr-gate/accepted/pr-%d"' % pr), command)
 
 
 def compare_to_main(sha, status):
@@ -99,7 +100,7 @@ class HeadCheck(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
 
-    def run_bash(self, answers, body, sweep="", full=False):
+    def run_bash(self, answers, body, sweep="", full=False, event=""):
         """answers — пары (начало строки аргументов gh или кортеж её кусков по порядку, команда bash);
         первое совпадение отвечает."""
         cases = "\n".join("    %s*) %s ;;" % ("*".join(sq(x) for x in (p if isinstance(p, tuple) else (p,))), c)
@@ -107,7 +108,8 @@ class HeadCheck(unittest.TestCase):
         script = "\n".join([
             "set -eo pipefail",
             "REPOSITORY=o/r CODE_OWNER=%s GH_TOKEN=t SWEEP=%s UPDATE_TOKEN=''" % (OWNER, sq(sweep)),
-            "TESTED_SHA='' READY_PR=''",
+            "TESTED_SHA='' READY_PR='' TESTS_CONCLUSION=''",
+            event,
             "MAX_ROUNDS=5 WATCH_MINUTES=60 RETRY_SECONDS=300",
             # паузы не ждём; зациклившееся наблюдение обрывается с кодом 3
             "SLEEPS=0",
@@ -116,7 +118,7 @@ class HeadCheck(unittest.TestCase):
             "  printf '%s\\n' \"$*\" >> gh.log",
             "  case \"$*\" in",
             cases,
-            "    'api repos/o/r/commits/'*'/statuses?per_page=100 '*) echo 'none -' ;;",
+            "    'api --paginate repos/o/r/commits/'*'/statuses?per_page=100 '*) ;;",
             "    *) echo \"unexpected gh $*\" >&2; return 1 ;;",
             "  esac",
             "}",
@@ -164,6 +166,15 @@ class HeadCheck(unittest.TestCase):
         for answer in ("failure " + OWNER, "error " + OWNER, "pending " + OWNER, "success " + BOT, None):
             with self.subTest(answer=answer):
                 self.assertFalse(self.accepted([mark(U1, answer)] + base, U1))
+
+    def test_all_pages_of_statuses_are_read_latest_first(self):
+        # R343-2: метка читается со всех страниц (--paginate); первая строка — последний статус контекста.
+        base = [plain(H)]
+        self.assertFalse(self.accepted([mark(H, "failure %s\nsuccess %s" % (OWNER, OWNER))] + base, H))
+        self.assertTrue(self.accepted([mark(H, "success %s\nfailure %s" % (OWNER, OWNER))] + base, H))
+        result, log = self.run_bash([mark(H, OK)], "head_accepted 7 %s" % H)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("api --paginate repos/o/r/commits/%s/statuses?per_page=100" % H, log)
 
     def test_revoked_mark_on_marked_head_rejects_its_updates(self):
         answers = [mark(H, "failure " + OWNER), commit(U1, OWNER, H, M), compare_to_main(M, "ahead")]
@@ -270,6 +281,38 @@ class HeadCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pr merge 7 --repo o/r --disable-auto", log)
         self.assertNotIn("--squash", log)
+
+    def test_failed_tests_event_turns_off_auto_merge_first(self):
+        # R343-1: завершение неуспешных Tests — выключить автослияние у PR с этой головой и выйти.
+        answers = self.pr_answers(auto="true") + [("pr list --repo o/r --state open", "echo 7")]
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                (self.tmp / "gh.log").unlink(missing_ok=True)
+                result, log = self.run_bash(answers, "", full=True,
+                                            event="TESTED_SHA=%s TESTS_CONCLUSION=%s" % (Y, conclusion))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("pr merge 7 --repo o/r --disable-auto", log)
+                self.assertNotIn("--squash", log)
+                self.assertNotIn("run list", log)
+
+    def test_ready_event_turns_off_auto_merge_before_waiting_for_tests(self):
+        # R343-1: снятие черновика при идущих Tests — автослияние выключается до выхода.
+        answers = self.pr_answers(auto="true") + [
+            ("pr list --repo o/r --state open", "echo 7"),
+            ("run list --repo o/r --workflow tests.yml --commit %s" % Y, "echo in_progress"),
+        ]
+        result, log = self.run_bash(answers, "", full=True, event="TESTED_SHA=%s READY_PR=7" % Y)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pr merge 7 --repo o/r --disable-auto", log)
+        self.assertLess(log.index("--disable-auto"), log.index("run list"))
+        self.assertNotIn("--squash", log)
+
+    def test_auto_merge_that_stays_on_is_an_error(self):
+        # Выключение подтверждается чтением; не выключилось — ::error, а не тихий успех.
+        answers = self.pr_answers(auto="true")
+        result, _ = self.run_bash(answers, "disable_auto 7")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::error::PR #7: auto-merge could not be turned off", result.stdout)
 
     def test_new_head_while_watching_turns_off_auto_merge(self):
         # GitHub ещё не сливает (отказ), в ветку приходит Y: наблюдение выключает автослияние и выходит.

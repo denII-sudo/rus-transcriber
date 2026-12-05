@@ -42,14 +42,15 @@ concurrency:
 jobs:
   queue:
     # PR от Dependabot (ветки dependabot/...) в очередь не ставится: их сливает владелец по своему слову.
-    # Проход по расписанию — только в самом репозитории, не в его форках.
+    # Проход по расписанию — только в самом репозитории, не в его форках. Завершение Tests с любым итогом
+    # запускает задание: сначала оно выключает автослияние GitHub у PR с этой головой, а сливает только
+    # после успешных Tests (TESTS_CONCLUSION).
     if: >-
       ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       github.repository == 'denII-sudo/rus-transcriber') ||
       (!startsWith(github.event.workflow_run.head_branch || github.event.pull_request.head.ref, 'dependabot/') &&
       (github.event_name == 'pull_request_target' ||
-      (github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success')))
+      github.event.workflow_run.event == 'pull_request'))
     runs-on: ubuntu-latest
     # The owner's token is a secret of this environment only, which the owner limits to the branch
     # main (docs/ci-automerge.md). pull_request_target, workflow_run and schedule run with ref main
@@ -70,6 +71,7 @@ jobs:
       REPOSITORY: ${{ github.repository }}
       TESTED_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
       READY_PR: ${{ github.event.pull_request.number }}
+      TESTS_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
       SWEEP: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '' }}
       # Whose review counts as the code owner's (.github/CODEOWNERS names only the repository owner).
       CODE_OWNER: ${{ github.repository_owner }}
@@ -218,14 +220,18 @@ jobs:
           # created by the code owner (Tests, contents: read, cannot set statuses; one set by
           # GITHUB_TOKEN is github-actions[bot]'s); 1: no status of that context; 2: anything else -
           # failure (a revoked acceptance), error, pending, another creator, an API error.
+          # All pages are read (newest first; the first line is the latest status of the context): a
+          # revocation pushed off the first page by other statuses still counts. A page that cannot be
+          # read fails the whole call: refusal.
           gate_mark() {
             local mark
-            mark="$(gh api "repos/${REPOSITORY}/commits/$2/statuses?per_page=100" --jq "
-              [.[] | select(.context == \"${ACCEPT_CONTEXT}/pr-$1\")][0] // {}
+            mark="$(gh api --paginate "repos/${REPOSITORY}/commits/$2/statuses?per_page=100" --jq "
+              .[] | select(.context == \"${ACCEPT_CONTEXT}/pr-$1\")
               | (.state // \"none\") + \" \" + (.creator.login // \"-\")")" || return 2
+            mark="${mark%%$'\n'*}"
             case "$mark" in
               "success ${CODE_OWNER}") return 0 ;;
-              "none -") return 1 ;;
+              "") return 1 ;;
               *) return 2 ;;
             esac
           }
@@ -261,10 +267,14 @@ jobs:
             on="$(gh pr view "$1" --repo "$REPOSITORY" --json autoMergeRequest --jq '.autoMergeRequest != null')" ||
               on="unknown"
             [ "$on" = "false" ] && return 0
-            if gh pr merge "$1" --repo "$REPOSITORY" --disable-auto > /dev/null; then
+            gh pr merge "$1" --repo "$REPOSITORY" --disable-auto > /dev/null || true
+            # confirmed by reading it back, not by the answer
+            on="$(gh pr view "$1" --repo "$REPOSITORY" --json autoMergeRequest --jq '.autoMergeRequest != null')" ||
+              on="unknown"
+            if [ "$on" = "false" ]; then
               echo "PR #$1: auto-merge turned off (only this workflow merges, after checking the head)."
             else
-              echo "::warning::PR #$1: could not turn off its auto-merge; turn it off by hand."
+              echo "::error::PR #$1: auto-merge could not be turned off (read back: ${on}); GitHub may merge an unchecked head - turn it off by hand."
             fi
           }
 
@@ -597,6 +607,19 @@ jobs:
               esac
             done
             echo "Checked ${#entries[@]} open pull requests."
+            exit 0
+          fi
+
+          # First, on every event: only this workflow merges, so GitHub's auto-merge is turned off on
+          # every open PR with this head (drafts included), before any exit for Tests not (yet) green.
+          all_prs="$(gh pr list --repo "$REPOSITORY" --state open --base main --limit 1000 \
+            --json number,headRefOid --jq ".[] | select(.headRefOid == \"${TESTED_SHA}\") | .number")"
+          for pr in $all_prs ${READY_PR}; do
+            check_number "$pr"
+            disable_auto "$pr"
+          done
+          if [ -n "$TESTS_CONCLUSION" ] && [ "$TESTS_CONCLUSION" != "success" ]; then
+            echo "Tests ${TESTS_CONCLUSION} on ${TESTED_SHA}; nothing to merge."
             exit 0
           fi
 
