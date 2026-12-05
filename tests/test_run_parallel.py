@@ -218,6 +218,17 @@ class RunTests(Synthetic):
         self.assertEqual(code, 1, text)
         self.assertIn("failures=1", text)
 
+    def test_import_error_outside_the_selection_fails_the_run(self):
+        # S342-2: невыбранный модуль не загружается (переименовали имя, которое он импортирует): полный набор упал бы
+        self.module("test_a")
+        self.module("test_broken_import", "from no_such_module_for_this_test import gone\n" + OK_MODULE)
+        chosen = self.repo / "chosen.txt"
+        chosen.write_text("test_a\n", encoding="utf-8")
+        code, text = self.run_launcher("--modules-file", str(chosen))
+        self.assertEqual(code, 1, text)
+        self.assertIn("discover не загрузил модуль test_broken_import (вне выборки)", text)
+        self.assertIn("no_such_module_for_this_test", text)
+
     def test_modules_file_with_an_unknown_or_no_module_is_refused(self):
         self.module("test_a")
         chosen = self.repo / "chosen.txt"

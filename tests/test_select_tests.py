@@ -180,7 +180,8 @@ class RealSuiteTests(unittest.TestCase):
                  if line.strip().startswith("- name: " + prefix)]
         self.assertEqual(len(steps), 2, steps)
         self.assertIn('startswith("' + prefix + '")', workflow)
-        self.assertIn('select(.name == "tests")', workflow)
+        self.assertIn('select(.name == "tests" and .conclusion == "success")', workflow)
+        self.assertIn(r'.event != \"pull_request\" and .conclusion == \"success\"', workflow)   # S342-1
         self.assertIn('[ "$done_steps" = "2" ]', workflow)
         self.assertIn("\n  tests:\n    name: tests\n", workflow)
 

@@ -53,18 +53,19 @@ jobs:
           SHA: ${{ github.sha }}
           BRANCH: ${{ github.ref_name }}
           RUN_ID: ${{ github.run_id }}
-        # Контролем считается только запуск этой головы, в последней попытке которого ОБА шага «Run unit tests
-        # (control …)» задания tests завершились success. Не считаются: пропущенный (tests skipped), упавший до тестов
-        # (установка, сеть), с красным шагом тестов — такой контроль повторяется каждый день, пока голова не станет
-        # зелёной. Имена шагов сверяет tests/test_select_tests.py.
+        # Контролем считается только полностью зелёный запуск этой головы: итог запуска и задания tests — success, и в
+        # последней попытке ОБА шага «Run unit tests (control …)» завершились success. Не считаются: пропущенный (tests
+        # skipped), упавший до тестов (установка, сеть), с красным шагом тестов, с зелёными тестами, но красной
+        # самопроверкой, Behavior changes или проверкой слов — такой контроль повторяется каждый день, пока голова не
+        # станет зелёной. Имена шагов сверяет tests/test_select_tests.py.
         run: |
           set -u
           api="repos/${REPOSITORY}/actions"
           prior=""
           if ids="$(gh api "${api}/workflows/tests.yml/runs?head_sha=${SHA}&branch=${BRANCH}&status=completed&per_page=100" \
-                --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and .event != \"pull_request\")] | sort_by(.created_at) | .[].id")"; then
+                --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and .event != \"pull_request\" and .conclusion == \"success\")] | sort_by(.created_at) | .[].id")"; then
             for id in $ids; do
-              done_steps="$(gh api "${api}/runs/${id}/jobs" --jq '[.jobs[] | select(.name == "tests") | .steps[]
+              done_steps="$(gh api "${api}/runs/${id}/jobs" --jq '[.jobs[] | select(.name == "tests" and .conclusion == "success") | .steps[]
                   | select((.name | startswith("Run unit tests (control ")) and .conclusion == "success")] | length')" || continue
               if [ "$done_steps" = "2" ]; then
                 prior="https://github.com/${REPOSITORY}/actions/runs/${id}"

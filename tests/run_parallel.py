@@ -348,7 +348,7 @@ def tree_state(repo):
 
 COUNT_CODE = (
     "import json, unittest\n"
-    "counts, classes = {}, {}\n"
+    "counts, classes, broken = {}, {}, {}\n"
     "def walk(suite):\n"
     "    for t in suite:\n"
     "        if isinstance(t, unittest.TestSuite):\n"
@@ -357,12 +357,15 @@ COUNT_CODE = (
     "            failed = type(t).__name__ == '_FailedTest'\n"
     "            mod = t._testMethodName if failed else type(t).__module__\n"
     "            counts[mod] = counts.get(mod, 0) + 1\n"
+    "            if failed:\n"
+    "                broken[mod] = (str(getattr(t, '_exception', '') or '').strip().splitlines() or [''])[-1]\n"
     "            if not failed:\n"
     "                cls = mod + '.' + type(t).__qualname__\n"
     "                classes[cls] = classes.get(cls, 0) + 1\n"
     "walk(unittest.defaultTestLoader.discover('tests'))\n"
     "print('@@COUNTS@@' + json.dumps(counts))\n"
-    "print('@@CLASSES@@' + json.dumps(classes))\n")
+    "print('@@CLASSES@@' + json.dumps(classes))\n"
+    "print('@@BROKEN@@' + json.dumps(broken))\n")
 
 
 def skipped_whole(text):
@@ -533,6 +536,11 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             if counts is None or classes is None:
                 problems.append("не удалось посчитать тесты через discover: " + (counter.output.strip()[-300:] or "нет вывода"))
             else:
+                # Модуль, который discover не смог загрузить (_FailedTest), но не вошёл в выборку, — нарушение: иначе
+                # выборка зелёная, а полный набор упал бы на ошибке импорта. Выбранный модуль падает в своей группе.
+                for name, why in sorted((read_counts(counter, "@@BROKEN@@") or {}).items()):
+                    if name not in modules:
+                        problems.append(f"discover не загрузил модуль {name} (вне выборки): {why}")
                 if sorted(counts) != all_modules:
                     problems.append("список модулей не совпал с найденным discover: только в discover "
                                     f"{sorted(set(counts) - set(all_modules))}, только у запускателя {sorted(set(all_modules) - set(counts))}")
