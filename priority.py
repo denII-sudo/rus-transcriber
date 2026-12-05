@@ -118,13 +118,14 @@ _ABBREVIATIONS = frozenset({
     "г", "гг", "т", "е", "д", "др", "пр", "им", "ул", "пер", "просп", "обл", "пос", "кв", "см", "ср", "стр",
     "рис", "напр", "тыс", "млн", "млрд", "руб", "коп", "проф", "акад", "доц", "св", "ст", "р", "ж", "н", "э",
     "вв", "мин", "сек", "прим", "сокр"})
-_CLOSERS = "\"'»)]"
+_QUOTES = "\"'«»„“”‘’()[]"           # кавычки и скобки вокруг границы предложения
 
 
 def _closes_sentence(word, tail):
     """Слово word с знаками tail после него заканчивает предложение: «!» или «?», либо одна точка не после
-    сокращения или инициала. Многоточие — пауза или оборванное слово, не граница."""
-    marks = tail.strip().rstrip(_CLOSERS).strip()
+    сокращения или инициала (одна заглавная буква: «А.»; строчное «я.» — слово). Закрывающие кавычки и скобки
+    перед границей и открывающие после неё не мешают. Многоточие — пауза или оборванное слово, не граница."""
+    marks = "".join(ch for ch in tail if not ch.isspace() and ch not in _QUOTES)
     if not marks or "…" in marks or ".." in marks:
         return False
     if "!" in marks or "?" in marks:
@@ -132,7 +133,7 @@ def _closes_sentence(word, tail):
     if marks != ".":
         return False
     norm = _norm(word)
-    return not (norm in _ABBREVIATIONS or (len(norm) == 1 and norm.isalpha()))
+    return not (norm in _ABBREVIATIONS or (len(word) == 1 and word.isalpha() and word.isupper()))
 
 
 def _sentence_starts(text, first):
@@ -147,7 +148,7 @@ def _sentence_starts(text, first):
             out.append(first)
         else:
             tail = text[prev.end():m.start()]
-            out.append(bool(tail) and tail[-1].isspace() and _closes_sentence(prev.group(0), tail))
+            out.append(any(ch.isspace() for ch in tail) and _closes_sentence(prev.group(0), tail))
         prev = m
     return out
 
@@ -160,43 +161,63 @@ def _ends_sentence(word):
     return bool(tokens) and _closes_sentence(tokens[-1].group(0), word[tokens[-1].end():])
 
 
-def sentence_start_places(segments, places):
-    """ID мест, первое слово которых начинает предложение внутри реплики: предыдущее слово той же реплики
-    закрывает предложение (`_ends_sentence`). Первое слово места — из word_ids по порядку стенограммы
-    (не по порядку списка), иначе по seg/w1, если у места есть w1 и время слова совпадает с t1 (оба времени
-    заданы). Место привязать нельзя — его нет в ответе (оценка прежняя)."""
+def place_positions(segments, places):
+    """Положение мест в репликах для оценки (`priority.assess`, контекст от `vocab.priority_context`).
+
+    -> {"after_sentence": ID мест, первое слово которых начинает предложение внутри реплики (предыдущее слово
+    той же реплики закрывает предложение, `_ends_sentence`), "variant_starts": {ID места: {"alt_ctc"|
+    "alt_whisper": (начинает ли предложение каждое слово варианта)}}}. Вариант места собран только из
+    отличающихся слов (`words.review_items`), поэтому положение его слова — положение слова реплики, к которому
+    он привязан; берётся, только если склейка вариантов слов совпадает с вариантом места.
+    Слова места — из word_ids по порядку стенограммы (не по порядку списка), иначе seg/w1/w2, если у места
+    есть w1 и время слова w1 совпадает с t1 (оба времени заданы). Место привязать нельзя — его нет в ответе."""
     segments = segments if isinstance(segments, list) else []
-    position, previous = {}, {}
-    n = 0
-    for seg in segments:
+    where, starts = {}, []
+    for si, seg in enumerate(segments):
         words = seg.get("words") if isinstance(seg, dict) else None
-        for k, w in enumerate(words if isinstance(words, list) else []):
-            n += 1
+        words = words if isinstance(words, list) else []
+        starts.append([k == 0 or (isinstance(words[k - 1], dict) and _ends_sentence(words[k - 1].get("w")))
+                       for k in range(len(words))])
+        for k, w in enumerate(words):
             if isinstance(w, dict) and isinstance(w.get("word_id"), str) and w["word_id"]:
-                position[w["word_id"]] = n
-                previous[w["word_id"]] = words[k - 1] if k else None
-    out = set()
+                where[w["word_id"]] = (si, k)
+    after, variants = set(), {}
     for place in places if isinstance(places, list) else []:
         if not isinstance(place, dict) or not isinstance(place.get("id"), str):
             continue
         ids = place.get("word_ids")
-        prev = None
+        spots = []
         if isinstance(ids, list) and ids:
-            found = [x for x in ids if isinstance(x, str) and x in position]
-            if found:
-                prev = previous[min(found, key=position.get)]
+            spots = sorted(where[x] for x in ids if isinstance(x, str) and x in where)
         else:
-            seg, w1 = place.get("seg"), place.get("w1")
-            words = (segments[seg].get("words") if isinstance(seg, int) and not isinstance(seg, bool)
-                     and 0 <= seg < len(segments) and isinstance(segments[seg], dict) else None)
+            si, w1, w2 = place.get("seg"), place.get("w1"), place.get("w2")
+            words = (segments[si].get("words") if isinstance(si, int) and not isinstance(si, bool)
+                     and 0 <= si < len(segments) and isinstance(segments[si], dict) else None)
             if (isinstance(words, list) and isinstance(w1, int) and not isinstance(w1, bool)
-                    and 0 < w1 < len(words) and isinstance(words[w1], dict)
+                    and 0 <= w1 < len(words) and isinstance(words[w1], dict)
                     and _finite(words[w1].get("s")) and _finite(place.get("t1"))
                     and words[w1]["s"] == place["t1"]):
-                prev = words[w1 - 1]
-        if isinstance(prev, dict) and _ends_sentence(prev.get("w")):
-            out.add(place["id"])
-    return frozenset(out)
+                end = w2 if isinstance(w2, int) and not isinstance(w2, bool) and w1 < w2 <= len(words) else w1 + 1
+                spots = [(si, k) for k in range(w1, end)]
+        if not spots:
+            continue
+        si, k = spots[0]
+        if k and starts[si][k]:
+            after.add(place["id"])
+        words = segments[si]["words"]
+        for key, field in (("alt_ctc", "alt"), ("alt_whisper", "alt_whisper")):
+            flagged = [(words[k][field], starts[si][k]) for si2, k in spots
+                       if si2 == si and isinstance(words[k], dict) and isinstance(words[k].get(field), str)
+                       and words[k][field].strip()]
+            if flagged and " ".join(alt for alt, _ in flagged) == place.get(key):
+                variants.setdefault(place["id"], {})[key] = tuple(
+                    flag for alt, start in flagged for flag in _sentence_starts(alt, start))
+    return {"after_sentence": frozenset(after), "variant_starts": variants}
+
+
+def sentence_start_places(segments, places):
+    """ID мест, первое слово которых начинает предложение внутри реплики (`place_positions`)."""
+    return place_positions(segments, places)["after_sentence"]
 
 
 _TERM_CACHE = {}
@@ -306,7 +327,15 @@ def assess(item, context=None):
         return [kind for i, (raw, norm) in enumerate(tokens)
                 if (kind := important_word(raw, norm, terms, sentence_start=starts[i]))]
 
-    variant_starts = [_sentence_starts(v, True) for v in _variants(item)]
+    # положение слов варианта из реплики (`place_positions`), иначе — по самому варианту
+    known = ((context or {}).get("variant_starts") or {}).get(item["id"]) if isinstance(item.get("id"), str)         else None
+    variant_starts = []
+    for key in ("alt_ctc", "alt_whisper"):
+        v = item.get(key)
+        if isinstance(v, str) and v.strip():
+            given = (known or {}).get(key)
+            own = _sentence_starts(v, True)
+            variant_starts.append(list(given) if given is not None and len(given) == len(own) else own)
     important_any = important_in(text_tokens, text_starts)
     for tokens, starts in zip(variant_tokens, variant_starts):
         important_any += important_in(tokens, starts)

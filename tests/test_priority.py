@@ -202,6 +202,45 @@ class Assess(unittest.TestCase):
                          {"label": "обязательно", "reason": "При наложении голосов есть важное слово."})
         self.assertEqual(P.assess(item)["level"], "optional")
 
+    def test_quotes_and_lowercase_single_letter_word_close_sentence(self):
+        """S341-2: открывающая кавычка после границы и «я.» — граница; инициал «А.» — нет. Оба пути."""
+        for text in ("да. „Потом сидоров", "сделал я. Потом", "так.» «Потом", "так?! (Потом"):
+            with self.subTest(text):
+                self.assertEqual(P.assess({"id": "x", "text": text, "reasons": ["overlap"], "w1": 2})["level"],
+                                 "optional")
+        self.assertEqual(P.assess({"id": "x", "text": "сказал А. Петров", "reasons": ["overlap"], "w1": 2})["level"],
+                         "required")
+        self.assertTrue(P._ends_sentence("я."))
+        self.assertTrue(P._ends_sentence("так.»"))
+        self.assertFalse(P._ends_sentence("А."))
+        segments = [{"words": [{"word_id": "a", "w": "сделал", "s": 0.0}, {"word_id": "b", "w": "я.", "s": 0.5},
+                               {"word_id": "c", "w": "Потом", "s": 1.0}, {"word_id": "d", "w": "А.", "s": 1.5},
+                               {"word_id": "e", "w": "Петров", "s": 2.0}]}]
+        places = [{"id": "c", "word_ids": ["c"]}, {"id": "e", "word_ids": ["e"]}]
+        self.assertEqual(P.sentence_start_places(segments, places), frozenset({"c"}))
+
+    def test_partial_variant_word_takes_its_reply_position(self):
+        """S341-3: вариант из одних отличающихся слов (words.review_items) — положение слова в реплике."""
+        try:
+            import words
+        except Exception:                                  # noqa: BLE001 — нет numpy в среде
+            self.skipTest("нет numpy")
+        segments = [{"speaker": "Анна", "start": 0.0, "text": "Готово. Потом сидоров",
+                     "words": [{"word_id": "a", "w": "Готово.", "s": 0.0, "e": 0.4},
+                               {"word_id": "b", "w": "Потом", "s": 0.5, "e": 0.9, "flags": ["conf"], "c": 0.4},
+                               {"word_id": "c", "w": "сидоров", "s": 1.0, "e": 1.5, "flags": ["asr"],
+                                "alt": "Петров"}]}]
+        (item,) = words.review_items(segments)
+        self.assertEqual((item["text"], item["alt_ctc"], item["w1"]), ("Потом сидоров", "Петров", 1))
+        positions = P.place_positions(segments, [item])
+        self.assertEqual(positions["variant_starts"], {item["id"]: {"alt_ctc": (False,)}})
+        context = {key: value for key, value in positions.items() if value}
+        self.assertEqual(P.assess(item, context)["level"], "required")
+        self.assertEqual(P.card_priority(item, context)["reason"], "Варианты важного слова различаются по корню.")
+        self.assertEqual(P.assess(item, {"after_sentence": positions["after_sentence"]})["level"], "wanted")
+        stale = dict(item, alt_ctc="Иванов")                # склейка не совпала — положение не берётся
+        self.assertNotIn(item["id"], P.place_positions(segments, [stale])["variant_starts"])
+
     def test_term_cache_survives_concurrent_calls(self):
         """T341-5: параллельные оценки с разными наборами терминов не падают при очистке кэша."""
         import threading

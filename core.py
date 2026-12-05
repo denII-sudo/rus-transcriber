@@ -1152,7 +1152,14 @@ def conversation_hotspots(job_id, limit=20, min_score=0.0):
 def build_review_pack(job_id, items=None, rebuild=False):
     """Подготовка карточек без зависимости от MCP или конкретной модели. Пакет уже собран и rebuild не задан —
     порция дописывается в него (PR 17а, только запись в базе; в файлах — отказ). rebuild — полная пересборка
-    с проверкой ждущих ответов (17-Б). Пакет другой записи собирается заново."""
+    с проверкой ждущих ответов (17-Б). Пакет другой записи собирается заново. Словарь для приоритета —
+    один снимок на вызов: отбор, сортировка и подписи карточек согласованы (S341-4)."""
+    import vocab
+    with vocab.priority_snapshot():
+        return _build_review_pack(job_id, items, rebuild)
+
+
+def _build_review_pack(job_id, items, rebuild):
     import review_pack as P
     import transcript
     jp = _done_json(job_id)["json"]
