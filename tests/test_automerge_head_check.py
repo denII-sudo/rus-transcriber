@@ -307,6 +307,24 @@ class HeadCheck(unittest.TestCase):
         self.assertLess(log.index("--disable-auto"), log.index("run list"))
         self.assertNotIn("--squash", log)
 
+    def test_list_error_does_not_skip_the_ready_pr(self):
+        # L343-1: сбой первого gh pr list — снятый с черновика PR всё равно выключен и идёт штатным путём.
+        answers = [
+            ("pr view 7 --repo o/r --json autoMergeRequest ", "cat auto"),
+            ("pr merge 7 --repo o/r --disable-auto", "echo false > auto"),
+            (("pr list --repo o/r --state open", "--json number,headRefOid --jq"), "return 1"),
+            ("pr list --repo o/r --state open", "echo 7"),
+            ("run list --repo o/r --workflow tests.yml --commit %s" % H, "echo success"),
+            mark(H, OK),
+        ] + self.pr_answers(merge="echo MERGED > state")
+        result, log = self.run_bash(answers, "echo true > auto; echo OPEN > state; echo %s > head" % H,
+                                    full=True, event="TESTED_SHA=%s READY_PR=7" % H)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::error::Open PRs with head %s could not be listed" % H, result.stdout)
+        self.assertIn("PR #7: auto-merge turned off", result.stdout)
+        self.assertLess(log.index("--disable-auto"), log.index("pr list"))
+        self.assertIn("pr merge 7 --repo o/r --squash --match-head-commit " + H, log)
+
     def test_auto_merge_that_stays_on_is_an_error(self):
         # Выключение подтверждается чтением; не выключилось — ::error, а не тихий успех.
         answers = self.pr_answers(auto="true")

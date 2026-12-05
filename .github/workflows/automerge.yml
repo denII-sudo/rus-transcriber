@@ -612,12 +612,22 @@ jobs:
 
           # First, on every event: only this workflow merges, so GitHub's auto-merge is turned off on
           # every open PR with this head (drafts included), before any exit for Tests not (yet) green.
-          all_prs="$(gh pr list --repo "$REPOSITORY" --state open --base main --limit 1000 \
-            --json number,headRefOid --jq ".[] | select(.headRefOid == \"${TESTED_SHA}\") | .number")"
-          for pr in $all_prs ${READY_PR}; do
-            check_number "$pr"
-            disable_auto "$pr"
-          done
+          # The PR marked ready is known from the event: it goes first, so a list error cannot skip it.
+          if [ -n "$READY_PR" ]; then
+            check_number "$READY_PR"
+            disable_auto "$READY_PR"
+          fi
+          if all_prs="$(gh pr list --repo "$REPOSITORY" --state open --base main --limit 1000 \
+            --json number,headRefOid --jq ".[] | select(.headRefOid == \"${TESTED_SHA}\") | .number")"; then
+            for pr in $all_prs; do
+              [ "$pr" = "$READY_PR" ] && continue
+              check_number "$pr"
+              disable_auto "$pr"
+            done
+          else
+            # Not fatal: the ready PR above still goes the usual way (accepted-head check included).
+            echo "::error::Open PRs with head ${TESTED_SHA} could not be listed; their auto-merge is not turned off by this pass (the scheduled pass does it)."
+          fi
           if [ -n "$TESTS_CONCLUSION" ] && [ "$TESTS_CONCLUSION" != "success" ]; then
             echo "Tests ${TESTS_CONCLUSION} on ${TESTED_SHA}; nothing to merge."
             exit 0
