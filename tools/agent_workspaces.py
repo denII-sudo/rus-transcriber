@@ -442,7 +442,8 @@ class Manager:
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("removed"):
             if apply:
-                self.cleanup_sandbox(data["cwd"])
+                with registry_lock(self.state):
+                    self.cleanup_sandbox(data["cwd"])
             return "already-removed"
         repo = next((r for r in self.config["repos"]
                      if os.path.normcase(str(Path(r["root"]).resolve())) ==
@@ -481,18 +482,28 @@ class Manager:
               else self.merged_pr(repo, info["branch"], info["head"]))
         if not apply:
             return "would-remove"
-        # Recheck after network calls. Never remove while another registered owner is active.
+        # The checks above ran without the registry lock: a slow GitHub check never holds up
+        # registration of other tasks. The registry is read again and changed only under it.
+        with registry_lock(self.state):
+            return self.remove_checkout(path, data, repo, info, sessions, pr)
+
+    def remove_checkout(self, path, data, repo, info, sessions, pr):
+        """Second half of sweep_one, under the registry lock: local rechecks, then removal."""
+        if json.loads(path.read_text(encoding="utf-8")) != data:
+            raise ValueError("task record changed during verification")
+        # Never remove while another registered owner is active.
         for other_path in self.state.glob("*.json"):
             if other_path == path:
                 continue
             other = json.loads(other_path.read_text(encoding="utf-8"))
             if other.get("cwd") == data["cwd"] and not other.get("removed"):
                 raise ValueError("another registered owner")
+        cwd = Path(data["cwd"])
         if checkout_info(repo["root"], cwd) != info or git(
                 cwd, "status", "--porcelain", "--untracked-files=all", "--ignored"):
             raise ValueError("checkout changed during verification")
         if data["tool"] == "opencode":
-            self.opencode_sessions(data)
+            self.opencode_sessions(data)  # Local OpenCode calls, well under a second each.
             for s in sessions:
                 if s["location"]["directory"] == data["cwd"]:
                     self.api("session.move", {"directory": repo["root"]}, sessionID=s["id"])
@@ -548,7 +559,11 @@ class Manager:
                 continue
             results.append({"task": p.stem, "branch": branch, "cwd": cwd, "status": status})
             if apply and status == "already-removed" and time.time() - p.stat().st_mtime > 30 * 86400:
-                p.unlink()  # Bounded retention for completed task metadata, never for checkouts.
+                try:
+                    with registry_lock(self.state):
+                        p.unlink()  # Bounded retention for completed task metadata, never for checkouts.
+                except OSError:
+                    pass  # Retried by the next sweep.
         write_json(self.state / "last-sweep.result", {"time": time.time(), "results": results})
         return results
 
@@ -765,21 +780,25 @@ def main():
                 write_inventory_report(a.report, out)
             print(json.dumps(out))  # ASCII-escaped: safe on any console code page
             return 0
+        if a.action == "sweep":
+            # No lock for the whole pass: GitHub checks take seconds per checkout and would make
+            # registration time out. Each removal takes the registry lock itself (sweep_one).
+            out = manager.sweep(a.apply)
+            if a.report:
+                write_report(a.report, a.apply, out)
+            print(json.dumps(out))
+            return 0
         with registry_lock(manager.state):
             if a.action == "register":
                 out = manager.register(a.tool, a.session, a.cwd, project=a.project)
             elif a.action == "release":
                 out = manager.release(a.tool, a.session)
-            elif a.action == "claude-hook":
+            else:
                 data = json.load(sys.stdin)
                 if data.get("hook_event_name") == "SessionEnd":
                     out = manager.release("claude", data["session_id"])
                 else:
                     out = manager.register("claude", data["session_id"], data["cwd"], claude_owner())
-            else:
-                out = manager.sweep(a.apply)
-                if a.report:
-                    write_report(a.report, a.apply, out)
         # Hooks must not inject registry paths or task metadata into the model context.
         if a.action != "claude-hook":
             print(json.dumps(out))

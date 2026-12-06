@@ -435,6 +435,75 @@ class HousekeepingTests(unittest.TestCase):
         finally:
             holder.communicate(timeout=20)
 
+    def lock_state(self):
+        try:
+            with aw.registry_lock(self.m.state, timeout=0):
+                return "free"
+        except OSError:
+            return "held"
+
+    def test_sweep_holds_registry_lock_only_for_removal(self):
+        seen = {}
+
+        def pr_check(*a):
+            seen["pr check"] = self.lock_state()
+            return {"number": 1}
+        self.m.merged_pr.side_effect = pr_check
+        cleanup = self.m.cleanup_sandbox
+
+        def cleanup_spy(cwd):
+            seen["removal"] = self.lock_state()
+            return cleanup(cwd)
+        with patch.object(self.m, "cleanup_sandbox", cleanup_spy):
+            self.assertEqual(self.m.sweep(True)[0]["status"], "removed")
+        self.assertEqual(seen, {"pr check": "free", "removal": "held"})
+        self.assertEqual(self.lock_state(), "free")
+
+    def test_record_changed_during_pr_check_keeps_checkout(self):
+        def resumed(*a):
+            # The task's session comes back while GitHub is being asked.
+            self.m.register("claude", "synthetic-session", str(self.cwd), owner=os.getpid())
+            return {"number": 1}
+        self.m.merged_pr.side_effect = resumed
+        result = self.m.sweep(True)[0]
+        self.assertEqual((result["status"], result["reason"]),
+                         ("kept-unverified", "task record changed during verification"))
+        self.assertTrue(self.cwd.exists())
+        self.assertEqual(self.g("rev-parse", "feature/test"), self.head)
+
+    def test_sweep_cli_does_not_wait_for_registry_lock(self):
+        state = self.root / "registry"
+        marker = state / "held.marker"
+        script = (
+            "import importlib.util,sys,time\n"
+            "from pathlib import Path\n"
+            "spec=importlib.util.spec_from_file_location('aw', sys.argv[1])\n"
+            "aw=importlib.util.module_from_spec(spec); spec.loader.exec_module(aw)\n"
+            "with aw.registry_lock(Path(sys.argv[2])):\n"
+            " Path(sys.argv[3]).write_text('held')\n"
+            " time.sleep(60)\n"
+        )
+        holder = subprocess.Popen([sys.executable, "-B", "-c", script, str(Path(aw.__file__)),
+                                   str(state), str(marker)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(holder.wait, 20)
+        self.addCleanup(holder.kill)
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists())
+        config_file = self.root / "config.json"
+        config_file.write_text(json.dumps(self.config), encoding="utf-8")
+        # No network calls: this checkout has local uncommitted changes.
+        (self.cwd / "unsaved.txt").write_text("x", encoding="utf-8")
+        started = time.monotonic()
+        out = subprocess.run([sys.executable, "-B", str(Path(aw.__file__)), "--config",
+                              str(config_file), "sweep"],
+                             capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("unsaved or ignored files", out.stdout)
+        self.assertLess(time.monotonic() - started, 15)  # registry_lock would wait 20 s
+
     def test_unknown_owner_not_released_is_kept(self):
         self.m.register("claude", "synthetic-session", str(self.cwd))
         self.assertEqual(self.m.sweep(True)[0]["status"], "kept-unverified")
