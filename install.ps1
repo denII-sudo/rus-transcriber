@@ -362,8 +362,30 @@ $Target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPat
 # папка данных: параметр -DataDir -> уже записанная в настройках приложения ИИ-агента -> %APPDATA%\rus-transcriber-data
 if (-not $DataDir) { $DataDir = Join-Path $env:APPDATA "$Name-data" }
 $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir).TrimEnd("\")
-if ($DataDir -eq $Target -or $DataDir.StartsWith($Target + "\", [StringComparison]::OrdinalIgnoreCase)) {
-    Fail "Папка данных ($DataDir) не может лежать внутри папки программы ($Target): при обновлении она бы потерялась. Укажите другую через -DataDir."
+function Test-Inside([string]$path, [string]$root) {
+    return $path.StartsWith($root.TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase)
+}
+function Test-Overlap([string]$a, [string]$b) {
+    return ($a -ieq $b) -or (Test-Inside $a $b) -or (Test-Inside $b $a)
+}
+if (Test-Overlap $Target $DataDir) {
+    Fail "Папки программы и данных пересекаются: $Target и $DataDir. Укажите раздельные папки."
+}
+if (-not $Uninstall) {
+    if ((Test-Overlap $Source $Target) -or (Test-Overlap $Source $DataDir)) {
+        Fail "Папки программы и данных должны находиться отдельно от источника установки: $Source."
+    }
+    foreach ($path in @($Target, $DataDir)) {
+        $current = $path
+        while ($current) {
+            if (Test-Path -LiteralPath (Join-Path $current ".git")) {
+                Fail "Путь $path находится в рабочей копии Git ($current). Укажите папку вне рабочей копии."
+            }
+            $parent = Split-Path $current -Parent
+            if ($parent -eq $current) { break }
+            $current = $parent
+        }
+    }
 }
 if ($AcceptanceCopyOnly) {
     # Режим приёмки работает только в изолированной папке, помеченной файлом-меткой. Фиксированного
@@ -371,12 +393,6 @@ if ($AcceptanceCopyOnly) {
     $markerName = "rus-transcriber-acceptance.sandbox"
     $Target = [IO.Path]::GetFullPath($Target).TrimEnd("\")
     $DataDir = [IO.Path]::GetFullPath($DataDir).TrimEnd("\")
-    function Test-Inside([string]$path, [string]$root) {
-        return $path.StartsWith($root.TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase)
-    }
-    function Test-Overlap([string]$a, [string]$b) {
-        return ($a -ieq $b) -or (Test-Inside $a $b) -or (Test-Inside $b $a)
-    }
     # ближайшая родительская папка Target, в которой лежит метка
     $sandboxRoot = $null
     $dir = Split-Path $Target -Parent
@@ -430,10 +446,6 @@ if ($AcceptanceCopyOnly) {
     }
     foreach ($bad in @(".git", ".venv")) {
         if (Test-Path -LiteralPath (Join-Path $Target $bad)) { Fail "-AcceptanceCopyOnly: в $Target уже есть $bad — это не изолированная папка приёмки." }
-    }
-    if ($Target.StartsWith($DataDir + "\", [StringComparison]::OrdinalIgnoreCase) -or
-        $DataDir.StartsWith($Target + "\", [StringComparison]::OrdinalIgnoreCase)) {
-        Fail "Папки program и data в режиме приёмки должны быть раздельными."
     }
 }
 
@@ -671,13 +683,6 @@ if ($Uninstall) {
 }
 # ================================ УСТАНОВКА ================================
 Write-Host "Установка $Name в: $Target" -ForegroundColor Green
-# Установка поверх чужой рабочей копии Git смешала бы программу и разработку (и перезаписала бы файлы клона).
-if ($Source -ne $Target -and (Test-Path -LiteralPath (Join-Path $Target ".git"))) {
-    Fail ("В папке установки есть .git: $Target — это рабочая копия разработки.`n" +
-          "Установка не начата. Держите разработку в отдельном клоне, а программу ставьте в папку без .git " +
-          "(подробности: docs/development-and-installation.md).")
-}
-
 # ---------- перед изменениями: что ставится и не занята ли программа ----------
 $isUpdate = Test-Path -LiteralPath (Join-Path $Target "server.py")
 $runtimeDir = Join-Path $Target "runtime"
@@ -691,9 +696,6 @@ if (-not $AcceptanceCopyOnly) {
         $RuntimeSpec = Read-RuntimeSpec (Join-Path $Source "runtime-versions.json")
         $venvState = Get-InstallEnvironment $Target $RuntimeSpec
         Assert-NoInstallLinks $DataDir
-        if ($Target.StartsWith($DataDir + "\", [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Папка программы не может лежать внутри папки данных ($DataDir)."
-        }
     } catch { Fail $_.Exception.Message }
     $srcVer = Get-ServerVersion $Source
     if ($Source -eq $Target) { $from = "запуск из папки программы" }

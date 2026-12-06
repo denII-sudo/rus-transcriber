@@ -123,6 +123,26 @@ function Run($inst, [string]$scriptPath, [string[]]$extra) {
 }
 function Untouched($inst) { ((Get-Content (Join-Path $inst.t "core.py") -Raw).Trim() -eq "x") -and -not (Test-Path (Join-Path $inst.t "install.ps1")) }
 
+# Защита источника, рабочих копий и данных, пока ещё не было ни одной записи.
+$guard = Join-Path $base "guard"
+$repoParent = Join-Path $base "guard-repo"
+New-Item -ItemType Directory -Path $guard, $repoParent | Out-Null
+[IO.File]::WriteAllText((Join-Path $repoParent ".git"), "gitdir: synthetic")
+$guardCases = @(
+    @{ name = "target inside data"; t = (Join-Path $guard "data\program"); dd = (Join-Path $guard "data"); reason = "пересекаются" },
+    @{ name = "data inside target"; t = (Join-Path $guard "program"); dd = (Join-Path $guard "program\data"); reason = "пересекаются" },
+    @{ name = "target inside source"; t = (Join-Path $src "program"); dd = (Join-Path $guard "data"); reason = "отдельноотисточника" },
+    @{ name = "data inside source"; t = (Join-Path $guard "program"); dd = (Join-Path $src "data"); reason = "отдельноотисточника" },
+    @{ name = "target inside worktree"; t = (Join-Path $repoParent "program"); dd = (Join-Path $guard "data"); reason = "врабочейкопииGit" },
+    @{ name = "data inside worktree"; t = (Join-Path $guard "program"); dd = (Join-Path $repoParent "data"); reason = "врабочейкопииGit" }
+)
+foreach ($case in $guardCases) {
+    $r = Run $case (Join-Path $src "install.ps1") @()
+    Check "guard: $($case.name) refused before creating directories" (
+        $r.code -eq 1 -and $r.out -match $case.reason -and $r.out -notmatch "Проверкаместа" -and
+        -not (Test-Path -LiteralPath $case.t) -and -not (Test-Path -LiteralPath $case.dd))
+}
+
 # J: идёт расшифровка — отказ до шага 1, даже с -AllowRunningServer
 $i = New-Install "j"
 $global:FakeProcs = @([pscustomobject]@{ ProcessId = 99998; Name = "python.exe"; ExecutablePath = "C:\Python\python.exe"; CommandLine = "python $($i.t)\worker.py job-1" })
