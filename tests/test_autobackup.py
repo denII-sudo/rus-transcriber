@@ -448,6 +448,8 @@ class DailyTests(unittest.TestCase):
         with mock.patch.object(storage.Store, "snapshot_into", side_effect=storage.SnapshotTimeout):
             self.assertEqual(self.launch(now), {"state": "failed", "kind": "snapshot_timeout"})
         self.assertEqual(self.folder.load_status()["last_failure"]["kind"], "snapshot_timeout")
+        lines = autobackup.self_check_report(self.main, now=now, tz=TZ)["lines"]
+        self.assertIn("истекло время ожидания копии базы", " ".join(lines))
 
     def test_first_launch_of_workday_dates_copy_by_last_write(self):
         monday = date(2030, 3, 4)
