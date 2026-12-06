@@ -830,8 +830,8 @@ def load_recording(store, recording_id):
             "review_revision": current["review"]["revision"]}
     audio = store.db.execute(
         "SELECT r.audio_relative, a.path, a.path_spelling FROM recordings r "
-        "JOIN allowed_roots a ON a.root_id=r.audio_root_id "
-        "WHERE r.recording_id=? AND a.requires_remap=0", (recording_id,)).fetchone()
+        "JOIN audio_places a ON a.place_id=r.audio_root_id "
+        "WHERE r.recording_id=? AND (SELECT locked FROM restore_guard WHERE id=1)=0", (recording_id,)).fetchone()
     if audio is not None:
         if os.path.normcase(audio["path_spelling"]) != audio["path"]:
             raise storage.StorageError("audio place path spelling does not match registered path")
@@ -877,25 +877,20 @@ def document_layout(source_path, tag=""):
     return {"root": root, "paths": documents.paths_for_basename(basename)}
 
 
-def prepare_new_layout(store, root_path, document_paths, *, reuse_place=False):
+def prepare_new_layout(store, root_path, document_paths):
     """Зарегистрировать корень и отказать коллизии до запуска тяжёлого worker."""
     root = documents.checked_root(root_path)
-    place = root
-    if reuse_place:
-        known = store.db.execute("SELECT path_spelling FROM allowed_roots").fetchall()
-        place = next((Path(row["path_spelling"]) for row in known
-                      if root.is_relative_to(row["path_spelling"])), root)
     if not isinstance(document_paths, dict) or set(document_paths) != {"md", "json", "manifest"}:
         raise ValueError("invalid document paths")
     normalized = {}
     for kind, relative in document_paths.items():
         parts = documents._relative_parts(relative)
-        normalized[kind] = root.relative_to(place).joinpath(*parts).as_posix()
+        normalized[kind] = Path(*parts).as_posix()
     if len(set(normalized.values())) != 3:
         raise ValueError("document paths must be distinct")
-    root_id = store.get_or_register_root(place)
+    root_id = store.get_or_register_root(root)
     for relative in normalized.values():
-        target, exists = documents._read_only_target(place, relative)
+        target, exists = documents._read_only_target(root, relative)
         canonical = os.path.normcase(os.path.abspath(target))
         if store.db.execute("SELECT 1 FROM file_locations WHERE canonical_path=?", (canonical,)).fetchone():
             raise storage.Conflict("file target already registered")

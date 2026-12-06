@@ -144,7 +144,7 @@ FAILURES = {
 }
 FUTURE_MARGIN = timedelta(hours=1)                # запись позже «сейчас» больше чем на это — часы были сбиты
 # Таблицы, которые восстановление (rebind_restored_copy) обязано менять: в отпечаток не входят (T266c-1)
-RESTORE_TABLES = ("installations", "allowed_roots", "file_locations", "conspect_file_locations", "document_outbox",
+RESTORE_TABLES = ("installations", "audio_places", "allowed_roots", "file_locations", "conspect_file_locations", "document_outbox",
                   "conspect_outbox")
 INCOMPLETE_RE = re.compile(r"^state-\d{4}-\d{2}-\d{2}\.sqlite3\.incomplete-[0-9a-f]{32}$")
 
@@ -211,7 +211,11 @@ def content_digest(db):
         if table.startswith("sqlite_") or table in RESTORE_TABLES:
             continue
         total = 0
-        for row in db.execute(f'SELECT * FROM "{table}"'):
+        query = f'SELECT * FROM "{table}"'
+        if table == "recordings" and "audio_root_id" in _columns(db, table):
+            query = ("SELECT recording_id, CASE WHEN audio_root_id IS NULL THEN location END, "
+                     "audio_root_id, audio_relative, source_revision, review_revision FROM recordings")
+        for row in db.execute(query):
             total = (total + int.from_bytes(hashlib.sha256(repr(tuple(row)).encode()).digest(), "big")) % (1 << 256)
         outer.update(f"{table}:{total:064x}\n".encode())
     return outer.hexdigest()

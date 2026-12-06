@@ -1137,8 +1137,7 @@ def inspect_backup(backup_path):
     else:
         store = storage.open_snapshot_readonly(str(backup_path))
     try:
-        roots = [dict(row) for row in store.db.execute(
-            "SELECT root_id, path, requires_remap FROM allowed_roots ORDER BY path")]
+        roots = store.restore_locations()
         users = [dict(row) for row in store.db.execute(
             "SELECT user_id, display_name FROM local_users ORDER BY display_name")]
         recordings_count = store.db.execute("SELECT count(*) FROM recordings").fetchone()[0]
@@ -1516,7 +1515,7 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
                 storage.validate_copy(staged, allow_damaged_copies=True, live=False)
                 store = storage.open_store(staged)
                 installation_id = str(uuid.uuid4())
-                store.rebind_restored_copy(mapping, installation_id, user_id)
+                document_roots = store.rebind_restored_copy(mapping, installation_id, user_id)
             except (storage.StorageError, ValueError) as ex:
                 raise refused(f"восстановление не выполнено ({ex})") from ex
             unreadable = None
@@ -1533,18 +1532,22 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
             except _Refused as ex:
                 state["shm"] = state["shm"] or ex.shm
                 raise refused(str(ex)) from ex
-            state["roots"] = list(mapping.values())        # отсюда документы могут оказаться в новых корнях
+            state["roots"] = list(document_roots.values())        # отсюда документы могут оказаться в новых корнях
             try:
                 materialized = []
-                for root_id, path in mapping.items():
-                    materialized.extend(documents.materialize_pending(store, root_id, Path(path)))
+                for root_id, path in document_roots.items():
+                    root = Path(path)
+                    if not os.path.lexists(root):
+                        documents.checked_root(root.parent)
+                        root.mkdir(exist_ok=True)
+                    materialized.extend(documents.materialize_pending(store, root_id, documents.checked_root(root)))
                 # PR 5б-2: занятый или защищённый от записи файл не обрывает восстановление — называем, что осталось
                 not_written = [dict(row) for row in store.db.execute(
                     "SELECT recording_id, document_revision, error_code FROM document_outbox "
                     "WHERE state = 'pending' ORDER BY recording_id, document_revision")]
                 # копия ещё открыта на запись (store): живое чтение видит записанное в её -wal (БД-2)
                 validation = storage.validate_copy(staged, allow_damaged_copies=True, live=True)
-            except (storage.StorageError, ValueError) as ex:
+            except (OSError, storage.StorageError, ValueError) as ex:
                 raise refused(f"восстановление не выполнено ({ex}); прежняя база на месте") from ex
         finally:
             if store is not None:

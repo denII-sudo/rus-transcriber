@@ -1772,10 +1772,7 @@ def main():
         try:
             import cloud_decisions
             cloud_decisions.prepare_folder(store, src, out_dir, st.data.get("cloud_allowed"))
-            place_paths = {kind: (Path(out_dir.name) / relative).as_posix()
-                           for kind, relative in layout["paths"].items()}
-            root_id, document_paths = recordings.prepare_new_layout(
-                store, src.parent, place_paths, reuse_place=True)
+            root_id, document_paths = recordings.prepare_new_layout(store, out_dir, layout["paths"])
             context = st.data.get("recording_context")
             if context is None and not a.status:
                 # ручной запуск: автора берём из базы, как core.start_transcription в момент запуска

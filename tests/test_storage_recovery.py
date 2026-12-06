@@ -421,35 +421,62 @@ finally:
         self.assertEqual(public["applications"][1]["context"]["author_ref"]["user_id"], user3)
         self.assertEqual(public["answers"]["r"]["author_ref"], responder["author_ref"])
 
-    def test_worker_layout_reuses_parent_place_for_nested_audio(self):
+    def test_nested_audio_places_keep_separate_document_roots_in_both_orders(self):
         import recordings
 
-        nested = self.root / "Meeting"
-        nested.mkdir()
-        layout = recordings.document_layout(nested / "audio.wav")
-        paths = {kind: (Path(layout["root"].name) / name).as_posix() for kind, name in layout["paths"].items()}
-        root_id, relative = recordings.prepare_new_layout(self.store, nested, paths, reuse_place=True)
-        self.assertEqual(root_id, self.root_id)
-        self.assertEqual(self.root / relative["json"], layout["root"] / layout["paths"]["json"])
+        for nested_first in (True, False):
+            parent = self.base / f"audio-{nested_first}"
+            nested = parent / "Meeting"
+            nested.mkdir(parents=True)
+            folders = (nested, parent, parent) if nested_first else (parent, nested, parent)
+            bindings = {}
+            for index, folder in enumerate(folders):
+                source = folder / f"audio-{index}.wav"
+                layout = recordings.document_layout(source)
+                layout["root"].mkdir()
+                root_id, paths = recordings.prepare_new_layout(self.store, layout["root"], layout["paths"])
+                self.store.create_recording_with_document(
+                    uid(), recordings.normalize_location(source), dict(self.transcript, file=source.name),
+                    self.review, uid(), self.ctx, root_id=root_id, generated_at="2026-12-06T00:00:00Z",
+                    document_paths=paths, audio_path=source)
+                place = self.store.db.execute("SELECT audio_place_id FROM allowed_roots WHERE root_id=?",
+                                              (root_id,)).fetchone()[0]
+                self.assertEqual(bindings.setdefault(folder, place), place)
+            self.assertNotEqual(bindings[parent], bindings[nested])
 
     def test_bound_audio_follows_the_place_after_restore(self):
+        import autobackup
+        import core_conflicts
         import recordings
 
-        source = self.root / "Meeting.WAV"
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.WAV"
         source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
         self.store.create_recording_with_document(
             self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
-            self.review, uid(), self.ctx, root_id=self.root_id, generated_at="2026-12-06T00:00:00Z",
-            audio_path=source)
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-06T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
         before = self.store.get_revision(self.rid, "transcript", 1)["payload_hash"]
+        content = autobackup.content_digest(self.store.db)
         backup = self.base / "portable.sqlite3"
         self.store.backup(backup)
         destination = self.base / "other-place"
         destination.mkdir()
         copied_audio = destination / source.name
         copied_audio.write_bytes(source.read_bytes())
-        with contextlib.closing(storage.open_store(backup)) as restored:
-            restored.rebind_restored_copy({self.root_id: destination}, uid(), self.ctx["author_ref"]["user_id"])
+        unused_root = self.base / "new-documents"
+        unused_root.mkdir()
+        roots = core_conflicts.inspect_backup(backup)["roots"]
+        [place] = [row for row in roots if row["kind"] == "audio"]
+        restored_db = self.base / "restored.sqlite3"
+        core_conflicts.restore_from_backup(backup, restored_db, {place["root_id"]: destination,
+                                                               self.root_id: unused_root},
+                                          self.ctx["author_ref"]["user_id"], replace=False)
+        with contextlib.closing(storage.open_store(restored_db)) as restored:
             self.assertEqual([row["recording_id"] for row in recordings.find_recordings(restored, copied_audio)],
                              [self.rid])
             self.assertEqual(recordings.find_recordings(restored, source), [])
@@ -459,6 +486,9 @@ finally:
             snapshot = restored.get_revision(self.rid, "transcript", 1)
             self.assertEqual(snapshot["payload"]["file"], source.name)
             self.assertEqual(snapshot["payload_hash"], before)
+            result = destination / layout["root"].name / layout["paths"]["md"]
+            self.assertEqual(result.read_bytes(), restored.get_document(self.rid, 1)["md"])
+            self.assertEqual(autobackup.content_digest(restored.db), content)
 
     def test_backup_restore_requires_new_roots_and_installation(self):
         self.create()
