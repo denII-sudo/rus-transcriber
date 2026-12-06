@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -89,18 +90,24 @@ class SnapshotTimeoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source.sqlite3"
             staged = Path(tmp) / "staged.sqlite3"
-            with closing(sqlite3.connect(source)) as writer, closing(sqlite3.connect(source, timeout=0.05)) as reader:
+            with closing(sqlite3.connect(source, check_same_thread=False)) as writer, \
+                    closing(sqlite3.connect(source, timeout=0.05)) as reader:
                 writer.execute("CREATE TABLE sample (value INTEGER)")
                 writer.execute("INSERT INTO sample VALUES (17)")
                 writer.commit()
                 reader.row_factory = sqlite3.Row
                 store = storage.Store(reader)
                 writer.execute("BEGIN EXCLUSIVE")
+                # При регрессии дедлайна снять блокировку, чтобы тест упал, а не завис.
+                release_lock = threading.Timer(5, writer.rollback)
+                release_lock.start()
                 try:
                     with self.assertRaisesRegex(storage.Conflict, "deadline exceeded"):
                         store.snapshot_into(staged, timeout=0.1)
                     self.assertFalse(staged.exists())
                 finally:
+                    release_lock.cancel()
+                    release_lock.join()
                     writer.rollback()
                 store.snapshot_into(staged, timeout=2)
                 with closing(sqlite3.connect(staged)) as snapshot:
