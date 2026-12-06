@@ -98,6 +98,67 @@ class BuildTests(unittest.TestCase):
             buildinfo.write_manifest(self.source, self.target, data_dir=self.target / "data")
         self.assertFalse((self.target / buildinfo.MANIFEST).exists())
 
+    def test_staged_application_copies_only_delivery_and_preserves_existing_app(self):
+        (self.source / "buildinfo.py").write_text("# build identity", encoding="utf-8")
+        (self.source / "install.ps1").write_text("# installer", encoding="utf-8")
+        (self.source / "clip.transcript.md").write_text("outside delivery", encoding="utf-8")
+        app = self.target / "app"
+        app.mkdir()
+        (app / "server.py").write_text("# previous build", encoding="utf-8")
+        expected = buildinfo.delivery_hashes(self.source)
+        del expected["install.ps1"]
+        stage = self.target / "app.new"
+        result = subprocess.run(
+            [sys.executable, "-B", str(REPO / "buildinfo.py"), "--source", str(self.source),
+             "--target", str(self.target), "--stage-app"],
+            check=True, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.stdout.strip(), buildinfo.payload_hash(expected))
+        self.assertEqual(buildinfo.delivery_hashes(stage), expected)
+        self.assertEqual((app / "server.py").read_text(encoding="utf-8"), "# previous build")
+        self.assertFalse((self.target / buildinfo.MANIFEST).exists())
+        self.assertFalse((stage / "install.ps1").exists())
+        self.assertFalse((stage / "clip.transcript.md").exists())
+
+    def test_staged_application_refuses_occupied_stage(self):
+        (self.source / "buildinfo.py").write_text("# build identity", encoding="utf-8")
+        stage = self.target / "app.new"
+        stage.mkdir()
+        note = stage / "note.txt"
+        note.write_text("keep", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            buildinfo.stage_application(self.source, self.target)
+        self.assertEqual(list(stage.iterdir()), [note])
+        self.assertEqual(note.read_text(encoding="utf-8"), "keep")
+
+    def test_staged_application_refuses_a_worktree_and_a_linked_docs_tree(self):
+        (self.source / "buildinfo.py").write_text("# build identity", encoding="utf-8")
+        git_file = self.target / ".git"
+        git_file.write_text("gitdir: synthetic", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Git working copy"):
+            buildinfo.stage_application(self.source, self.target)
+        self.assertFalse((self.target / "app.new").exists())
+        git_file.unlink()
+        docs = self.source / "docs"
+        is_linked = buildinfo._linked
+        with patch.object(buildinfo, "_linked", side_effect=lambda path: path == docs or is_linked(path)):
+            with self.assertRaisesRegex(ValueError, "linked delivery directory"):
+                buildinfo.stage_application(self.source, self.target)
+        self.assertFalse((self.target / "app.new").exists())
+
+    def test_staged_application_does_not_accept_a_changed_source_file(self):
+        (self.source / "buildinfo.py").write_text("# build identity", encoding="utf-8")
+        def changed_copy(src, dst):
+            if Path(src.name).name == "server.py":
+                dst.write(b"different")
+            else:
+                dst.write(src.read())
+        with patch.object(buildinfo.shutil, "copyfileobj", side_effect=changed_copy):
+            with self.assertRaisesRegex(ValueError, "staged payload differs"):
+                buildinfo.stage_application(self.source, self.target)
+        self.assertFalse((self.target / "app").exists())
+        self.assertFalse((self.target / buildinfo.MANIFEST).exists())
+
     def test_metadata_consumers_survive_missing_or_failing_buildinfo(self):
         import runinfo
         import selfcheck

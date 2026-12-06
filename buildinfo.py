@@ -10,12 +10,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
 MANIFEST = "build-info.json"
 INSTALL_OPERATION = "install-operation.json"
 INSTALL_LAYOUT = 1
+APP_STAGE = "app.new"
 INSTALL_ROOT_FILES = ("install.ps1", "install-runtime.psm1", "runtime-versions.json")
 # Top-level program files are taken by suffix, so a new module needs no list entry here
 # or in install.ps1. Service scripts belong in tools/, not in the repository root.
@@ -61,8 +63,8 @@ def release(here):
 
 
 def file_hash(path):
-    if _link(path):
-        raise ValueError("linked delivery entry")
+    if not _regular_file(path):
+        raise ValueError("delivery entry is not a regular file")
     h = hashlib.sha256()
     with path.open("rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
@@ -97,16 +99,22 @@ def delivery_hashes(here, root=None):
     """
     here = Path(here)
     names = [n for n in root_files(here) if root is None or n in root]
-    names += [n for n in DOC_FILES if (here / n).is_file()]
+    docs = here / "docs"
+    if _linked(docs):
+        raise ValueError("linked delivery directory")
+    names += [n for n in DOC_FILES if (here / n).is_file() or _linked(here / n)]
+    def read_error(error):
+        raise error
+
     for sub in SUPPORT_DIRS:
         base = here / sub
-        if _link(base):
+        if _linked(base):
             raise ValueError("linked delivery directory")
         if not base.is_dir():
             continue
-        for root, dirs, files in os.walk(base, followlinks=False):
+        for root, dirs, files in os.walk(base, followlinks=False, onerror=read_error):
             parent = Path(root)
-            if any(_link(parent / d) for d in dirs):
+            if any(_linked(parent / d) for d in dirs):
                 raise ValueError("linked delivery directory")
             dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not d.startswith("."))
             names.extend((parent / n).relative_to(here).as_posix()
@@ -247,6 +255,42 @@ def identity(here):
     elif (here / MANIFEST).exists():
         out["manifest_status"] = "invalid"
     return out
+
+
+def stage_application(source, target):
+    """Populate an exclusive app.new from the verified delivery inventory."""
+    source = Path(os.path.abspath(source))
+    target = Path(os.path.abspath(target))
+    for directory in (source, target):
+        if not directory.is_dir() or any(_linked(part) for part in (directory, *directory.parents)):
+            raise ValueError("source or target is not an ordinary directory")
+    if any((part / ".git").exists() or _linked(part / ".git") for part in (target, *target.parents)):
+        raise ValueError("target lies in a Git working copy")
+    source, target = source.resolve(), target.resolve()
+    if source == target or source in target.parents or target in source.parents:
+        raise ValueError("source and target directories overlap")
+
+    files = {name: digest for name, digest in delivery_hashes(source).items() if name not in INSTALL_ROOT_FILES}
+    if "server.py" not in files or "buildinfo.py" not in files:
+        raise ValueError("source application is incomplete")
+    if len({name.casefold() for name in files}) != len(files):
+        raise ValueError("source contains file names that differ only by case")
+    if any(_inside(source, name) is None for name in files):
+        raise ValueError("unsafe delivery path")
+
+    stage = target / APP_STAGE
+    stage.mkdir()  # A previous attempt or a foreign file cannot be reused or overwritten.
+    for name in files:
+        path = _inside(source, name)
+        dest = _inside(stage, name)
+        if path is None or dest is None or not _regular_file(path):
+            raise ValueError("delivery path changed while staging")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as out, path.open("rb") as src:
+            shutil.copyfileobj(src, out)
+    if delivery_hashes(stage) != files:
+        raise ValueError("staged payload differs from source")
+    return payload_hash(files)
 
 
 def write_manifest(source, target, *, data_dir=None):
@@ -497,6 +541,8 @@ def main():
     p.add_argument("--source", required=True)
     p.add_argument("--target")
     p.add_argument("--data-dir", help="write the manifest for an app layout with this data directory")
+    p.add_argument("--stage-app", action="store_true",
+                   help="build and verify a new app.new under --target")
     p.add_argument("--list-root", action="store_true",
                    help="print top-level program files of --source, one per line")
     p.add_argument("--stale-report", action="store_true",
@@ -510,6 +556,14 @@ def main():
                    help="the same, from a file (install.ps1 uses this: a console with code page 65001 "
                         "puts a BOM at the start of piped input)")
     a = p.parse_args()
+    if a.stage_app:
+        if not a.target or a.data_dir or a.list_root or a.stale_report or a.prune:
+            p.error("--stage-app requires --target without other operations")
+        try:
+            print(stage_application(a.source, a.target))
+        except (OSError, ValueError):
+            p.exit(1, "Build identity: could not prepare app.new.\n")
+        return
     if a.data_dir and (not a.target or a.stale_report or a.prune or a.list_root):
         p.error("--data-dir requires writing a manifest to --target")
     if a.stale_report or a.prune:
