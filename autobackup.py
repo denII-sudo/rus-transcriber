@@ -454,8 +454,8 @@ def _note_missing(manifest, entry, now):
     manifest["copies"].remove(entry)
     if index < manifest["thin_pointer"]:
         manifest["thin_pointer"] = max(1, manifest["thin_pointer"] - 1)
-    manifest["missing"] = (manifest.get("missing") or [])[-19:] + [     # запись целиком: вернут файл — вернётся и она
-        {**{key: value for key, value in entry.items() if key != "replacing"}, "noticed": workday(_now(now))}]
+    manifest.setdefault("missing", []).append(   # запись целиком: вернут файл — вернётся и она
+        {**{key: value for key, value in entry.items() if key != "replacing"}, "noticed": workday(_now(now))})
     print(f"[autobackup] копии {entry['name']} нет на месте — убрана из описи", file=sys.stderr, flush=True)
 
 
@@ -1229,8 +1229,6 @@ def _decide(folder, path, now, tz, config):
     manifest = folder.load_manifest()
     recover(folder, manifest, now)
     today = workday(_now(now), tz)
-    if status.get("checked_workday") == today:
-        return {"state": "done_today"}
     identity = file_identity(path)
     store = storage.open_store_readonly(path)     # живой читатель (T266-14): основной файл и -wal не меняются
     try:
@@ -1249,6 +1247,8 @@ def _decide(folder, path, now, tz, config):
             folder.save_status(status)
         if other:
             raise Failure("other_base")
+        if status.get("checked_workday") == today:
+            return {"state": "done_today"}
         confirm_asides(folder, manifest, current)   # T294-14: возвращённая прежняя копия — по своей базе
         if set_aside_resized(folder, manifest):   # T294-8: после сверки базы; в этот раз ничего не удаляется
             raise Failure("changed")
@@ -1555,6 +1555,8 @@ def answer(choice, limit_gb=None, path=None):
                 raise storage.Busy("файл копии занят другой программой — перенос не закончен, повторится при "
                                    "следующем запуске программы") from failure
             status.pop("question", None)
+            status.pop("checked_workday", None)
+            status.pop("content_checked_workday", None)
             if (status.get("last_failure") or {}).get("kind") == "other_base":
                 status.pop("last_failure")
             folder.save_status(status)

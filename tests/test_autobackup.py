@@ -1800,6 +1800,31 @@ class DailyTests(unittest.TestCase):
         folder = folder or self.folder.path
         return {p.name: autobackup._sha256(p) for p in folder.iterdir() if autobackup.NAME_RE.match(p.name)}
 
+    def test_recreated_base_is_noticed_and_backed_up_on_the_same_workday(self):
+        day = date(2030, 3, 4)
+        self.write(local(day, 9))
+        self.assertEqual(self.launch(local(day, 10))["state"], "added")
+        before = self.copy_hashes()
+        self.recreate_base()
+        self.write(local(day, 11))
+        self.assertEqual(self.launch(local(day, 12)), {"state": "failed", "kind": "other_base"})
+        self.assertEqual(self.copy_hashes(), before)
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        self.assertEqual(self.launch(local(day, 13))["state"], "added")
+        previous = self.folder.path / self.manifest()["previous"][0]["folder"]
+        self.assertEqual(self.copy_hashes(previous), before)
+
+    def test_missing_history_keeps_the_first_of_twenty_one_copies(self):
+        start = date(2030, 3, 4)
+        entries = [{"name": f"state-{start + timedelta(days=n)}.sqlite3"} for n in range(21)]
+        manifest = {"copies": entries.copy(), "thin_pointer": 1}
+        with mock.patch("sys.stderr"):
+            for entry in entries:
+                autobackup._note_missing(manifest, entry, local(start, 12))
+        self.assertEqual([entry["name"] for entry in manifest["missing"]],
+                         [entry["name"] for entry in entries])
+
     def test_recreated_base_does_not_push_out_copies_of_the_previous_one(self):
         """M-1: база пересоздана (другой store_id) — её копии не встают в одну ротацию с прежними: ни одна прежняя
         не удалена и не заменена, человек видит вопрос; по ответу прежние уходят в previous-*, резерв продолжается."""
