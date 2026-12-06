@@ -324,31 +324,58 @@ function Get-VerifiedFile([string]$Url, [string]$Dest, [string]$Algorithm, [stri
         throw "Скачанный файл не прошёл проверку $Algorithm (хэш не совпал с закреплённым): $Url"
     }
 }
-# Распаковка записей архива под префиксом $Prefix (например "tools/") в $Dest. Имена с «..», абсолютные, с диском
-# или «:» и всё, что после разбора выходит из $Dest, — отказ. Возвращает число файлов.
+# Проверяем весь архив до записи. Папки создаём только для выбранных обычных файлов.
 function Expand-ZipEntries([string]$Zip, [string]$Dest, [string]$Prefix = "") {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $root = [IO.Path]::GetFullPath($Dest).TrimEnd("\") + "\"
     $archive = [IO.Compression.ZipFile]::OpenRead($Zip)
     try {
-        $count = 0
-        foreach ($e in $archive.Entries) {
-            $name = $e.FullName
-            if ($Prefix -and -not $name.StartsWith($Prefix, [StringComparison]::Ordinal)) { continue }
-            $rel = $name.Substring($Prefix.Length)
-            if (-not $rel -or $rel.EndsWith("/")) { continue }
-            if ($rel -match '(^|[\\/])\.\.([\\/]|$)' -or $rel -match '^[\\/]' -or $rel.Contains(":")) {
-                throw "Небезопасное имя записи в архиве: $name"
+        $targets = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName.Replace('\', '/')
+            $isDirectory = $name.EndsWith('/')
+            $unixType = ($entry.ExternalAttributes -shr 16) -band 0xF000
+            $dosAttributes = $entry.ExternalAttributes -band 0xFFFF
+            if (($dosAttributes -band [IO.FileAttributes]::ReparsePoint) -or
+                ($unixType -ne 0 -and $unixType -ne $(if ($isDirectory) { 0x4000 } else { 0x8000 })) -or
+                ($isDirectory -and $entry.Length -ne 0) -or
+                (-not $isDirectory -and ($dosAttributes -band [IO.FileAttributes]::Directory))) {
+                throw "Запись архива не является обычным файлом или каталогом: $name"
             }
-            $target = [IO.Path]::GetFullPath((Join-Path $root ($rel -replace '/', '\')))
+            $parts = $name.TrimEnd('/') -split '/'
+            foreach ($part in $parts) {
+                if (-not $part -or $part.EndsWith('.') -or $part.EndsWith(' ') -or
+                    $part.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
+                    $part -match '^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\.|$)') {
+                    throw "Небезопасное имя записи в архиве: $name"
+                }
+            }
+            if ($isDirectory -or ($Prefix -and -not $name.StartsWith($Prefix, [StringComparison]::Ordinal))) { continue }
+            $relative = $name.Substring($Prefix.Length)
+            $target = [IO.Path]::GetFullPath((Join-Path $root ($relative -replace '/', '\')))
             if (-not $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
                 throw "Запись архива выходит за папку назначения: $name"
             }
-            New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force | Out-Null
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)
-            $count++
+            if ($targets.ContainsKey($target)) { throw "Повтор записи в архиве: $name" }
+            $targets.Add($target, $entry)
         }
-        return $count
+        foreach ($target in $targets.Keys) {
+            Assert-NoInstallLinks $target
+            if (Test-Path -LiteralPath $target) { throw "Файл назначения уже существует: $target" }
+            $parent = Split-Path $target -Parent
+            while ($parent.Length -ge $root.Length) {
+                if ($targets.ContainsKey($parent) -or (Test-Path -LiteralPath $parent -PathType Leaf)) {
+                    throw "Файл находится на месте каталога назначения: $parent"
+                }
+                $parent = Split-Path $parent -Parent
+            }
+        }
+        foreach ($target in $targets.Keys) {
+            Assert-NoInstallLinks $target
+            New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force -ErrorAction Stop | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($targets[$target], $target, $false)
+        }
+        return $targets.Count
     } finally { $archive.Dispose() }
 }
 # Что на самом деле видит Python из $PyExe: версия, разрядность, SQLite и лежит ли загруженная sqlite3.dll в DLLs\

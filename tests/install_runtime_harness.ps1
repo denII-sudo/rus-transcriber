@@ -65,10 +65,15 @@ Check "download: locked file stays intact, temporary download removed" ((Test-Fi
 
 # ---------- безопасная распаковка ----------
 Add-Type -AssemblyName System.IO.Compression
-function New-TestZip([string]$Path, [string[]]$Names) {
+function New-TestZip([string]$Path, [string[]]$Names, [hashtable]$Attributes = @{}) {
     $fs = [IO.File]::Create($Path); $za = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Create)
     foreach ($n in $Names) {
-        $e = $za.CreateEntry($n); $w = New-Object IO.StreamWriter($e.Open()); $w.Write("x " + $n); $w.Dispose()
+        $e = $za.CreateEntry($n)
+        if ($Attributes.ContainsKey($n)) { $e.ExternalAttributes = $Attributes[$n] }
+        if ($n.EndsWith('/')) { continue }
+        $w = New-Object IO.StreamWriter($e.Open())
+        $w.Write("x " + $n)
+        $w.Dispose()
     }
     $za.Dispose(); $fs.Dispose()
 }
@@ -82,9 +87,33 @@ foreach ($bad in @("tools/../../evil.txt", "tools/..\..\evil2.txt", "tools//abs.
     $zb = Join-Path $base "bad.zip"; Remove-Item $zb -Force -ErrorAction SilentlyContinue
     New-TestZip $zb @("tools/fine.txt", $bad)
     $xb = Join-Path $base ("xb" + [guid]::NewGuid().ToString("N").Substring(0, 6))
-    Check "unzip: refuses unsafe name $bad" (Throws { Expand-ZipEntries $zb $xb "tools/" })
+    Check "unzip: refuses unsafe name $bad before extracting anything" (
+        (Throws { Expand-ZipEntries $zb $xb "tools/" }) -and -not (Test-Path -LiteralPath $xb))
 }
 Check "unzip: nothing written outside the destination" (-not (Test-Path (Join-Path $base "evil.txt")) -and -not (Test-Path (Join-Path $base "evil2.txt")) -and -not (Test-Path "C:\evil3.txt"))
+
+$unsafeArchives = @(
+    @{ name = "unix symlink outside prefix"; entries = @("tools/fine.txt", "other/link"); attrs = @{ "other/link" = (0xA000 -shl 16) } },
+    @{ name = "Windows reparse point"; entries = @("tools/fine.txt", "tools/link"); attrs = @{ "tools/link" = 0x400 } },
+    @{ name = "duplicate target"; entries = @("tools/File.txt", "tools/file.txt"); attrs = @{} },
+    @{ name = "file where a directory is needed"; entries = @("tools/pkg", "tools/pkg/file.txt"); attrs = @{} }
+)
+foreach ($case in $unsafeArchives) {
+    $id = [guid]::NewGuid().ToString("N")
+    $zip = Join-Path $base "$id.zip"
+    $target = Join-Path $base $id
+    New-TestZip $zip $case.entries $case.attrs
+    Check "unzip: refuses $($case.name) before extracting anything" (
+        (Throws { Expand-ZipEntries $zip $target "tools/" }) -and -not (Test-Path -LiteralPath $target))
+}
+$existing = Join-Path $base "existing"
+New-Item -ItemType Directory -Path $existing | Out-Null
+$existingFile = Join-Path $existing "python.exe"
+[IO.File]::WriteAllText($existingFile, "existing")
+Check "unzip: refuses to overwrite an existing file" (
+    (Throws { Expand-ZipEntries $z1 $existing "tools/" }) -and
+    [IO.File]::ReadAllText($existingFile) -eq "existing" -and
+    -not (Test-Path -LiteralPath (Join-Path $existing "DLLs")))
 
 # ---------- что видит Python ----------
 $fix = Get-Content (Join-Path $Fixtures "spec.json") -Raw -Encoding UTF8 | ConvertFrom-Json
