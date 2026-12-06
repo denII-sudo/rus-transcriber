@@ -20,6 +20,7 @@ import uuid
 from urllib.parse import quote
 
 SESSION_PAGES = 10  # session.list pages of 100 per checkout; more is treated as unverifiable
+RECENT_HOURS = 24  # inventory: a checkout whose HEAD moved this recently may belong to a live session
 
 
 def command(args, cwd=None, timeout=30):
@@ -200,6 +201,26 @@ def worktree_entries(repo_root):
                 entry["locked"] = True
         entries.append(entry)
     return entries
+
+
+def head_moved(path):
+    """When HEAD of this checkout last moved (its reflog, else its HEAD file); read only."""
+    for name in ("logs/HEAD", "HEAD"):
+        p = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", name))
+        if p.exists():
+            return p.stat().st_mtime
+    raise RuntimeError("no HEAD")
+
+
+def in_main(path, head):
+    """Is this commit already in the last fetched origin/main? No fetch: a stale ref only keeps more."""
+    p = subprocess.run(["git", "--no-optional-locks", "-C", str(path), "merge-base",
+                        "--is-ancestor", head, "refs/remotes/origin/main"],
+                       capture_output=True, timeout=30,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if p.returncode not in (0, 1):
+        raise RuntimeError("command failed")
+    return p.returncode == 0
 
 
 def pr_state(repo, branch, head):
@@ -553,7 +574,9 @@ class Manager:
             if isinstance(r, dict) and isinstance(r.get("cwd"), str) and not r.get("removed"):
                 records[norm_path(r["cwd"])] = r
         rows = []
-        for repo in self.config["repos"]:
+        # `survey` repositories are only listed here: hooks, register and sweep never see them.
+        for repo, survey in ([(r, False) for r in self.config["repos"]] +
+                             [(r, True) for r in self.config.get("survey", [])]):
             excluded = {norm_path(p) for p in repo.get("excluded", [])}
             try:
                 entries = worktree_entries(repo["root"])
@@ -564,10 +587,11 @@ class Manager:
                 path = e["path"]
                 exists = Path(path).exists()
                 try:
-                    managed = index > 0 and safe_checkout(repo["root"], path)
+                    managed = index > 0 and not survey and safe_checkout(repo["root"], path)
                 except OSError:
                     managed = False
-                kind = "main-clone" if index == 0 else ("managed-root" if managed else "outside-roots")
+                kind = ("main-clone" if index == 0 else "survey-only" if survey
+                        else "managed-root" if managed else "outside-roots")
                 changes = None
                 if exists:
                     try:
@@ -577,8 +601,11 @@ class Manager:
                         pass
                 key = norm_path(path)
                 record = records.get(key)
-                registration = ("-" if index == 0 else "excluded" if key in excluded
+                registration = ("-" if index == 0 else "survey-only" if survey
+                                else "excluded" if key in excluded
                                 else "registered" if record else "unregistered")
+                if survey:
+                    record = None  # Another repository: this registry says nothing about it.
                 owner_active = False
                 if record and record.get("tool") == "claude" and record.get("owner"):
                     try:
@@ -592,13 +619,25 @@ class Manager:
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError,
                             subprocess.SubprocessError):
                         pr = "unknown"
+                # Content already in origin/main (e.g. a detached copy whose work was pushed to
+                # main without a PR) and HEAD idle for a day; unknown counts as recent / not in main.
+                merged_main, recent = None, True
+                if index > 0 and exists and e["head"]:
+                    try:
+                        merged_main = in_main(path, e["head"])
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
+                    try:
+                        recent = time.time() - head_moved(path) < RECENT_HOURS * 3600
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
                 if index == 0:
                     hint = "ok" if e["branch"] == "main" and changes == 0 else "check"
                 elif not exists:
                     hint = "check"
-                elif e["locked"] or owner_active or changes != 0:
+                elif e["locked"] or owner_active or changes != 0 or recent:
                     hint = "keep"
-                elif pr == "merged":
+                elif pr == "merged" or merged_main:
                     hint = "review-removal"
                 else:
                     hint = "keep"
@@ -606,7 +645,8 @@ class Manager:
                              "head": (e["head"] or "")[:12], "detached": e["detached"],
                              "locked": e["locked"], "missing": not exists, "changes": changes,
                              "registration": registration, "owner_active": owner_active,
-                             "pr": pr, "hint": hint})
+                             "pr": pr, "in_main": merged_main, "recent": recent if index else None,
+                             "hint": hint})
         return rows
 
 
