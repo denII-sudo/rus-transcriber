@@ -1009,7 +1009,8 @@ def _append_locked(json_path, parts, skipped, clips_rel, pd, portion=None):
         raise RuntimeError("пакет относится к другой стенограмме")
     store = _read_answers(json_path, {"version": man["version"], "answers": {}, "conflicts": [], "rejected": []})
     if portion:
-        why = portion_gate(store, man, data, adding={new["id"] for _, new, *_ in parts})
+        in_pack = {it.get("id") for it in man.get("items") or []}      # TR51-7: уже записанное другим вызовом
+        why = portion_gate(store, man, data, adding={new["id"] for _, new, *_ in parts} - in_pack)
         if why:
             raise PortionRefused(why)
     stale = source_unavailable_ids(man, transcript_revisions(json_path))

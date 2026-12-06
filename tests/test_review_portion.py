@@ -161,6 +161,57 @@ class Portion(six.Case):
                 self.build(jp, minutes=5)
             self.assertEqual(base.ids(jp), ["r4"])
 
+    def test_parallel_build_with_overlapping_plan_is_refused(self):
+        """TR51-7: пока резались клипы, другая сборка записала место из нашего же плана без ответа — под замком
+        отказ, а не расширение незавершённой порции."""
+        real_append, real_clip = review_pack.append_cards, review_pack._attach_clip
+        state = {"jp": None, "raced": False}
+
+        def append(jp, cards, **kw):
+            state["jp"], state["first"] = jp, cards[0]
+            return real_append(jp, cards, **kw)
+
+        def clip(*args, **kw):
+            if not state["raced"]:
+                state["raced"] = True
+                real_append(state["jp"], [state["first"]])
+            return real_clip(*args, **kw)
+
+        with files(data(), qs=[]) as (jp, _md, _version), mock.patch.dict(priority.ESTIMATES, SLOW),                 mock.patch.object(review_pack, "append_cards", side_effect=append),                 mock.patch.object(review_pack, "_attach_clip", side_effect=clip):
+            with self.assertRaisesRegex(core.CoreError, "Прежняя порция не завершена: 1"):
+                self.build(jp, minutes=5)
+            self.assertEqual(len(base.ids(jp)), 1)
+
+    def test_rebuild_after_skipped_cards_reaches_the_rest(self):
+        """TR51-8: пакет полон, первая карточка с ответом осталась открытой — пересборка даёт остаток, не её же."""
+        with files(data(second_gap=True), qs=[]) as (jp, md, version),                 mock.patch.object(review_pack, "APPEND_LIMIT", 1):
+            self.assertEqual(self.build(jp, minutes=5)["portion"]["placed"], ["late"])
+            self.save(jp, version, "late", text="")
+            self.apply(jp, md)
+            rep = self.build(jp, minutes=5, rebuild=True)["portion"]
+            self.assertEqual(rep["placed"], ["late2"])
+            self.assertEqual(rep["number"], 1)
+
+    def test_long_gaps_stay_when_the_pack_limit_cuts_the_portion(self):
+        """TR51-8: при лимите выпадают сначала прочие места, пропуски от 2 с остаются."""
+        with files(data(second_gap=True), qs=[]) as (jp, _md, _version),                 mock.patch.object(review_pack, "APPEND_LIMIT", 2):
+            rep = self.build(jp, minutes=5)["portion"]
+            self.assertEqual(sorted(rep["placed"]), ["late", "late2"])
+            self.assertFalse(rep.get("gaps_over_limit"))
+
+    def test_new_pack_keeps_room_for_pending_contradictions(self):
+        """TR51-9: новый пакет сам дописывает ожидающие противоречия — порция оставляет им место в лимите."""
+        import transcript
+        import vocab
+        real = transcript.contradiction_pending
+        with files(data(second_gap=True), qs=[]) as (jp, _md, _version),                 mock.patch.object(review_pack, "APPEND_LIMIT", 2),                 mock.patch.object(transcript, "contradiction_pending",
+                                  side_effect=lambda it: it.get("id") == "r3" or real(it)):
+            d = transcript.load(jp)
+            places = [p for p in d["review"] if transcript.place_unresolved(p) and p["id"] != "r3"]
+            chosen, info = core._portion_places(jp, d, places, vocab.priority_context(d), 5, False)
+            self.assertEqual([p["id"] for p in chosen], ["late"])
+            self.assertEqual(info["gaps_over_limit"], ["late2"])
+
     def test_overlap_without_important_word_is_counted_apart(self):
         extra = data()
         extra["review"].append({"id": "ov", "status": "open", "t": 3.0, "t1": 3.0, "t2": 3.0, "w1": 1,

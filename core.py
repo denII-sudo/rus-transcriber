@@ -1181,7 +1181,8 @@ def _portion_places(jp, data, places, context, minutes, rebuild):
     """Места порции по минутам (priority.plan) -> (места в порядке показа, сведения для отчёта). Следующая
     порция — только когда ответы прежних карточек применены и у каждой открытой карточки пакета есть ответ
     (review_pack.portion_gate, и при rebuild). Места, уже стоящие в пакете, в план не берутся; rebuild начинает
-    пакет заново, и открытые места прежнего пакета снова в очереди."""
+    пакет заново: открытые места прежнего пакета с ответом (пропуск, невнесённый ответ) — когда других нет.
+    Лимит пакета считает противоречия, которые новый пакет дописывает сам; сверх лимита пропуски от 2 с остаются."""
     import math
     import priority
     import review_pack as P
@@ -1196,25 +1197,43 @@ def _portion_places(jp, data, places, context, minutes, rebuild):
         minutes = math.nan
     if not math.isfinite(minutes) or minutes < priority.MIN_MINUTES:
         raise CoreError(f"minutes — число минут от {priority.MIN_MINUTES} или \"recommended\"")
+    import transcript as T
     man = P.manifest(jp)
     if man and man.get("recording_id") and man["recording_id"] != data.get("recording_id"):
         man = None
+    handled = set()
     if man:
-        why = P.portion_gate(P.answers_state(jp), man, data)
+        store = P.answers_state(jp)
+        why = P.portion_gate(store, man, data)
         if why:
             raise CoreError(why)
+        states = P.answer_states_of(store, man)
+        handled = {it.get("id") for it in man.get("items") or [] if it.get("id") in states}
     if rebuild:
         man = None
     in_pack = {it.get("id") for it in (man or {}).get("items") or []}
     candidates = [place for place in places if place["id"] not in in_pack]
+    if rebuild:
+        # TR51-8: места с ответом в прежнем пакете (пропуск, ответ, который внести не удалось) — после всех прочих,
+        # иначе пересборка снова выдала бы те же первые места и остаток за лимитом не стал бы достижим.
+        fresh = [place for place in candidates if place["id"] not in handled]
+        candidates = fresh or candidates
     plan = priority.plan(candidates, minutes, seed=str(data.get("recording_id") or ""), context=context,
                          first_portion=not in_pack)
-    room = max(0, P.APPEND_LIMIT - len(in_pack))
     chosen = [row["id"] for row in plan["selected"]]
     by_id = {place["id"]: place for place in candidates}
-    over = chosen[room:]
-    gaps_over = [aid for aid in over if priority.assess(by_id[aid], context)["signs"]["long_gap"]]
-    chosen = chosen[:room]
+    gap = {aid for aid in chosen if priority.assess(by_id[aid], context)["signs"]["long_gap"]}
+    room = max(0, P.APPEND_LIMIT - len(in_pack))
+    auto = set()
+    if not in_pack:
+        # TR51-9: новый пакет сам дописывает ожидающие противоречия (review_pack._build_pack) — они в лимите.
+        auto = {p.get("id") for p in data.get("review") or [] if T.contradiction_pending(p)}
+        room = max(0, room - len(auto - set(chosen)))
+    # Сверх лимита выпадают сначала прочие места: противоречия, затем пропуски от 2 с остаются (TR51-8).
+    keep = set(sorted(chosen, key=lambda aid: (aid not in auto, aid not in gap))[:room])
+    over = [aid for aid in chosen if aid not in keep]
+    gaps_over = [aid for aid in over if aid in gap]
+    chosen = [aid for aid in chosen if aid in keep]
     number = (((man or {}).get("portion") or {}).get("number") or 0) + 1 if in_pack else 1
     return [by_id[aid] for aid in chosen], {"marker": {"number": number, "minutes": minutes},
         "minutes": minutes, "recommended_minutes": recommended, "first": not in_pack,
