@@ -368,19 +368,31 @@ class Manager:
             write_json(p, data)
         return {"status": "released"}
 
+    def session_page(self, data, cursor=None):
+        page = self.api("session.list", directory=data["cwd"], limit=100,
+                        **({"cursor": cursor} if cursor else {}))
+        rows = page.get("data") if isinstance(page, dict) else None
+        if not isinstance(rows, list):
+            raise RuntimeError("unexpected session page")
+        return rows, (page.get("cursor") or {}).get("next")
+
     def opencode_sessions(self, data):
         sessions, cursor = [], None
-        for _ in range(SESSION_PAGES):
-            page = self.api("session.list", directory=data["cwd"], limit=100,
-                            **({"cursor": cursor} if cursor else {}))
-            sessions += page["data"]
-            cursor = (page.get("cursor") or {}).get("next")
+        for read in range(SESSION_PAGES):
+            rows, cursor = self.session_page(data, cursor)
+            sessions += rows
             # OpenCode 2.4 returns a next cursor even on the last page: an empty page ends the list.
-            if not page["data"] or not cursor:
+            if not rows or not cursor:
                 break
         else:
             raise RuntimeError("too many sessions")
-        own = self.api("session.get", sessionID=data["session"])["data"]
+        if read:
+            # The list is ordered by update time and not frozen: a session updated while
+            # paging moves in front of the pages already read. Read the first page again.
+            fresh = {s["id"]: s for s in sessions}
+            fresh.update((s["id"], s) for s in self.session_page(data)[0])
+            sessions = list(fresh.values())
+        own =self.api("session.get", sessionID=data["session"])["data"]
         if own["location"]["directory"] == data["cwd"] and all(s["id"] != own["id"] for s in sessions):
             sessions.append(own)
         for s in sessions:
