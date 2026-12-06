@@ -326,23 +326,6 @@ class Manager:
             (p / sub).mkdir(exist_ok=True)
         return p
 
-    def leftover_sandbox(self, data):
-        """The sandbox of a removed task that nothing else can claim now, for the report.
-
-        The cleaner never deletes sandboxes: the session and the OpenCode shell hook write to them
-        without any lock, so no order of checks proves one unused. A sandbox stays for review by
-        a person; this only names it. A path in use again (a checkout there or a live binding to
-        it) means the sandbox may already be a new task's: then it is not named as left over.
-        """
-        p = self.sandbox_path(data["cwd"])
-        if not p.exists() or Path(data["cwd"]).exists():
-            return None
-        for other_path in self.state.glob("*.json"):
-            other = json.loads(other_path.read_text(encoding="utf-8"))
-            if isinstance(other, dict) and other.get("cwd") == data["cwd"] and not other.get("removed"):
-                return None
-        return p
-
     def api(self, operation, body=None, **params):
         args = [self.config["opencode"], "api", operation]
         for k, v in params.items():
@@ -523,12 +506,11 @@ class Manager:
         """Under registry.lock: after 30 days, the record of a removed task.
 
         The record was read before the lock; if the session registered again since, the file
-        holds its new binding and stays. While its sandbox is left over, the record stays too:
-        it is what names the sandbox in the report.
+        holds its new binding and stays.
         """
         if json.loads(path.read_text(encoding="utf-8")) != data:
             raise ValueError("task record changed during verification")
-        if time.time() - path.stat().st_mtime > 30 * 86400 and not self.leftover_sandbox(data):
+        if time.time() - path.stat().st_mtime > 30 * 86400:
             path.unlink()  # Bounded retention for completed task metadata, never for checkouts.
 
     def remove_checkout(self, path, data, repo, info, sessions, pr):
@@ -609,13 +591,16 @@ class Manager:
                                 "status": status, "reason": reason})
                 continue
             entry = {"task": p.stem, "branch": branch, "cwd": cwd, "status": status}
-            if status in ("removed", "removed-branch-kept", "already-removed"):
+            if status in ("removed", "removed-branch-kept"):
+                # The cleaner never deletes sandboxes: the session and the OpenCode shell hook
+                # write to them without any lock, so no order of checks proves one unused. It is
+                # named once, in the pass that removed its checkout; later, `inventory` lists it.
                 try:
-                    left = self.leftover_sandbox(record)
-                except (OSError, ValueError, KeyError, TypeError):
-                    left = None  # Only a note for the report; the status itself is verified.
-                if left:
-                    entry["sandbox"] = str(left)
+                    left = self.sandbox_path(cwd)
+                    if left.exists() and not Path(cwd).exists():
+                        entry["sandbox"] = str(left)
+                except OSError:
+                    pass  # Only a note for the report; the status itself is verified.
             results.append(entry)
         write_json(self.state / "last-sweep.result", {"time": time.time(), "results": results})
         return results
@@ -634,6 +619,8 @@ class Manager:
 
         `hint` is only a suggestion for a human: review-removal | keep | check | ok.
         Any check that cannot be made leaves the worktree on keep/check, never on removal.
+        Task sandboxes that neither a live record nor an existing worktree claims are listed
+        after the worktrees (`sandbox-leftover`, hint `check`): never deleted here.
         """
         records, owners = {}, {}
         for p in self.state.glob("*.json"):
@@ -645,7 +632,7 @@ class Manager:
                 key = norm_path(r["cwd"])
                 records[key] = r
                 owners.setdefault(key, []).append(p)
-        rows = []
+        rows, in_use = [], set()
         # `survey` repositories are only listed here: hooks, register and sweep never see them.
         for repo, survey in ([(r, False) for r in self.config["repos"]] +
                              [(r, True) for r in self.config.get("survey", [])]):
@@ -672,6 +659,8 @@ class Manager:
                     except (OSError, RuntimeError, subprocess.SubprocessError):
                         pass
                 key = norm_path(path)
+                if exists:
+                    in_use.add(self.sandbox_path(path).name)
                 record = records.get(key)
                 registration = ("-" if index == 0 else "survey-only" if survey
                                 else "excluded" if key in excluded
@@ -714,6 +703,14 @@ class Manager:
                              "locked": e["locked"], "missing": not exists, "changes": changes,
                              "registration": registration, "owner_active": owner_active,
                              "pr": pr, "in_main": merged_main, "hint": hint})
+        in_use.update(self.sandbox_path(r["cwd"]).name for r in records.values())
+        sandboxes = self.state / "sandboxes"
+        for p in sorted(sandboxes.iterdir()) if sandboxes.is_dir() else []:
+            if p.name not in in_use:
+                rows.append({"kind": "sandbox-leftover", "worktree": str(p), "branch": None,
+                             "head": "", "detached": False, "locked": False, "missing": False,
+                             "changes": None, "registration": "-", "owner_active": False,
+                             "pr": "-", "in_main": None, "hint": "check"})
         return rows
 
 

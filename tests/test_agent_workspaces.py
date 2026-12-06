@@ -396,24 +396,50 @@ class HousekeepingTests(unittest.TestCase):
                 yield
         return patch.object(aw, "registry_lock", racing)
 
-    def test_left_over_sandbox_is_reported_and_keeps_its_record(self):
-        # T355-5, T355-8: with the checkout gone the path is free, and a new checkout's shell hook
-        # may already be filling the same sandbox, without registration or any lock. So the
-        # sandbox stays and is named for review; its record stays while it does.
-        sandbox = self.removed_task()
-        (sandbox / "data" / "hook-work.txt").write_text("new", encoding="utf-8")
+    def test_sandbox_named_once_then_record_expires_and_inventory_lists_it(self):
+        # T355-8, T355-10: the sandbox is never deleted and is named only in the pass that removed
+        # its checkout; the record still expires after 30 days, and `inventory` keeps showing it.
+        sandbox = self.m.sandbox_path(self.cwd)
         result = self.m.sweep(True)[0]
-        self.assertEqual((result["status"], result["sandbox"]), ("already-removed", str(sandbox)))
-        self.assertTrue((sandbox / "data" / "hook-work.txt").exists())
-        self.assertTrue(self.path.exists())
+        self.assertEqual((result["status"], result["sandbox"]), ("removed", str(sandbox)))
         report = self.root / "reports" / "daily.log"
         aw.write_report(report, True, [result])
-        self.assertIn("kept for review: " + str(sandbox).replace("\\", "\\\\"),
-                      report.read_text(encoding="utf-8"))
-        remove_tree(sandbox)  # A person reviewed and removed it.
-        result = self.m.sweep(True)[0]
-        self.assertNotIn("sandbox", result)
+        line = report.read_text(encoding="utf-8").splitlines()[-1]
+        task = json.loads(line[len(aw.REPORT_PREFIX):])["tasks"][0]
+        self.assertEqual(task["sandbox"], "kept for review: " + str(sandbox))
+        (sandbox / "data" / "hook-work.txt").write_text("new", encoding="utf-8")
+        again = self.m.sweep(True)[0]
+        self.assertEqual(again["status"], "already-removed")
+        self.assertNotIn("sandbox", again)
+        old = time.time() - 31 * 86400
+        os.utime(self.path, (old, old))
+        self.assertEqual(self.m.sweep(True)[0]["status"], "already-removed")
         self.assertFalse(self.path.exists())
+        self.assertTrue((sandbox / "data" / "hook-work.txt").exists())
+        rows = [r for r in self.m.inventory(github=False) if r["kind"] == "sandbox-leftover"]
+        self.assertEqual([(r["worktree"], r["hint"]) for r in rows], [(str(sandbox), "check")])
+        self.assertTrue((sandbox / "data" / "hook-work.txt").exists())
+
+    def test_inventory_lists_only_unclaimed_sandboxes(self):
+        # T355-13: a sandbox a shell hook made after its record expired belongs to no one.
+        orphan = self.m.state / "sandboxes" / "0123456789ab"
+        (orphan / "data").mkdir(parents=True)
+        rows = self.m.inventory(github=False)
+        self.assertEqual([r["worktree"] for r in rows if r["kind"] == "sandbox-leftover"],
+                         [str(orphan)])
+        self.assertTrue(self.m.sandbox_path(self.cwd).exists())
+        self.assertTrue(orphan.exists())
+
+    def test_broken_other_record_does_not_block_expiry(self):
+        # T355-12: one unreadable record must not stop old removed records from expiring.
+        self.removed_task()
+        broken = self.m.state / "broken.json"
+        broken.write_text("{", encoding="utf-8")
+        results = {r["task"]: r for r in self.m.sweep(True)}
+        self.assertEqual(results[self.path.stem]["status"], "already-removed")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(results["broken"]["status"], "kept-unverified")
+        self.assertTrue(broken.exists())
 
     def test_failed_checkout_removal_keeps_sandbox(self):
         # T355-7: the session came back after the last check and wrote to its sandbox, then the
@@ -444,9 +470,11 @@ class HousekeepingTests(unittest.TestCase):
                 (sandbox / "data" / "hook-work.txt").write_text("new", encoding="utf-8")
             return out
         with patch.object(aw, "git", side_effect=reuse_path):
-            self.assertEqual(self.m.sweep_one(self.path, True), "removed")
+            result = self.m.sweep(True)[0]
+        self.assertEqual(result["status"], "removed")
+        self.assertNotIn("sandbox", result)  # The path is a new checkout's again.
         self.assertTrue((sandbox / "data" / "hook-work.txt").exists())
-        self.assertIsNone(self.m.leftover_sandbox(json.loads(self.path.read_text(encoding="utf-8"))))
+        self.assertNotIn(str(sandbox), [r["worktree"] for r in self.m.inventory(github=False)])
         self.assertTrue((self.cwd / "file.txt").exists())
 
     def test_rebinding_before_lock_keeps_new_record(self):
