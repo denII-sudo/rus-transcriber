@@ -929,7 +929,7 @@ def _check_schema(db):
     try:
         rows = db.execute("SELECT schema_version FROM store_meta").fetchall()
         if len(rows) != 1 or rows[0][0] != SCHEMA_VERSION:
-            raise UnsupportedSchema("unsupported schema")
+            raise UnsupportedSchema(f"Несовместимая схема базы записей. Требуется схема v{SCHEMA_VERSION}.")
         names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not required <= names:
             raise UnsupportedSchema("required tables missing")

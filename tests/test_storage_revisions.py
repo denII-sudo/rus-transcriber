@@ -164,15 +164,17 @@ class StorageTests(unittest.TestCase):
         self.store.close()
         with self.assertRaises(FileExistsError):
             storage.initialize(self.path)
-        db = sqlite3.connect(self.path)
-        db.execute("UPDATE store_meta SET schema_version=999")
-        db.commit()
-        db.close()
-        with self.assertRaises(storage.UnsupportedSchema):
-            storage.open_store(self.path)
-        db = sqlite3.connect(self.path)
-        self.assertEqual(db.execute("SELECT schema_version FROM store_meta").fetchone()[0], 999)
-        db.close()
+        for version in (storage.SCHEMA_VERSION - 1, 999):
+            with self.subTest(version=version):
+                db = sqlite3.connect(self.path)
+                try:
+                    db.execute("UPDATE store_meta SET schema_version=?", (version,))
+                    db.commit()
+                    with self.assertRaisesRegex(storage.UnsupportedSchema, "Несовместимая схема"):
+                        storage.open_store(self.path)
+                    self.assertEqual(db.execute("SELECT schema_version FROM store_meta").fetchone()[0], version)
+                finally:
+                    db.close()
         self.store = storage.initialize(Path(self.temp.name) / "other.sqlite3")
 
     def test_corruption_detected_and_no_create_on_open(self):
