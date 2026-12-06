@@ -74,10 +74,18 @@ $st = Get-SourceState $plain
 Check "source: folder without git is accepted" (-not $st.git -and $st.reviewed)
 $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
 function GitQuiet([string]$repo) { & git -C $repo -c user.name=synthetic -c user.email=synthetic@example.invalid -c core.hooksPath= -c commit.gpgsign=false -c core.autocrlf=false @args 2>&1 | Out-Null }
+function Copy-InstallSource([string]$destination) {
+    $sourceRoot = Split-Path $Script -Parent
+    foreach ($name in @("runtime-versions.json", "install-runtime.psm1")) {
+        Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination $destination
+    }
+    Copy-Item -LiteralPath $Script -Destination (Join-Path $destination "install.ps1")
+    Copy-Item -LiteralPath (Join-Path $vdir "server.py") -Destination $destination
+}
 function New-Repo([string]$name) {
     $r = Join-Path $base $name; New-Item -ItemType Directory $r | Out-Null
     & git init -q $r 2>&1 | Out-Null
-    Copy-Item $Script (Join-Path $r "install.ps1"); Copy-Item (Join-Path $vdir "server.py") (Join-Path $r "server.py")
+    Copy-InstallSource $r
     GitQuiet $r add -A; GitQuiet $r commit -q -m synthetic
     GitQuiet $r update-ref refs/remotes/origin/main HEAD
     return $r
@@ -106,9 +114,7 @@ function New-Install([string]$tag) {
     return @{ t = $t; dd = $dd }
 }
 $src = Join-Path $base "src"; New-Item -ItemType Directory $src | Out-Null
-Copy-Item (Join-Path (Split-Path $Script -Parent) "runtime-versions.json") $src
-Copy-Item (Join-Path (Split-Path $Script -Parent) "install-runtime.psm1") $src
-Copy-Item $Script (Join-Path $src "install.ps1"); Copy-Item (Join-Path $vdir "server.py") (Join-Path $src "server.py")
+Copy-InstallSource $src
 function Run($inst, [string]$scriptPath, [string[]]$extra) {
     $a = @{ Target = $inst.t; DataDir = $inst.dd; SkipClaudeConfig = $true }
     foreach ($x in $extra) { $a[$x.TrimStart("-")] = $true }
