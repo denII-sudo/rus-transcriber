@@ -19,7 +19,10 @@ $wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile"
             "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
             "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv", "Test-OnlyOurServer",
             "Remove-StrayClaudeConfig")
-$defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+$moduleFile = Join-Path (Split-Path $Script -Parent) "install-runtime.psm1"
+$moduleAst = [Management.Automation.Language.Parser]::ParseFile($moduleFile, [ref]$tokens, [ref]$errs)
+Check "runtime module parses" (-not $errs)
+$defs = @(@($ast, $moduleAst) | ForEach-Object { $_.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) } |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }

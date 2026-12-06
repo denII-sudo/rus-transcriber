@@ -107,6 +107,7 @@ function New-Install([string]$tag) {
 }
 $src = Join-Path $base "src"; New-Item -ItemType Directory $src | Out-Null
 Copy-Item (Join-Path (Split-Path $Script -Parent) "runtime-versions.json") $src
+Copy-Item (Join-Path (Split-Path $Script -Parent) "install-runtime.psm1") $src
 Copy-Item $Script (Join-Path $src "install.ps1"); Copy-Item (Join-Path $vdir "server.py") (Join-Path $src "server.py")
 function Run($inst, [string]$scriptPath, [string[]]$extra) {
     $a = @{ Target = $inst.t; DataDir = $inst.dd; SkipClaudeConfig = $true }

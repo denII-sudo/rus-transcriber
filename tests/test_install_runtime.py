@@ -140,12 +140,14 @@ class PinnedValuesTests(unittest.TestCase):
         for key in ("PythonVersion", "PythonSha512", "SqliteVersion", "SqliteZipSha256", "SqliteZipSha3", "SqliteDllSha256"):
             self.assertIn(self.spec[key], notices, key)
 
-    def test_ci_uses_the_same_sqlite(self):
+    def test_ci_reads_the_shared_runtime_spec_and_checks_cached_venv(self):
         workflow = self.read_repo_file(".github/workflows/tests.yml")
-        for key in ("SqliteVersion", "SqliteUrl", "SqliteZipSha256", "SqliteZipSha3", "SqliteDllSha256"):
-            self.assertIn(self.spec[key], workflow, key)
-        minor = ".".join(self.spec["PythonVersion"].split(".")[:2])
-        self.assertIn('python-version: "%s"' % minor, workflow)
+        windows = workflow[workflow.index("name: Restore test dependencies"):workflow.index("name: Prepare isolated Windows test directories")]
+        self.assertIn("Import-Module ./install-runtime.psm1", windows)
+        self.assertIn("Read-RuntimeSpec ./runtime-versions.json", windows)
+        self.assertIn("hashFiles('.github/workflows/tests.yml', 'runtime-versions.json', 'install-runtime.psm1')", windows)
+        self.assertIn("Get-VenvState $venv $runtime", windows)
+        self.assertIn("Test-RuntimeOk $runtime $spec $venvPython", windows)
 
     def test_development_docs_describe_the_runtime_report(self):
         doc = self.read_repo_file("docs/development-and-installation.md")
@@ -195,7 +197,8 @@ class InstallerOrderTests(unittest.TestCase):
         self.assertNotIn('pip freeze', self.text)
 
     def test_the_sqlite_unpack_folder_is_unique_and_only_ours_is_removed(self):
-        block = self.text[self.at("function Build-PrivateRuntime"):self.at("function Get-VenvState")]
+        module = (ROOT / "install-runtime.psm1").read_text(encoding="utf-8-sig")
+        block = module[module.index("function Build-PrivateRuntime"):module.index("function Get-VenvState")]
         self.assertIn("NewGuid", block[block.index("$sqlTmp ="):block.index("$sqlTmp =") + 200])
         # перед распаковкой папка не удаляется (её имя уникально), убирается только своя — после распаковки и при ошибке
         self.assertLess(block.index("Expand-ZipEntries $sqlZip $sqlTmp"), block.index("Remove-DirNoFollow $sqlTmp"))

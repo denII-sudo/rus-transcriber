@@ -17,7 +17,7 @@ MANIFEST = "build-info.json"
 # Top-level program files are taken by suffix, so a new module needs no list entry here
 # or in install.ps1. Service scripts belong in tools/, not in the repository root.
 PROGRAM_SUFFIXES = (".py", ".html", ".tsv")
-FIXED_ROOT_FILES = ("README.md", "install.ps1", "runtime-versions.json")
+FIXED_ROOT_FILES = ("README.md", "install.ps1", "install-runtime.psm1", "runtime-versions.json")
 # ASCII only: install.ps1 reads the list from the console, whatever its code page.
 ROOT_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 DOC_FILES = (
