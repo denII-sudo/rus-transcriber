@@ -474,7 +474,7 @@ class Manager:
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("removed"):
             if apply:
-                with task_lock(self.state, path, data["cwd"]):
+                with registry_lock(self.state):
                     self.finish_removed(path, data)
             return "already-removed"
         repo = next((r for r in self.config["repos"]
@@ -519,26 +519,17 @@ class Manager:
             return self.remove_checkout(path, data, repo, info, sessions, pr)
 
     def finish_removed(self, path, data):
-        """Under task locks: the sandbox and, after 30 days, the record of a removed task.
+        """Under registry.lock: after 30 days, the record of a removed task.
 
-        The record was read before the lock. If the session registered again since, the file
-        holds its new binding: leave it. If the path is in use again (a checkout there or another
-        binding to it), the sandbox for that path belongs to the new task: leave it too.
+        The record was read before the lock; if the session registered again since, the file
+        holds its new binding and stays. The sandbox of a removed task is never touched here:
+        with its checkout gone, a new checkout may take the same path, and its shell hook fills
+        the same sandbox without any lock. remove_checkout deletes it while the checkout stands.
         """
-        reused = Path(data["cwd"]).exists()
-        with registry_lock(self.state):
-            if json.loads(path.read_text(encoding="utf-8")) != data:
-                raise ValueError("task record changed during verification")
-            for other_path in self.state.glob("*.json"):
-                other = json.loads(other_path.read_text(encoding="utf-8"))
-                if (other_path != path and isinstance(other, dict) and other.get("cwd") == data["cwd"]
-                        and not other.get("removed")):
-                    reused = True
-        if not reused:
-            self.cleanup_sandbox(data["cwd"])
-        with registry_lock(self.state):
-            if time.time() - path.stat().st_mtime > 30 * 86400:
-                path.unlink()  # Bounded retention for completed task metadata, never for checkouts.
+        if json.loads(path.read_text(encoding="utf-8")) != data:
+            raise ValueError("task record changed during verification")
+        if time.time() - path.stat().st_mtime > 30 * 86400:
+            path.unlink()  # Bounded retention for completed task metadata, never for checkouts.
 
     def remove_checkout(self, path, data, repo, info, sessions, pr):
         """Second half of sweep_one, under task locks: local rechecks, then removal."""
@@ -564,6 +555,10 @@ class Manager:
                 raise ValueError("owner unknown")
         if data["tool"] == "opencode":
             self.opencode_sessions(data)  # Local OpenCode calls, well under a second each.
+        # While this verified checkout still stands at its path, no new task can take the path,
+        # so its sandbox is this task's. After removal it may already be a new task's (T355-5).
+        self.cleanup_sandbox(data["cwd"])
+        if data["tool"] == "opencode":
             for s in sessions:
                 if s["location"]["directory"] == data["cwd"]:
                     self.api("session.move", {"directory": repo["root"]}, sessionID=s["id"])
@@ -591,7 +586,6 @@ class Manager:
                 status = "removed-branch-kept"
         except RuntimeError:
             status = "removed-branch-kept"
-        self.cleanup_sandbox(data["cwd"])
         # Updating main is best effort and never resets a busy/modified checkout.
         if git(repo["root"], "branch", "--show-current") == "main" and not git(
                 repo["root"], "status", "--porcelain", "--untracked-files=all"):
@@ -729,7 +723,7 @@ REPORT_REASONS = {
     "open PR", "remote branch changed", "unmanaged checkout", "branch changed",
     "unsaved or ignored files", "active Claude process", "owner unknown", "project unknown",
     "another registered owner", "checkout changed during verification",
-    "invalid task record",
+    "task record changed during verification", "invalid task record",
 }
 REPORT_STATUS_REASONS = {
     "would-remove": "checks passed; dry-run",

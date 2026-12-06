@@ -126,6 +126,13 @@ class HousekeepingTests(unittest.TestCase):
         self.assertNotIn("secret-file-name", text)
         self.assertIn("verification failed", text)
 
+    def test_report_keeps_changed_record_reason(self):
+        report = self.root / "reports" / "daily.log"
+        reason = "task record changed during verification"
+        aw.write_report(report, True, [{"branch": "feature/test", "cwd": str(self.cwd),
+                                       "status": "kept-unverified", "reason": reason}])
+        self.assertIn(reason, report.read_text(encoding="utf-8"))
+
     def test_invalid_task_record_is_reported_and_preserved(self):
         self.path.write_text("[]", encoding="utf-8")
         result = self.m.sweep()
@@ -378,22 +385,45 @@ class HousekeepingTests(unittest.TestCase):
         return sandbox
 
     def race_before_lock(self, action):
-        """Run `action` after sweep has read a record but before it gets task locks."""
-        real, pending = aw.task_lock, [action]
+        """Run `action` after sweep has read a record but before it takes its first lock."""
+        real, pending = aw.registry_lock, [action]
 
         @contextmanager
-        def racing(state, path, *cwds):
+        def racing(state, timeout=20, name="registry.lock"):
             while pending:
                 pending.pop()()
-            with real(state, path, *cwds):
+            with real(state, timeout, name):
                 yield
-        return patch.object(aw, "task_lock", racing)
+        return patch.object(aw, "registry_lock", racing)
 
-    def test_removed_task_sandbox_and_old_record_are_cleaned(self):
+    def test_removed_task_old_record_goes_and_sandbox_stays(self):
+        # T355-5: with the checkout gone the path is free, and a new checkout's shell hook may
+        # already be filling the same sandbox, without registration or any lock.
         sandbox = self.removed_task()
+        (sandbox / "data" / "hook-work.txt").write_text("new", encoding="utf-8")
         self.assertEqual(self.m.sweep(True)[0]["status"], "already-removed")
-        self.assertFalse(sandbox.exists())
+        self.assertTrue((sandbox / "data" / "hook-work.txt").exists())
         self.assertFalse(self.path.exists())
+
+    def test_sandbox_goes_before_checkout_so_reused_path_keeps_new_work(self):
+        # T355-5 in removal itself: a new checkout takes the path right after the old one is gone.
+        self.g("update-ref", "refs/remotes/origin/main", self.base)
+        sandbox = self.m.sandbox_path(self.cwd)
+        self.assertTrue(sandbox.exists())
+        real_git = aw.git
+
+        def reuse_path(repo, *args):
+            out = real_git(repo, *args)
+            if args[:2] == ("worktree", "remove"):
+                real_git(self.repo, "worktree", "add", "-q", "-b", "feature/new", str(self.cwd),
+                         self.base)
+                (sandbox / "data").mkdir(parents=True, exist_ok=True)
+                (sandbox / "data" / "hook-work.txt").write_text("new", encoding="utf-8")
+            return out
+        with patch.object(aw, "git", side_effect=reuse_path):
+            self.assertEqual(self.m.sweep_one(self.path, True), "removed")
+        self.assertTrue((sandbox / "data" / "hook-work.txt").exists())
+        self.assertTrue((self.cwd / "file.txt").exists())
 
     def test_rebinding_before_lock_keeps_new_record(self):
         sandbox = self.removed_task()
