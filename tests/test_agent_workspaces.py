@@ -1,5 +1,6 @@
 """Housekeeping is exercised only on disposable Git repositories, never on user worktrees."""
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import importlib.util
 import json
@@ -9,6 +10,7 @@ import subprocess
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -376,16 +378,16 @@ class HousekeepingTests(unittest.TestCase):
         return sandbox
 
     def race_before_lock(self, action):
-        """Run `action` after sweep has read a record but before it gets the registry lock."""
-        real, pending = aw.registry_lock, [action]
+        """Run `action` after sweep has read a record but before it gets task locks."""
+        real, pending = aw.task_lock, [action]
 
         @contextmanager
-        def racing(state, timeout=20):
+        def racing(state, path, *cwds):
             while pending:
                 pending.pop()()
-            with real(state, timeout):
+            with real(state, path, *cwds):
                 yield
-        return patch.object(aw, "registry_lock", racing)
+        return patch.object(aw, "task_lock", racing)
 
     def test_removed_task_sandbox_and_old_record_are_cleaned(self):
         sandbox = self.removed_task()
@@ -493,7 +495,7 @@ class HousekeepingTests(unittest.TestCase):
         except OSError:
             return "held"
 
-    def test_sweep_holds_registry_lock_only_for_removal(self):
+    def test_sweep_does_not_hold_registry_lock_for_removal(self):
         seen = {}
 
         def pr_check(*a):
@@ -507,7 +509,7 @@ class HousekeepingTests(unittest.TestCase):
             return cleanup(cwd)
         with patch.object(self.m, "cleanup_sandbox", cleanup_spy):
             self.assertEqual(self.m.sweep(True)[0]["status"], "removed")
-        self.assertEqual(seen, {"pr check": "free", "removal": "held"})
+        self.assertEqual(seen, {"pr check": "free", "removal": "free"})
         self.assertEqual(self.lock_state(), "free")
 
     def test_record_changed_during_pr_check_keeps_checkout(self):
@@ -521,6 +523,99 @@ class HousekeepingTests(unittest.TestCase):
                          ("kept-unverified", "task record changed during verification"))
         self.assertTrue(self.cwd.exists())
         self.assertEqual(self.g("rev-parse", "feature/test"), self.head)
+
+    def test_other_checkout_registers_while_removal_is_paused(self):
+        other = self.repo / ".claude/worktrees/other"
+        self.g("worktree", "add", "-q", "-b", "feature/other", str(other), self.base)
+        paused, proceed = threading.Event(), threading.Event()
+        cleanup = self.m.cleanup_sandbox
+
+        def waiting_cleanup(cwd):
+            paused.set()
+            if not proceed.wait(10):
+                raise RuntimeError("test barrier timed out")
+            return cleanup(cwd)
+
+        with patch.object(self.m, "cleanup_sandbox", waiting_cleanup):
+            with ThreadPoolExecutor() as pool:
+                deletion = pool.submit(self.m.sweep_one, self.path, True)
+                try:
+                    self.assertTrue(paused.wait(10))
+                    registration = pool.submit(self.m.register, "claude", "other", str(other))
+                    self.assertEqual(registration.result(10)["status"], "registered")
+                finally:
+                    proceed.set()
+                self.assertEqual(deletion.result(10), "removed")
+
+    def test_same_path_registration_and_rebinding_wait_for_removal(self):
+        other = self.repo / ".claude/worktrees/other"
+        self.g("worktree", "add", "-q", "-b", "feature/other", str(other), self.base)
+        self.g("update-ref", "refs/remotes/origin/main", self.base)
+        paused, proceed = threading.Event(), threading.Event()
+        blocked = {"new": threading.Event(), "move": threading.Event()}
+        local = threading.local()
+        real_lock, cleanup = aw.registry_lock, self.m.cleanup_sandbox
+
+        @contextmanager
+        def observed_lock(state, timeout=20, name="registry.lock"):
+            label = getattr(local, "label", None)
+            if label and not blocked[label].is_set():
+                try:
+                    with real_lock(state, timeout=0, name=name):
+                        pass
+                except OSError:
+                    blocked[label].set()  # A real conflicting lock, not a timing assumption.
+            with real_lock(state, timeout=timeout, name=name):
+                yield
+
+        def register(label, session, cwd):
+            local.label = label
+            return self.m.register("opencode" if label == "move" else "claude",
+                                   session, str(cwd), project="synthetic")
+
+        def waiting_cleanup(cwd):
+            paused.set()
+            if not proceed.wait(10):
+                raise RuntimeError("test barrier timed out")
+            return cleanup(cwd)
+
+        # A session record on A, eligible for a later explicit move to B.
+        original = json.loads(self.path.read_text(encoding="utf-8"))
+        original.update(tool="opencode", session="moving", project="synthetic")
+        moving = self.m.record_path("opencode", "moving")
+        # Use the same task's record lock for the move without adding another owner.
+        self.path.unlink()
+        aw.write_json(moving, original)
+        with patch.object(aw, "registry_lock", observed_lock):
+            with patch.object(self.m, "cleanup_sandbox", waiting_cleanup):
+                # Removal uses Claude's already verified owner state; only its lock identity matters.
+                original["tool"] = "claude"
+                aw.write_json(moving, original)
+                with ThreadPoolExecutor() as pool:
+                    deletion = pool.submit(self.m.sweep_one, moving, True)
+                    try:
+                        self.assertTrue(paused.wait(10))
+                        fresh = pool.submit(register, "new", "new", self.cwd)
+                        move = pool.submit(register, "move", "moving", other)
+                        self.assertTrue(blocked["new"].wait(10))
+                        self.assertTrue(blocked["move"].wait(10))
+                    finally:
+                        proceed.set()
+                    self.assertEqual(deletion.result(10), "removed")
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        fresh.result(10)  # A no longer exists; never registers midway through removal.
+                    self.assertEqual(move.result(10)["status"], "registered")
+
+    def test_removal_exception_releases_task_and_registry_locks(self):
+        for error in (RuntimeError("synthetic"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(self.m, "remove_checkout", side_effect=error):
+                    with self.assertRaises(type(error)):
+                        self.m.sweep_one(self.path, True)
+                with aw.task_lock(self.m.state, self.path, self.cwd):
+                    self.assertEqual(self.lock_state(), "free")
+                self.m.register("claude", "synthetic-session", str(self.cwd))
+                self.m.release("claude", "synthetic-session")
 
     def test_sweep_cli_does_not_wait_for_registry_lock(self):
         state = self.root / "registry"
