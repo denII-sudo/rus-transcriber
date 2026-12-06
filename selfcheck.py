@@ -295,7 +295,9 @@ def run_storage():
 
 
 def _runtime_expectations():
-    spec = json.loads((HERE / "runtime-versions.json").read_text(encoding="utf-8"))
+    from buildinfo import installation_root
+
+    spec = json.loads((installation_root(HERE) / "runtime-versions.json").read_text(encoding="utf-8"))
     versions = {component["name"]: component["version"] for component in spec["components"]}
     python_minor = tuple(map(int, versions["python"].split(".")[:2]))
     dll = spec["sqlite_dll"]
@@ -325,6 +327,7 @@ def run_runtime():
     """Версии среды, путь и хэш загруженной SQLite, предупреждения. Проверка только читает."""
     import hashlib
     import sqlite3
+    from buildinfo import installation_root
 
     python_minor, expected_sqlite, dll_parts, expected_hash = _runtime_expectations()
     version = sqlite3.sqlite_version
@@ -332,7 +335,8 @@ def run_runtime():
     out = {"python": platform.python_version(), "sqlite": version, "wal_reset_fixed": wal_reset_fixed(version),
            "expected": {"python": expected_python, "sqlite": expected_sqlite}, "warnings": []}
     prefix = Path(sys.base_prefix).resolve()
-    out["private_runtime"] = prefix == (HERE / "runtime").resolve()
+    program = installation_root(HERE)
+    out["private_runtime"] = prefix == (program / "runtime").resolve()
     out["sqlite_dll_sha256"] = None
     if dll := _loaded_sqlite_dll():
         try:
@@ -348,7 +352,7 @@ def run_runtime():
         out["warnings"].append(f"Python {out['python']}: ожидается Python {expected_python} из частного runtime.")
     if version != expected_sqlite:
         out["warnings"].append(f"SQLite {version}: ожидается SQLite {expected_sqlite} из частного runtime.")
-    if not out["private_runtime"] and (HERE / ".venv").exists():
+    if not out["private_runtime"] and (program / ".venv").exists():
         out["warnings"].append("Окружение .venv построено не на частном Python программы (папка runtime).")
     return out
 

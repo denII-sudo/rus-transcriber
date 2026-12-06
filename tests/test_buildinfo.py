@@ -57,6 +57,47 @@ class BuildTests(unittest.TestCase):
         self.assertIsNone(got["commit"])
         self.assertEqual(got["release"], "2099.1.1.1")
 
+    def test_app_layout_build_identity_matches_from_app_and_root(self):
+        app = self.target / "app"
+        app.mkdir()
+        for name in self.target.iterdir():
+            if name != app:
+                name.rename(app / name.name)
+        for name in buildinfo.INSTALL_ROOT_FILES:
+            (self.source / name).write_text("synthetic", encoding="utf-8")
+            shutil.copyfile(self.source / name, self.target / name)
+        data = (Path(self.tmp.name) / "data").resolve()
+        manifest = buildinfo.write_manifest(self.source, self.target, data_dir=data)
+        self.assertEqual(manifest["layout"], buildinfo.INSTALL_LAYOUT)
+        self.assertEqual(Path(manifest["data_dir"]), data)
+        self.assertEqual(buildinfo.identity(self.target), buildinfo.identity(app))
+        self.assertEqual(buildinfo.identity(app)["manifest_status"], "matched")
+        self.assertEqual(buildinfo.installed_data_dir(app), data)
+        with patch.dict(os.environ, {"RUS_TRANSCRIBER_DATA": str(data)}):
+            buildinfo.verify_application_start(app)
+        with patch.dict(os.environ, {"RUS_TRANSCRIBER_DATA": str(data / "stray")}):
+            with self.assertRaisesRegex(SystemExit, "расходится"):
+                buildinfo.verify_application_start(app)
+        pending = self.target / buildinfo.INSTALL_OPERATION
+        pending.touch()
+        with self.assertRaisesRegex(SystemExit, "не завершена"):
+            buildinfo.verify_application_start(app)
+        pending.unlink()
+        self.assertFalse(data.exists())
+        moved = self.target.with_name("moved")
+        self.target.rename(moved)
+        with self.assertRaisesRegex(SystemExit, "Паспорт"):
+            buildinfo.verify_application_start(moved / "app")
+        moved.rename(self.target)
+        self.assertEqual(buildinfo.identity(app)["payload_sha256"], buildinfo.identity(self.source)["payload_sha256"])
+        (app / "cards.html").write_text("locally modified", encoding="utf-8")
+        self.assertEqual(buildinfo.identity(app)["manifest_status"], "modified")
+
+    def test_app_layout_rejects_an_overlapping_data_directory(self):
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            buildinfo.write_manifest(self.source, self.target, data_dir=self.target / "data")
+        self.assertFalse((self.target / buildinfo.MANIFEST).exists())
+
     def test_metadata_consumers_survive_missing_or_failing_buildinfo(self):
         import runinfo
         import selfcheck

@@ -50,6 +50,12 @@ import json
 import sys
 from pathlib import Path
 
+if __name__ == "__main__":
+    from buildinfo import verify_application_start
+
+    verify_application_start(Path(__file__).resolve().parent)
+
+
 import core
 import confirm
 import paths

@@ -13,6 +13,12 @@ import time
 import uuid
 from pathlib import Path
 
+if __name__ == "__main__":
+    from buildinfo import verify_application_start
+
+    verify_application_start(Path(__file__).resolve().parent)
+
+
 try:  # MCP SDK 2.x
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:  # MCP SDK 1.x

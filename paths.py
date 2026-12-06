@@ -23,8 +23,11 @@
 import os
 from pathlib import Path
 
+import buildinfo
+
 HERE = Path(__file__).resolve().parent
-CACHE = HERE / "cache"
+PROGRAM_DIR = buildinfo.installation_root(HERE)
+CACHE = PROGRAM_DIR / "cache"
 DATA_SCHEMA = 1
 
 
@@ -32,13 +35,15 @@ def _data_dir():
     env = os.environ.get("RUS_TRANSCRIBER_DATA", "").strip()
     if env:
         base = Path(env).expanduser()
+    elif PROGRAM_DIR != HERE:
+        base = buildinfo.installed_data_dir(HERE)
     elif os.name == "nt":
         base = Path.home() / "AppData" / "Roaming" / "rus-transcriber-data"
     else:
         base = Path.home() / ".local" / "share" / "rus-transcriber-data"
     base = base.resolve()
-    if base == HERE or HERE in base.parents:
-        raise RuntimeError(f"Папка данных {base} лежит внутри папки программы {HERE}: задайте RUS_TRANSCRIBER_DATA "
+    if base == PROGRAM_DIR or PROGRAM_DIR in base.parents or (PROGRAM_DIR != HERE and base in PROGRAM_DIR.parents):
+        raise RuntimeError(f"Папка данных {base} пересекается с папкой программы {PROGRAM_DIR}: задайте RUS_TRANSCRIBER_DATA "
                            "снаружи (при обновлении программы вложенные данные потерялись бы)")
     return base
 

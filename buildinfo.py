@@ -14,10 +14,13 @@ import subprocess
 import sys
 
 MANIFEST = "build-info.json"
+INSTALL_OPERATION = "install-operation.json"
+INSTALL_LAYOUT = 1
+INSTALL_ROOT_FILES = ("install.ps1", "install-runtime.psm1", "runtime-versions.json")
 # Top-level program files are taken by suffix, so a new module needs no list entry here
 # or in install.ps1. Service scripts belong in tools/, not in the repository root.
 PROGRAM_SUFFIXES = (".py", ".html", ".tsv")
-FIXED_ROOT_FILES = ("README.md", "install.ps1", "install-runtime.psm1", "runtime-versions.json")
+FIXED_ROOT_FILES = ("README.md",) + INSTALL_ROOT_FILES
 # ASCII only: install.ps1 reads the list from the console, whatever its code page.
 ROOT_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 DOC_FILES = (
@@ -128,6 +131,15 @@ def _manifest(here):
         if any(not isinstance(k, str) or not isinstance(v, str) or not HASH.fullmatch(v)
                for k, v in files.items()):
             return None
+        if "layout" in data:
+            if type(data["layout"]) is not int or data["layout"] != INSTALL_LAYOUT:
+                return None
+            target = Path(data["target_dir"])
+            if not target.is_absolute() or target != Path(os.path.abspath(here)):
+                return None
+            _verify_data_dir(Path(here), data.get("data_dir"))
+        elif "data_dir" in data:
+            return None
         if data.get("commit") is not None and not SHA.fullmatch(str(data["commit"])):
             return None
         if data.get("source_state") not in ("clean", "dirty", "unknown"):
@@ -139,15 +151,81 @@ def _manifest(here):
         return None
 
 
-def identity(here):
+def installation_root(here):
+    """Return the program root for a clone, a staged app, or an installed app."""
     here = Path(here)
-    out = {"release": release(here), "commit": None, "source_state": "unknown",
-           "payload_sha256": None, "manifest_status": "missing"}
+    if here.name.casefold() == "app" and not (here / ".git").exists():
+        root = here.parent
+        markers = ("install.ps1", MANIFEST, INSTALL_OPERATION)
+        if any((root / name).exists() or _linked(root / name) for name in markers):
+            return root
+    return here
+
+
+def _installed_hashes(root, files):
+    app = root / "app"
+    if _linked(app) or not app.is_dir():
+        raise ValueError("invalid application directory")
+    result = delivery_hashes(app, root=set(files) - set(INSTALL_ROOT_FILES))
+    for name in INSTALL_ROOT_FILES:
+        if name in files and _regular_file(root / name):
+            result[name] = file_hash(root / name)
+    return result
+
+
+def _verify_data_dir(root, data_dir):
+    if not isinstance(data_dir, (str, Path)) or not Path(data_dir).is_absolute():
+        raise ValueError("installation requires an absolute data directory")
+    target, data = Path(os.path.abspath(root)), Path(os.path.abspath(data_dir))
+    if data == target or data in target.parents or target in data.parents:
+        raise ValueError("installation and data directories overlap")
+    return data
+
+
+def installed_data_dir(application):
+    """Read the binding for an installed app without importing paths or creating anything."""
+    application = Path(application)
+    root = installation_root(application)
+    if root == application:
+        return None
+    data = _manifest(root)
+    if data is None or data.get("layout") != INSTALL_LAYOUT:
+        raise RuntimeError(f"Паспорт установки недоступен или не соответствует папке программы: {root}.")
+    return Path(data["data_dir"])
+
+
+def verify_application_start(application):
+    """Stop working entry points before any import that could open the data directory."""
+    application = Path(application)
+    root = installation_root(application)
+    if root == application:
+        return
+    operation = root / INSTALL_OPERATION
+    if operation.exists() or _linked(operation):
+        raise SystemExit(f"Операция установки не завершена: {operation}. Повторите её из проверенной поставки.")
+    try:
+        bound = installed_data_dir(application)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    explicit = os.environ.get("RUS_TRANSCRIBER_DATA", "").strip()
+    if explicit and Path(explicit).expanduser().resolve() != bound.resolve():
+        raise SystemExit(f"Папка данных из окружения ({explicit}) расходится с паспортом установки ({bound}).")
+
+
+def identity(here):
+    here = installation_root(here)
     git = (here / ".git").exists()
     data = None if git else _manifest(here)
+    installed = data is not None and data.get("layout") == INSTALL_LAYOUT
+    app = here / "app" if installed else here
+    out = {"release": None if _linked(app) else release(app), "commit": None, "source_state": "unknown",
+           "payload_sha256": None, "manifest_status": "missing"}
     try:
         # Our own inventory, only filtered by manifest names: no supplied path is read.
-        files = delivery_hashes(here, root=set(data["files"]) if data else None)
+        if installed:
+            files = _installed_hashes(here, data["files"])
+        else:
+            files = delivery_hashes(here, root=set(data["files"]) if data else None)
         out["payload_sha256"] = payload_hash(files) if files else None
     except (OSError, ValueError):
         out["manifest_status"] = "unreadable"
@@ -171,10 +249,14 @@ def identity(here):
     return out
 
 
-def write_manifest(source, target):
+def write_manifest(source, target, *, data_dir=None):
     source, target = Path(source), Path(target)
     wanted = delivery_hashes(source)
-    copied = delivery_hashes(target, root=set(wanted))
+    if data_dir is None:
+        copied = delivery_hashes(target, root=set(wanted))
+    else:
+        data_dir = _verify_data_dir(target, data_dir)
+        copied = _installed_hashes(target, wanted)
     # A partial support-tree copy is allowed: the manifest describes what is actually
     # installed. Runtime and documented files are mandatory, and every included file
     # must still match the source byte for byte.
@@ -186,7 +268,7 @@ def write_manifest(source, target):
     # A stale file of the previous build that is still here and unchanged (kept by -KeepStaleFiles,
     # read-only, a failed copy) stays in the manifest: its origin must not be lost, the next
     # update offers it for removal again. A changed file is the user's now and is not kept.
-    previous = _manifest(target)
+    previous = _manifest(target) if data_dir is None else None
     if previous:
         shipped = {n.casefold() for n in wanted}
         for name, digest in previous["files"].items():
@@ -202,6 +284,8 @@ def write_manifest(source, target):
     data = {"schema": 1, "release": release(source), "commit": info["commit"],
             "source_state": info["source_state"], "payload_sha256": payload_hash(files),
             "files": files}
+    if data_dir is not None:
+        data.update(layout=INSTALL_LAYOUT, data_dir=str(data_dir), target_dir=os.path.abspath(target))
     tmp = target / (MANIFEST + f".{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -412,6 +496,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", required=True)
     p.add_argument("--target")
+    p.add_argument("--data-dir", help="write the manifest for an app layout with this data directory")
     p.add_argument("--list-root", action="store_true",
                    help="print top-level program files of --source, one per line")
     p.add_argument("--stale-report", action="store_true",
@@ -425,6 +510,8 @@ def main():
                    help="the same, from a file (install.ps1 uses this: a console with code page 65001 "
                         "puts a BOM at the start of piped input)")
     a = p.parse_args()
+    if a.data_dir and (not a.target or a.stale_report or a.prune or a.list_root):
+        p.error("--data-dir requires writing a manifest to --target")
     if a.stale_report or a.prune:
         if not a.target:
             p.exit(2, "Build identity: --target is required.\n")
@@ -458,10 +545,10 @@ def main():
         print("\n".join(names))
         return
     try:
-        out = write_manifest(a.source, a.target) if a.target else identity(a.source)
+        out = write_manifest(a.source, a.target, data_dir=a.data_dir) if a.target else identity(a.source)
     except (OSError, ValueError):
         p.exit(1, "Build identity: payload could not be verified.\n")
-    print(json.dumps({k: v for k, v in out.items() if k != "files"}, ensure_ascii=False))
+    print(json.dumps({k: v for k, v in out.items() if k not in ("files", "data_dir", "target_dir")}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
