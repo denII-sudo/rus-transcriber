@@ -14,6 +14,7 @@ function Read-RuntimeSpec([string]$Path) {
         throw "Файл версий должен содержать по одному компоненту Python и SQLite: $Path"
     }
     $spec = @{
+        Provider = $data.provider
         PythonVersion = $python[0].version; PythonUrl = $python[0].url; PythonSha512 = $python[0].hashes.sha512
         SqliteVersion = $sqlite[0].version; SqliteUrl = $sqlite[0].url; SqliteZipSha256 = $sqlite[0].hashes.sha256
         SqliteZipSha3 = $sqlite[0].hashes.sha3_256; SqliteDllSha256 = $data.sqlite_dll.sha256
@@ -144,8 +145,43 @@ function Get-RuntimeFacts([string]$PyExe, [string]$DllRelativePath) {
     } catch { return $null }
     finally { $process.Dispose() }
 }
+function Get-RuntimeIdentity($Spec) {
+    return [ordered]@{
+        schema = 1; provider = $Spec.Provider
+        python = $Spec.PythonVersion; sqlite = $Spec.SqliteVersion
+        python_package_sha512 = $Spec.PythonSha512; sqlite_zip_sha256 = $Spec.SqliteZipSha256
+        sqlite_zip_sha3_256 = $Spec.SqliteZipSha3; sqlite_dll_sha256 = $Spec.SqliteDllSha256
+        sqlite_dll_path = $Spec.SqliteDllPath; python_url = $Spec.PythonUrl; sqlite_url = $Spec.SqliteUrl
+    }
+}
+
+function Test-RuntimeIdentity([string]$RuntimeDir, $Spec) {
+    $path = Join-Path $RuntimeDir "runtime-info.json"
+    try {
+        Assert-NoInstallLinks $path
+        $info = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($info -isnot [pscustomobject] -or ($info.schema -isnot [int] -and $info.schema -isnot [long])) {
+            return $false
+        }
+        $expected = Get-RuntimeIdentity $Spec
+        foreach ($name in $expected.Keys) {
+            $saved = $info.PSObject.Properties[$name]
+            if ($null -eq $saved -or
+                ($name -ne "schema" -and $saved.Value -isnot [string]) -or $saved.Value -cne $expected[$name]) {
+                return $false
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
 # $true — в $RuntimeDir стоит ровно закреплённый Python с закреплённой sqlite3.dll, и Python загружает именно её.
 function Test-RuntimeOk([string]$RuntimeDir, $Spec, [string]$PyExe = (Join-Path $RuntimeDir "python.exe")) {
+    if (-not (Test-RuntimeIdentity $RuntimeDir $Spec)) { return $false }
+    try {
+        Assert-NoInstallLinks $PyExe
+        Assert-NoInstallLinks (Join-Path $RuntimeDir $Spec.SqliteDllPath)
+    } catch { return $false }
     $facts = Get-RuntimeFacts $PyExe $Spec.SqliteDllPath
     if (-not $facts) { return $false }
     return ($facts.base -ieq $RuntimeDir -and $facts.python -eq $Spec.PythonVersion -and [int]$facts.bits -eq 64 -and $facts.sqlite -eq $Spec.SqliteVersion -and
@@ -187,17 +223,14 @@ function Build-PrivateRuntime([string]$NewDir, [string]$DownloadDir, $Spec) {
         Move-Item -LiteralPath $dll -Destination ($dll + ".cpython-" + $Spec.PythonVersion + "-orig") -ErrorAction Stop
         Copy-Item -LiteralPath $newDll -Destination $dll -ErrorAction Stop
         Remove-DirNoFollow $sqlTmp
+        $info = Get-RuntimeIdentity $Spec
+        $info["built"] = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss")
+        $info["by"] = "install.ps1"
+        $infoJson = ($info | ConvertTo-Json) + [char]10
+        [IO.File]::WriteAllText((Join-Path $NewDir "runtime-info.json"), $infoJson, [Text.UTF8Encoding]::new($false))
         if (-not (Test-RuntimeOk $NewDir $Spec)) {
             throw "Собранный runtime не прошёл проверку: ожидались Python $($Spec.PythonVersion) и SQLite $($Spec.SqliteVersion) из $($Spec.SqliteDllPath)."
         }
-        $info = [ordered]@{
-            python = $Spec.PythonVersion; sqlite = $Spec.SqliteVersion
-            python_package_sha512 = $Spec.PythonSha512; sqlite_zip_sha256 = $Spec.SqliteZipSha256
-            sqlite_dll_sha256 = $Spec.SqliteDllSha256; python_url = $Spec.PythonUrl; sqlite_url = $Spec.SqliteUrl
-            built = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss"); by = "install.ps1"
-        }
-        $infoJson = ($info | ConvertTo-Json) + [char]10
-        [IO.File]::WriteAllText((Join-Path $NewDir "runtime-info.json"), $infoJson, [Text.UTF8Encoding]::new($false))
     } catch {
         $why = $_.Exception.Message
         try { Remove-DirNoFollow $NewDir } catch { }

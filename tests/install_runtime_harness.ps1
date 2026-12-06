@@ -16,7 +16,7 @@ $tokens = $null; $errs = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errs)
 Check "installer parses" (-not $errs)
 $wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
-            "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
+            "Get-RuntimeIdentity", "Test-RuntimeIdentity", "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
             "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv", "Test-OnlyOurServer",
             "Remove-StrayClaudeConfig")
 $moduleFile = Join-Path (Split-Path $Script -Parent) "install-runtime.psm1"
@@ -136,8 +136,34 @@ Check "facts: missing python gives null" ($null -eq (Get-RuntimeFacts (Join-Path
 $fake = Join-Path $base "fake\python.exe"; New-Item -ItemType Directory (Split-Path $fake) | Out-Null; Set-Content $fake "not an exe"
 Check "facts: file that is not python gives null" ($null -eq (Get-RuntimeFacts $fake $RealSpec.SqliteDllPath))
 
+# ---------- паспорт: идентичность проверяется до попытки запуска Python ----------
+$identityDir = Join-Path $base "identity"
+New-Item -ItemType Directory -Path $identityDir | Out-Null
+$identityPath = Join-Path $identityDir "runtime-info.json"
+Check "identity: missing passport is refused" (-not (Test-RuntimeIdentity $identityDir $RealSpec))
+$identity = Get-RuntimeIdentity $RealSpec
+WriteUtf8NoBom $identityPath ($identity | ConvertTo-Json)
+Check "identity: exact identity is accepted" (Test-RuntimeIdentity $identityDir $RealSpec)
+foreach ($key in @("provider", "sqlite_zip_sha3_256", "python_package_sha512", "sqlite_dll_path", "schema")) {
+    $changed = $identity[$key]
+    $identity[$key] = "unknown"
+    WriteUtf8NoBom $identityPath ($identity | ConvertTo-Json)
+    Check "identity: changed $key is refused" (-not (Test-RuntimeIdentity $identityDir $RealSpec))
+    $identity[$key] = $changed
+}
+$identity["provider"] = @("nuget")
+WriteUtf8NoBom $identityPath ($identity | ConvertTo-Json)
+Check "identity: array instead of string is refused" (-not (Test-RuntimeIdentity $identityDir $RealSpec))
+$identity["provider"] = $RealSpec.Provider
+$identity.Remove("sqlite_zip_sha3_256")
+WriteUtf8NoBom $identityPath ($identity | ConvertTo-Json)
+Check "identity: missing hash is refused" (-not (Test-RuntimeIdentity $identityDir $RealSpec))
+WriteUtf8NoBom $identityPath "{"
+Check "identity: damaged JSON is refused" (-not (Test-RuntimeIdentity $identityDir $RealSpec))
+
 # ---------- сборка runtime из файлов fixtures (file://) ----------
 $spec = @{
+    Provider = "nuget"
     PythonVersion = [string]$fix.python_version; PythonUrl = [string]$fix.python_url; PythonSha512 = [string]$fix.python_sha512
     SqliteVersion = [string]$fix.sqlite_version; SqliteUrl = [string]$fix.sqlite_url; SqliteZipSha256 = [string]$fix.sqlite_zip_sha256
     SqliteZipSha3 = [string]$fix.sqlite_zip_sha3; SqliteDllSha256 = [string]$fix.sqlite_dll_sha256
