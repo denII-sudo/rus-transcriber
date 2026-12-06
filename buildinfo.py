@@ -18,6 +18,7 @@ MANIFEST = "build-info.json"
 INSTALL_OPERATION = "install-operation.json"
 INSTALL_LAYOUT = 1
 APP_STAGE = "app.new"
+APP_PREVIOUS = "app.old"
 INSTALL_ROOT_FILES = ("install.ps1", "install-runtime.psm1", "runtime-versions.json")
 # Top-level program files are taken by suffix, so a new module needs no list entry here
 # or in install.ps1. Service scripts belong in tools/, not in the repository root.
@@ -159,9 +160,23 @@ def _manifest(here):
         return None
 
 
+def _inactive_application(here):
+    if here.name.casefold() not in (APP_STAGE, APP_PREVIOUS):
+        return False
+    if any((here.parent / name).exists() or _linked(here.parent / name)
+           for name in (MANIFEST, INSTALL_OPERATION)):
+        return True
+    # A separate Git checkout or unpacked source delivery can have the same directory name.
+    git = here / ".git"
+    source = not _linked(git) and (git.is_file() or git.is_dir())
+    return not source and not _regular_file(here / "install.ps1")
+
+
 def installation_root(here):
     """Return the program root for a clone, a staged app, or an installed app."""
     here = Path(here)
+    if _inactive_application(here):
+        return here.parent
     if here.name.casefold() == "app" and not (here / ".git").exists():
         root = here.parent
         markers = ("install.ps1", MANIFEST, INSTALL_OPERATION)
@@ -193,6 +208,8 @@ def _verify_data_dir(root, data_dir):
 def installed_data_dir(application):
     """Read the binding for an installed app without importing paths or creating anything."""
     application = Path(application)
+    if _inactive_application(application):
+        raise RuntimeError(f"Копия в {application} не активна. Запустите программу из папки app.")
     root = installation_root(application)
     if root == application:
         return None

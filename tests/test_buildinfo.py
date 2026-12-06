@@ -159,6 +159,36 @@ class BuildTests(unittest.TestCase):
         self.assertFalse((self.target / "app").exists())
         self.assertFalse((self.target / buildinfo.MANIFEST).exists())
 
+    def test_rt_refuses_to_launch_from_an_inactive_application_before_data_access(self):
+        for name in ("app.new", "app.old"):
+            with self.subTest(name=name):
+                app = self.target / name
+                app.mkdir()
+                for file_name in ("rt.py", "buildinfo.py", "paths.py"):
+                    shutil.copyfile(REPO / file_name, app / file_name)
+                data = self.target.with_name("data-" + name)
+                with self.assertRaisesRegex(RuntimeError, "не активна"):
+                    buildinfo.installed_data_dir(app)
+                run = subprocess.run(
+                    [sys.executable, "-B", str(app / "rt.py"), "--help"],
+                    cwd=self.target, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                    env=dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), PYTHONIOENCODING="utf-8"),
+                )
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("не активна", run.stderr)
+                self.assertFalse(data.exists())
+
+    def test_a_source_delivery_can_be_unpacked_under_a_reserved_application_name(self):
+        source = self.target / "app.new"
+        source.mkdir()
+        (source / "install.ps1").write_text("# source installer", encoding="utf-8")
+        self.assertEqual(buildinfo.installation_root(source), source)
+        self.assertIsNone(buildinfo.installed_data_dir(source))
+        buildinfo.verify_application_start(source)
+        (self.target / buildinfo.MANIFEST).write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "не активна"):
+            buildinfo.verify_application_start(source)
+
     def test_metadata_consumers_survive_missing_or_failing_buildinfo(self):
         import runinfo
         import selfcheck
