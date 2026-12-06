@@ -421,6 +421,34 @@ finally:
         self.assertEqual(public["applications"][1]["context"]["author_ref"]["user_id"], user3)
         self.assertEqual(public["answers"]["r"]["author_ref"], responder["author_ref"])
 
+    def test_bound_audio_follows_the_place_after_restore(self):
+        import recordings
+
+        source = self.root / "Meeting.WAV"
+        source.write_bytes(b"synthetic audio")
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=self.root_id, generated_at="2026-12-06T00:00:00Z",
+            audio_path=source)
+        before = self.store.get_revision(self.rid, "transcript", 1)["payload_hash"]
+        backup = self.base / "portable.sqlite3"
+        self.store.backup(backup)
+        destination = self.base / "other-place"
+        destination.mkdir()
+        copied_audio = destination / source.name
+        copied_audio.write_bytes(source.read_bytes())
+        with contextlib.closing(storage.open_store(backup)) as restored:
+            restored.rebind_restored_copy({self.root_id: destination}, uid(), self.ctx["author_ref"]["user_id"])
+            self.assertEqual([row["recording_id"] for row in recordings.find_recordings(restored, copied_audio)],
+                             [self.rid])
+            self.assertEqual(recordings.find_recordings(restored, source), [])
+            self.assertEqual(Path(recordings.load_recording(restored, self.rid)["file"]).name, source.name)
+            self.assertEqual(Path(recordings.load_recording(restored, self.rid)["file"]).read_bytes(),
+                             source.read_bytes())
+            snapshot = restored.get_revision(self.rid, "transcript", 1)
+            self.assertEqual(snapshot["payload"]["file"], source.name)
+            self.assertEqual(snapshot["payload_hash"], before)
+
     def test_backup_restore_requires_new_roots_and_installation(self):
         self.create()
         documents.materialize_pending(self.store, self.root_id, self.root)

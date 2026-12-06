@@ -828,6 +828,14 @@ def load_recording(store, recording_id):
             "recording_id": recording_id,
             "source_revision": current["transcript"]["revision"],
             "review_revision": current["review"]["revision"]}
+    audio = store.db.execute(
+        "SELECT r.audio_relative, a.path, a.path_spelling FROM recordings r "
+        "JOIN allowed_roots a ON a.root_id=r.audio_root_id "
+        "WHERE r.recording_id=? AND a.requires_remap=0", (recording_id,)).fetchone()
+    if audio is not None:
+        if os.path.normcase(audio["path_spelling"]) != audio["path"]:
+            raise storage.StorageError("audio place path spelling does not match registered path")
+        data["file"] = str(Path(audio["path_spelling"]).joinpath(*documents._relative_parts(audio["audio_relative"])))
     binding = document_binding(store, recording_id)
     data.update(document_revision=binding["document_revision"],
                 document_sync=document_sync_state(store, recording_id, binding["document_revision"]),
@@ -925,16 +933,20 @@ def snapshots_from_worker(data, recording_id=None):
 
 
 def commit_worker_result(store, data, location, root_id, context, *,
-                         recording_id, operation_id, generated_at, document_paths=None):
+                         recording_id, operation_id, generated_at, document_paths=None, portable_audio=False):
     """Атомарно сохранить новую пару снимков и поставить документы в outbox.
 
     Store, корень и контекст должны быть подготовлены вызывающим слоем явно.
     Публикация файлов выполняется отдельно через documents.materialize_pending.
     """
     recording_id, transcript, review = snapshots_from_worker(data, recording_id)
+    audio_path = Path(location).resolve() if portable_audio else None
+    if audio_path is not None:
+        transcript["file"] = audio_path.name
     result = store.create_recording_with_document(
         recording_id, normalize_location(location), transcript, review, operation_id, context,
         root_id=root_id, generated_at=generated_at, document_paths=document_paths,
+        audio_path=audio_path,
     )
     return {"recording_id": recording_id, **result}
 
@@ -956,6 +968,9 @@ def commit_recording_data(store, recording_id, data, expected_versions, operatio
         candidate.pop(key, None)
     _, transcript, review = snapshots_from_worker(candidate, recording_id)
     current = store.get_current(recording_id)
+    audio = store.db.execute("SELECT audio_relative FROM recordings WHERE recording_id=?", (recording_id,)).fetchone()
+    if audio is not None and audio["audio_relative"] is not None:
+        transcript["file"] = Path(audio["audio_relative"]).name
     transcript_changed = transcript != current["transcript"]["payload"]
     review_changed = review != current["review"]["payload"]
     if not transcript_changed and not review_changed:

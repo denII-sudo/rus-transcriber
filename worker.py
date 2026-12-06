@@ -1772,18 +1772,21 @@ def main():
         try:
             import cloud_decisions
             cloud_decisions.prepare_folder(store, src, out_dir, st.data.get("cloud_allowed"))
-            root_id, document_paths = recordings.prepare_new_layout(store, out_dir, layout["paths"])
+            place_paths = {kind: (Path(out_dir.name) / relative).as_posix()
+                           for kind, relative in layout["paths"].items()}
+            root_id, document_paths = recordings.prepare_new_layout(store, src.parent, place_paths)
             context = st.data.get("recording_context")
             if context is None and not a.status:
                 # ручной запуск: автора берём из базы, как core.start_transcription в момент запуска
                 context = recordings.operation_context(store, "model")
         finally:
             store.close()
-        json_path = out_dir / document_paths["json"]
-        md_path = out_dir / document_paths["md"]
+        json_path = src.parent / document_paths["json"]
+        md_path = src.parent / document_paths["md"]
         if not isinstance(context, dict) or context.get("actor_kind") != "model":
             raise RuntimeError("SQLite job is missing its captured initiator context")
-        sqlite_target = {"root_id": root_id, "paths": document_paths, "context": context}
+        sqlite_target = {"root_id": root_id, "paths": document_paths, "context": context,
+                         "portable_audio": True}
 
         resolution = resolve_vocab_details(src, a, cfg)
         vocab_path, vocab, vgroup = resolution["path"], resolution["vocab"], resolution["group"]
@@ -2151,7 +2154,8 @@ def _save_worker_result(data, src, status, sqlite_target, json_path, md_path):
                 store, data, src, sqlite_target["root_id"], context,
                 recording_id=recording_id, operation_id=operation_id,
                 generated_at=datetime.now(timezone.utc).isoformat(),
-                document_paths=sqlite_target["paths"])
+                document_paths=sqlite_target["paths"],
+                portable_audio=sqlite_target.get("portable_audio", False))
             if workflow_request_id:
                 workflow.link_worker_result(store, workflow_request_id, recording_id)
         status.set(recording_id=recording_id, source_revision=result["source_revision"],
