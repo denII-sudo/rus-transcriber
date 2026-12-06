@@ -1774,15 +1774,16 @@ def main():
             cloud_decisions.prepare_folder(store, src, out_dir, st.data.get("cloud_allowed"))
             place_paths = {kind: (Path(out_dir.name) / relative).as_posix()
                            for kind, relative in layout["paths"].items()}
-            root_id, document_paths = recordings.prepare_new_layout(store, src.parent, place_paths)
+            root_id, document_paths = recordings.prepare_new_layout(
+                store, src.parent, place_paths, reuse_place=True)
             context = st.data.get("recording_context")
             if context is None and not a.status:
                 # ручной запуск: автора берём из базы, как core.start_transcription в момент запуска
                 context = recordings.operation_context(store, "model")
         finally:
             store.close()
-        json_path = src.parent / document_paths["json"]
-        md_path = src.parent / document_paths["md"]
+        json_path = out_dir / layout["paths"]["json"]
+        md_path = out_dir / layout["paths"]["md"]
         if not isinstance(context, dict) or context.get("actor_kind") != "model":
             raise RuntimeError("SQLite job is missing its captured initiator context")
         sqlite_target = {"root_id": root_id, "paths": document_paths, "context": context,

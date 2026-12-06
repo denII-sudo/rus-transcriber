@@ -421,6 +421,17 @@ finally:
         self.assertEqual(public["applications"][1]["context"]["author_ref"]["user_id"], user3)
         self.assertEqual(public["answers"]["r"]["author_ref"], responder["author_ref"])
 
+    def test_worker_layout_reuses_parent_place_for_nested_audio(self):
+        import recordings
+
+        nested = self.root / "Meeting"
+        nested.mkdir()
+        layout = recordings.document_layout(nested / "audio.wav")
+        paths = {kind: (Path(layout["root"].name) / name).as_posix() for kind, name in layout["paths"].items()}
+        root_id, relative = recordings.prepare_new_layout(self.store, nested, paths, reuse_place=True)
+        self.assertEqual(root_id, self.root_id)
+        self.assertEqual(self.root / relative["json"], layout["root"] / layout["paths"]["json"])
+
     def test_bound_audio_follows_the_place_after_restore(self):
         import recordings
 
