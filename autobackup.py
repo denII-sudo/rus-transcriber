@@ -689,7 +689,7 @@ def stray_copies_line(folder, manifest):
     """Показать файлы с именами копий вне описи, не открывая их."""
     if manifest is None:
         return None
-    known = {entry["name"] for entry in manifest["copies"]}
+    known = {entry["name"] for key in ("copies", "previous") for entry in manifest.get(key, [])}
     try:
         count = sum(1 for path in folder.path.iterdir() if NAME_RE.fullmatch(path.name) and path.name not in known)
     except OSError:

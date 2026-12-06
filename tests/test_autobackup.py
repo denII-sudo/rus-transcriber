@@ -1816,6 +1816,8 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), bytes_outside_manifest)
         lines = autobackup.status_view(self.main, now=local(day, 11), tz=TZ)["lines"]
         self.assertTrue(any("файлы с именами копий вне описи (1)" in line for line in lines), lines)
+        manifest["previous"] = [entry]
+        self.assertIsNone(autobackup.stray_copies_line(self.folder, manifest))
 
     def test_recreated_base_is_noticed_and_backed_up_on_the_same_workday(self):
         day = date(2030, 3, 4)
