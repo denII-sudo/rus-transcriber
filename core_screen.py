@@ -57,7 +57,7 @@ def _recording_row(store, recording_id):
         review = storage.read_list_summary(row["review_summary"], "review")
         name = text["name"]
         if name is None:
-            name = re.split(r"[\/]", row["location"])[-1]
+            name = re.split(r"[\\/]", row["location"])[-1]
         item.update(name=name, title=text["title"], recorded_at=text["recorded_at"],
                     duration=text["duration"], updated_at=row["updated_at"] or None,
                     source_revision=row["source_revision"], review_revision=row["review_revision"],

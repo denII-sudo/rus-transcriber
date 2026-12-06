@@ -71,7 +71,7 @@ class P5ServiceTests(unittest.TestCase):
                                   ({}, ("audio.wav", None, None, None, None))):
             with self.subTest(payload=payload):
                 rid = str(uuid.uuid4())
-                self.store.create_recording(rid, "fallback/audio.wav", payload, {}, str(uuid.uuid4()), ctx)
+                self.store.create_recording(rid, r"fallback\audio.wav", payload, {}, str(uuid.uuid4()), ctx)
                 row = core_screen._recording_row(self.store, rid)
                 self.assertEqual((row["name"], row["title"], row["recorded_at"], row["duration"],
                                   row["names_confirmed"]), expected)
