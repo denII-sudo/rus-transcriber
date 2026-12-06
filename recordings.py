@@ -118,7 +118,8 @@ def open_for_document(document_path, path=None, readonly=False):
         path = paths.STATE_DB
     hint = document_backend_hint(document_path)
     if not Path(path).is_file():
-        raise storage.StorageError("SQLite database is missing for this recording; " + LEGACY_FILES_HINT)
+        raise storage.StorageError("База SQLite для этой записи отсутствует. Проверьте базу командой `rt.py db-init`. "
+                                   f"Учтите, что {LEGACY_FILES_HINT}.")
     store = open_store(path, readonly=readonly)
     try:
         binding = resolve_document(store, document_path)

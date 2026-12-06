@@ -16,6 +16,7 @@ def s07(ctx):
     document = ctx.root / "sample.transcript.json"
     original = b'{"segments": []}'
     document.write_bytes(original)
+    original_entries = set(ctx.root.iterdir())
     database = ctx.root / "state.sqlite3"
     try:
         recordings.open_for_document(document, path=database)
@@ -25,7 +26,8 @@ def s07(ctx):
         raise AssertionError("старый файл открылся без базы")
     assert document.read_bytes() == original
     assert not database.exists()
-    g.line("Старый файл сохранён, база не создана.")
+    assert set(ctx.root.iterdir()) == original_entries
+    g.line("Старый файл сохранён, база не создана. Состав папки не изменился.")
     return g.text()
 
 
