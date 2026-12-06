@@ -1800,6 +1800,23 @@ class DailyTests(unittest.TestCase):
         folder = folder or self.folder.path
         return {p.name: autobackup._sha256(p) for p in folder.iterdir() if autobackup.NAME_RE.match(p.name)}
 
+    def test_interrupted_publication_reports_unlisted_file_and_preserves_its_bytes(self):
+        day = date(2030, 3, 4)
+        self.write(local(day, 9))
+        self.assertEqual(self.launch(local(day, 10))["state"], "added")
+        manifest = self.manifest()
+        entry = manifest["copies"][0]
+        entry["pending"] = True
+        self.folder.save_manifest(manifest)
+        target = self.folder.path / entry["name"]
+        bytes_outside_manifest = b"synthetic different file"
+        target.write_bytes(bytes_outside_manifest)
+        autobackup.recover(self.folder, manifest, local(day, 11))
+        self.assertEqual(self.manifest()["copies"], [])
+        self.assertEqual(target.read_bytes(), bytes_outside_manifest)
+        lines = autobackup.status_view(self.main, now=local(day, 11), tz=TZ)["lines"]
+        self.assertTrue(any("файлы с именами копий вне описи (1)" in line for line in lines), lines)
+
     def test_recreated_base_is_noticed_and_backed_up_on_the_same_workday(self):
         day = date(2030, 3, 4)
         self.write(local(day, 9))

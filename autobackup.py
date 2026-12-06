@@ -685,6 +685,21 @@ def unconfirmed_line(manifest, where="Автоматический резерв 
              "трогает и копией не считает — перенесите его в подпапку previous-… к остальным." if stray else ""))
 
 
+def stray_copies_line(folder, manifest):
+    """Показать файлы с именами копий вне описи, не открывая их."""
+    if manifest is None:
+        return None
+    known = {entry["name"] for entry in manifest["copies"]}
+    try:
+        count = sum(1 for path in folder.path.iterdir() if NAME_RE.fullmatch(path.name) and path.name not in known)
+    except OSError:
+        return None
+    if count:
+        return (f"В папке автоматических резервов есть файлы с именами копий вне описи ({count}). "
+                "Программа оставляет их на месте. Проверьте их или попросите помощи.")
+    return None
+
+
 def stray_asides_line(folder, manifest):
     """Строка человеку о прежних копиях .replaced-* в папке резервов, которых нет в описи (ни копией, ни в ожидании
     удаления, ни в незаконченной замене, ни среди копий прежней базы): программа их не удаляет, не переносит и в предел
@@ -1627,7 +1642,7 @@ def status_view(path=None, now=None, tz=None):
     gone = missing_line(known)
     lines.extend(line for line in (gone, unconfirmed_line(known, folder=folder), unconfirmed_aside_line(known),
                                    kept_asides_line(kept_asides(known)), previous_line(folder, known),
-                                   stray_asides_line(folder, known)) if line)
+                                   stray_copies_line(folder, known), stray_asides_line(folder, known)) if line)
     if known is not None and _repeated_losses(_suspects_since_clean(known)):
         lines.append("Автоматический резерв базы: потеря данных повторилась — отложенная копия меньше предыдущей "
                      "отложенной. Копии до и после каждой потери сохранены в папке подозрительных; проверьте записи и "
