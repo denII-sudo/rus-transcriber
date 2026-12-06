@@ -15,7 +15,7 @@ New-Item -ItemType Directory $base | Out-Null
 $tokens = $null; $errs = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errs)
 Check "installer parses" (-not $errs)
-$wanted = @("WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
+$wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
             "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv", "Test-OnlyOurServer",
             "Remove-StrayClaudeConfig")
@@ -23,10 +23,19 @@ $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.Functi
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
-$specStmt = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$RuntimeSpec' }, $true))
-Check "runtime spec found" ($specStmt.Count -eq 1)
-$RealSpec = $null
-if ($specStmt.Count -eq 1) { $RealSpec = Invoke-Expression ($specStmt[0].Right.Extent.Text) }
+$manifest = Join-Path (Split-Path $Script -Parent) "runtime-versions.json"
+$RealSpec = Read-RuntimeSpec $manifest
+Check "runtime spec found" ($null -ne $RealSpec)
+$badManifest = Join-Path $base "bad-spec.json"
+$originalManifest = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8
+foreach ($bad in @(
+    $originalManifest.Replace('"schema": 1', '"schema": 99'),
+    $originalManifest.Replace('"name": "python"', '"name": "unknown"'),
+    $originalManifest.Replace('"sha512":', '"missing":'),
+    $originalManifest.Replace('DLLs\\sqlite3.dll', '..\\sqlite3.dll'))) {
+    WriteUtf8NoBom $badManifest $bad
+    Check "runtime spec rejects invalid identity or path" (Throws { Read-RuntimeSpec $badManifest })
+}
 
 # ---------- закреплённые значения: формат, источники, согласованность ----------
 if ($RealSpec) {
@@ -118,17 +127,18 @@ Check "unzip: refuses to overwrite an existing file" (
 # ---------- что видит Python ----------
 $fix = Get-Content (Join-Path $Fixtures "spec.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 $pyReal = [string]$fix.python_exe
-$facts = Get-RuntimeFacts $pyReal
+$facts = Get-RuntimeFacts $pyReal $RealSpec.SqliteDllPath
 Check "facts: real python answers (version, 64 bit, sqlite, own dll)" ($facts -and $facts.python -match '^\d+\.\d+\.\d+$' -and [int]$facts.bits -eq 64 -and $facts.sqlite -and [bool]$facts.dll_ok)
-Check "facts: missing python gives null" ($null -eq (Get-RuntimeFacts (Join-Path $base "none\python.exe")))
+Check "facts: missing python gives null" ($null -eq (Get-RuntimeFacts (Join-Path $base "none\python.exe") $RealSpec.SqliteDllPath))
 $fake = Join-Path $base "fake\python.exe"; New-Item -ItemType Directory (Split-Path $fake) | Out-Null; Set-Content $fake "not an exe"
-Check "facts: file that is not python gives null" ($null -eq (Get-RuntimeFacts $fake))
+Check "facts: file that is not python gives null" ($null -eq (Get-RuntimeFacts $fake $RealSpec.SqliteDllPath))
 
 # ---------- сборка runtime из файлов fixtures (file://) ----------
 $spec = @{
     PythonVersion = [string]$fix.python_version; PythonUrl = [string]$fix.python_url; PythonSha512 = [string]$fix.python_sha512
     SqliteVersion = [string]$fix.sqlite_version; SqliteUrl = [string]$fix.sqlite_url; SqliteZipSha256 = [string]$fix.sqlite_zip_sha256
     SqliteZipSha3 = [string]$fix.sqlite_zip_sha3; SqliteDllSha256 = [string]$fix.sqlite_dll_sha256
+    SqliteDllPath = $RealSpec.SqliteDllPath
 }
 function Copy-Spec($s, $over) { $c = @{}; foreach ($k in $s.Keys) { $c[$k] = $s[$k] }; foreach ($k in $over.Keys) { $c[$k] = $over[$k] }; return $c }
 $rt = Join-Path $base "rt1"; $dl = Join-Path $base "dl1"
@@ -215,7 +225,7 @@ Check "clean: no .venv yet" ($state -eq "missing")
 try {
     $created = Initialize-PrivateRuntime $runtime $download $spec
     Initialize-PrivateVenv $venv $runtimePy $state
-    $facts = Get-RuntimeFacts "$venv\Scripts\python.exe"
+    $facts = Get-RuntimeFacts "$venv\Scripts\python.exe" $spec.SqliteDllPath
     Check "clean: installed Python and SQLite match, and .venv uses the private runtime" ($created -and
         -not (Test-Path "$runtime.new") -and (Get-InstallEnvironment $program $spec) -eq "ok" -and
         $facts.python -eq $spec.PythonVersion -and $facts.sqlite -eq $spec.SqliteVersion -and $facts.dll_ok)

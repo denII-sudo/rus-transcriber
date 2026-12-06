@@ -13,7 +13,7 @@
       %APPDATA%\rus-transcriber-data; путь записывается в настройки сервера (RUS_TRANSCRIBER_DATA)
 
   Python: программа работает только на Python 3.13 с SQLite 3.54.1. Установщик сам кладёт их в
-  <папка программы>\runtime (NuGet-пакет python и sqlite3.dll с sqlite.org, хэши закреплены в $RuntimeSpec);
+  <папка программы>\runtime (NuGet-пакет python и sqlite3.dll с sqlite.org, хэши закреплены в runtime-versions.json);
   системный Python не нужен и не меняется. Если .venv построена на другом Python, установщик отказывает
   до любых изменений: её переход выполняется отдельно.
 
@@ -286,15 +286,31 @@ function Invoke-RerunHint {
 # sqlite.org кладутся в <папка программы>\runtime; системный Python и его SQLite не используются. Смена выпуска —
 # отдельный PR с новыми хэшами (таблица повторена в THIRD_PARTY_NOTICES.md, их сверяет tests/test_install_runtime.py).
 # SHA3-256 архива SQLite в PowerShell 5.1 не посчитать — его считает скачанный Python (hashlib), см. Build-PrivateRuntime.
-$RuntimeSpec = @{
-    PythonVersion   = "3.13.17"
-    PythonUrl       = "https://api.nuget.org/v3-flatcontainer/python/3.13.17/python.3.13.17.nupkg"
-    PythonSha512    = "0e667928bb4f19573c6cd88f65133b2e07b243a5c716f335b56aa66bb9ec6f82328256d22c3a29e23a0276ac5c6a6d786211feab524890ad1e56629196c6b29c"
-    SqliteVersion   = "3.54.1"
-    SqliteUrl       = "https://sqlite.org/2026/sqlite-dll-win-x64-3540100.zip"
-    SqliteZipSha256 = "f436f53ad8f965af43f3817b42c99c0689e6787f6b7ace208fe38dab7ffc4971"
-    SqliteZipSha3   = "c2d09c8babb9399277055c057c97a53f1ffd7c5f11d0c1f2118ffdfa39f2daa4"
-    SqliteDllSha256 = "4b59d3cded9dc1608544160f3b4b10ac974c6ac0d6ffc23064e5f4c8dbd05aea"
+function Read-RuntimeSpec([string]$Path) {
+    $data = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if (($data.schema -isnot [int] -and $data.schema -isnot [long]) -or $data.schema -ne 1 -or $data.provider -cne "nuget") {
+        throw "Неподдерживаемый формат файла версий среды или поставщик: $Path"
+    }
+    $python = @($data.components | Where-Object { $_.name -ceq "python" })
+    $sqlite = @($data.components | Where-Object { $_.name -ceq "sqlite" })
+    if (@($data.components).Count -ne 2 -or $python.Count -ne 1 -or $sqlite.Count -ne 1) {
+        throw "Файл версий должен содержать по одному компоненту Python и SQLite: $Path"
+    }
+    $spec = @{
+        PythonVersion = $python[0].version; PythonUrl = $python[0].url; PythonSha512 = $python[0].hashes.sha512
+        SqliteVersion = $sqlite[0].version; SqliteUrl = $sqlite[0].url; SqliteZipSha256 = $sqlite[0].hashes.sha256
+        SqliteZipSha3 = $sqlite[0].hashes.sha3_256; SqliteDllSha256 = $data.sqlite_dll.sha256
+        SqliteDllPath = $data.sqlite_dll.path
+    }
+    if ($spec.PythonVersion -notmatch '^\d+\.\d+\.\d+$' -or
+        $spec.SqliteVersion -notmatch '^\d+\.\d+\.\d+$' -or [version]$spec.SqliteVersion -lt [version]"3.51.3" -or
+        $spec.PythonUrl -notmatch '^https://api\.nuget\.org/' -or $spec.SqliteUrl -notmatch '^https://sqlite\.org/' -or
+        $spec.PythonSha512 -notmatch '^[a-f0-9]{128}$' -or $spec.SqliteZipSha256 -notmatch '^[a-f0-9]{64}$' -or
+        $spec.SqliteZipSha3 -notmatch '^[a-f0-9]{64}$' -or $spec.SqliteDllSha256 -notmatch '^[a-f0-9]{64}$' -or
+        $spec.SqliteDllPath -notmatch '^(?:[a-z0-9_-]+\\)+sqlite3\.dll$') {
+        throw "В файле версий среды отсутствует обязательное закреплённое значение или оно некорректно: $Path"
+    }
+    return $spec
 }
 function Test-FileHash([string]$Path, [string]$Algorithm, [string]$Expected) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
@@ -378,28 +394,45 @@ function Expand-ZipEntries([string]$Zip, [string]$Dest, [string]$Prefix = "") {
         return $targets.Count
     } finally { $archive.Dispose() }
 }
-# Что на самом деле видит Python из $PyExe: версия, разрядность, SQLite и лежит ли загруженная sqlite3.dll в DLLs\
+# Что на самом деле видит Python из $PyExe: версия, разрядность, SQLite и совпадает ли путь загруженной sqlite3.dll с ожидаемым путём
 # этого же Python (а не подхвачена чужая). Нет ответа — $null.
-function Get-RuntimeFacts([string]$PyExe) {
+function Get-RuntimeFacts([string]$PyExe, [string]$DllRelativePath) {
     if (-not (Test-Path -LiteralPath $PyExe -PathType Leaf)) { return $null }
     $code = ("import sys,json,struct,os,sqlite3,ctypes; k=ctypes.windll.kernel32; k.GetModuleHandleW.restype=ctypes.c_void_p; " +
              "k.GetModuleFileNameW.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_uint32]; h=k.GetModuleHandleW('sqlite3.dll'); " +
              "b=ctypes.create_unicode_buffer(1024); n=(k.GetModuleFileNameW(h,b,1024) if h else 0); " +
-             "mine=os.path.normcase(os.path.realpath(os.path.join(sys.base_prefix,'DLLs','sqlite3.dll'))); " +
+             "mine=os.path.normcase(os.path.realpath(os.path.join(sys.base_prefix,sys.argv[1]))); " +
              "print(json.dumps({'python':'%d.%d.%d'%sys.version_info[:3],'bits':struct.calcsize('P')*8,'sqlite':sqlite3.sqlite_version," +
              "'base':os.path.realpath(sys.base_prefix),'dll_ok':bool(n) and os.path.normcase(os.path.realpath(b.value))==mine}))")
+    if ($DllRelativePath -notmatch '^(?:[a-z0-9_-]+\\)+sqlite3\.dll$') { return $null }
+    $startInfo = New-Object Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $PyExe
+    $startInfo.Arguments = '-I -B -S -c "' + $code + '" "' + $DllRelativePath + '"'
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $startInfo
     try {
-        $out = & $PyExe -I -B -S -c $code 2>$null
-        if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
-        return (([string]($out | Select-Object -Last 1)) | ConvertFrom-Json)
+        if (-not $process.Start()) { return $null }
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(15000)) {
+            $process.Kill()
+            return $null
+        }
+        if ($process.ExitCode -ne 0 -or -not $stdout.Wait(1000) -or -not $stderr.Wait(1000)) { return $null }
+        return $stdout.Result | ConvertFrom-Json -ErrorAction Stop
     } catch { return $null }
+    finally { $process.Dispose() }
 }
 # $true — в $RuntimeDir стоит ровно закреплённый Python с закреплённой sqlite3.dll, и Python загружает именно её.
 function Test-RuntimeOk([string]$RuntimeDir, $Spec, [string]$PyExe = (Join-Path $RuntimeDir "python.exe")) {
-    $facts = Get-RuntimeFacts $PyExe
+    $facts = Get-RuntimeFacts $PyExe $Spec.SqliteDllPath
     if (-not $facts) { return $false }
     return ($facts.base -ieq $RuntimeDir -and $facts.python -eq $Spec.PythonVersion -and [int]$facts.bits -eq 64 -and $facts.sqlite -eq $Spec.SqliteVersion -and
-            [bool]$facts.dll_ok -and (Test-FileHash (Join-Path $RuntimeDir "DLLs\sqlite3.dll") "SHA256" $Spec.SqliteDllSha256))
+            [bool]$facts.dll_ok -and (Test-FileHash (Join-Path $RuntimeDir $Spec.SqliteDllPath) "SHA256" $Spec.SqliteDllSha256))
 }
 function Remove-DirNoFollow([string]$Path) {
     # [IO.Directory]::Delete не заходит в ссылки: ссылка удаляется сама, её цель остаётся
@@ -420,9 +453,9 @@ function Build-PrivateRuntime([string]$NewDir, [string]$DownloadDir, $Spec) {
         Get-VerifiedFile $Spec.SqliteUrl $sqlZip "SHA256" $Spec.SqliteZipSha256
         [void](Expand-ZipEntries $nupkg $NewDir "tools/")
         $py = Join-Path $NewDir "python.exe"
-        $dll = Join-Path $NewDir "DLLs\sqlite3.dll"
+        $dll = Join-Path $NewDir $Spec.SqliteDllPath
         if (-not (Test-Path -LiteralPath $py) -or -not (Test-Path -LiteralPath $dll)) {
-            throw "В пакете Python нет tools\python.exe или tools\DLLs\sqlite3.dll."
+            throw "В пакете Python нет tools\python.exe или tools\$($Spec.SqliteDllPath)."
         }
         # SHA3-256 архива SQLite (хэш со страницы загрузок sqlite.org) считает только что проверенный Python
         $sha3Out = @(& $py -I -B -S -c "import hashlib,sys; print(hashlib.sha3_256(open(sys.argv[1],'rb').read()).hexdigest())" $sqlZip 2>$null)
@@ -438,7 +471,7 @@ function Build-PrivateRuntime([string]$NewDir, [string]$DownloadDir, $Spec) {
         Copy-Item -LiteralPath $newDll -Destination $dll -ErrorAction Stop
         Remove-DirNoFollow $sqlTmp
         if (-not (Test-RuntimeOk $NewDir $Spec)) {
-            throw "Собранный runtime не прошёл проверку: ожидались Python $($Spec.PythonVersion) и SQLite $($Spec.SqliteVersion) из его папки DLLs."
+            throw "Собранный runtime не прошёл проверку: ожидались Python $($Spec.PythonVersion) и SQLite $($Spec.SqliteVersion) из $($Spec.SqliteDllPath)."
         }
         $info = [ordered]@{
             python = $Spec.PythonVersion; sqlite = $Spec.SqliteVersion
@@ -497,7 +530,7 @@ function Get-InstallEnvironment([string]$Program, $Spec) {
     if ($state -eq "foreign") {
         throw "Эта установка перейдёт на Python 3.13 + SQLite 3.54.1 отдельной разовой процедурой, установщик её не меняет: обратитесь к владельцу проекта."
     }
-    foreach ($relative in @("runtime\python.exe", "runtime\DLLs\sqlite3.dll", "runtime\runtime-info.json",
+    foreach ($relative in @("runtime\python.exe", (Join-Path "runtime" $Spec.SqliteDllPath), "runtime\runtime-info.json",
                             "runtime.new", "cache\runtime-dl", "cache\pip", "cache\huggingface", "cache\torch")) {
         Assert-NoInstallLinks (Join-Path $Program $relative)
     }
@@ -938,6 +971,7 @@ $runtimeDownloads = Join-Path $Target "cache\runtime-dl"
 $runtimeBuilt = $false
 if (-not $AcceptanceCopyOnly) {
     try {
+        $RuntimeSpec = Read-RuntimeSpec (Join-Path $Source "runtime-versions.json")
         $venvState = Get-InstallEnvironment $Target $RuntimeSpec
         Assert-NoInstallLinks $DataDir
         if ($Target.StartsWith($DataDir + "\", [StringComparison]::OrdinalIgnoreCase)) {
@@ -1288,7 +1322,7 @@ if ($ov -ne "2025.4.1") {
 # словарь русского языка: свободные ответы в карточках — отличать опечатку от настоящего слова
 & $py -m pip install pymorphy3 pymorphy3-dicts-ru; Check-Pip "pymorphy3"
 # Окружение должно работать именно на runtime программы: тот же Python и та же SQLite, что закреплены
-$venvFacts = Get-RuntimeFacts $py
+$venvFacts = Get-RuntimeFacts $py $RuntimeSpec.SqliteDllPath
 if (-not ($venvFacts -and $venvFacts.base -ieq $runtimeDir -and $venvFacts.python -eq $RuntimeSpec.PythonVersion -and $venvFacts.sqlite -eq $RuntimeSpec.SqliteVersion -and [bool]$venvFacts.dll_ok)) {
     Fail "Окружение .venv не работает на Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion) из runtime программы. Установка остановлена."
 }

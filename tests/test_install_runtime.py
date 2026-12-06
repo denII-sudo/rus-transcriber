@@ -4,7 +4,6 @@
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -29,11 +28,20 @@ def _shell():
 
 
 def _spec_values():
-    """Закреплённая таблица из install.ps1 (имя -> строка)."""
-    text = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
-    block = text[text.index("$RuntimeSpec = @{"):]
-    block = block[:block.index("\n}")]
-    return dict(re.findall(r'^\s*(\w+)\s*=\s*"([^"]*)"\s*$', block, re.M))
+    manifest = json.loads((ROOT / "runtime-versions.json").read_text(encoding="utf-8"))
+    components = {component["name"]: component for component in manifest["components"]}
+    python = components["python"]
+    sqlite = components["sqlite"]
+    return {
+        "PythonVersion": python["version"],
+        "PythonUrl": python["url"],
+        "PythonSha512": python["hashes"]["sha512"],
+        "SqliteVersion": sqlite["version"],
+        "SqliteUrl": sqlite["url"],
+        "SqliteZipSha256": sqlite["hashes"]["sha256"],
+        "SqliteZipSha3": sqlite["hashes"]["sha3_256"],
+        "SqliteDllSha256": manifest["sqlite_dll"]["sha256"],
+    }
 
 
 def _layout_ok():
