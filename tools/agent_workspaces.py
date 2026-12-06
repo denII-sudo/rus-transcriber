@@ -20,8 +20,6 @@ import uuid
 from urllib.parse import quote
 
 SESSION_PAGES = 10  # session.list pages of 100 per checkout; more is treated as unverifiable
-RECENT_HOURS = 24  # inventory: a checkout whose HEAD moved this recently may belong to a live session
-
 
 def command(args, cwd=None, timeout=30):
     p = subprocess.run([str(x) for x in args], cwd=cwd, capture_output=True, text=True,
@@ -201,15 +199,6 @@ def worktree_entries(repo_root):
                 entry["locked"] = True
         entries.append(entry)
     return entries
-
-
-def head_moved(path):
-    """When HEAD of this checkout last moved (its reflog, else its HEAD file); read only."""
-    for name in ("logs/HEAD", "HEAD"):
-        p = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", name))
-        if p.exists():
-            return p.stat().st_mtime
-    raise RuntimeError("no HEAD")
 
 
 def in_main(path, head):
@@ -446,7 +435,10 @@ class Manager:
             raise ValueError("remote branch changed")
         return pr
 
-    def sweep_one(self, path, apply=False):
+    def sweep_one(self, path, apply=False, check_pr=True):
+        """`check_pr=False` (dry run only) skips the merged-PR proof and its fetch, for inventory."""
+        if apply and not check_pr:
+            raise ValueError("merged PR check required")
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("removed"):
             if apply:
@@ -485,7 +477,8 @@ class Manager:
             own_archived = bool(own["time"].get("archived"))
         unchanged_finished = (info["head"] == data.get("base_head")
                               and (data.get("released") or own_archived))
-        pr = None if unchanged_finished else self.merged_pr(repo, info["branch"], info["head"])
+        pr = (None if unchanged_finished or not check_pr
+              else self.merged_pr(repo, info["branch"], info["head"]))
         if not apply:
             return "would-remove"
         # Recheck after network calls. Never remove while another registered owner is active.
@@ -559,20 +552,29 @@ class Manager:
         write_json(self.state / "last-sweep.result", {"time": time.time(), "results": results})
         return results
 
+    def removable(self, record_path):
+        """The dry-run checks of sweep (clean with ignored files, Claude owner, OpenCode sessions)."""
+        try:
+            return self.sweep_one(record_path, check_pr=False) == "would-remove"
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+            return False
+
     def inventory(self, github=True):
         """Read-only survey of every worktree: never removes, moves or writes anything in Git.
 
         `hint` is only a suggestion for a human: review-removal | keep | check | ok.
         Any check that cannot be made leaves the worktree on keep/check, never on removal.
         """
-        records = {}
+        records, owners = {}, {}
         for p in self.state.glob("*.json"):
             try:
                 r = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             if isinstance(r, dict) and isinstance(r.get("cwd"), str) and not r.get("removed"):
-                records[norm_path(r["cwd"])] = r
+                key = norm_path(r["cwd"])
+                records[key] = r
+                owners.setdefault(key, []).append(p)
         rows = []
         # `survey` repositories are only listed here: hooks, register and sweep never see them.
         for repo, survey in ([(r, False) for r in self.config["repos"]] +
@@ -619,34 +621,29 @@ class Manager:
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError,
                             subprocess.SubprocessError):
                         pr = "unknown"
-                # Content already in origin/main (e.g. a detached copy whose work was pushed to
-                # main without a PR) and HEAD idle for a day; unknown counts as recent / not in main.
-                merged_main, recent = None, True
+                # For a human only: is the head already in the last fetched origin/main (e.g. a
+                # detached copy whose work was pushed to main without a PR)? Unknown is None.
+                merged_main = None
                 if index > 0 and exists and e["head"]:
                     try:
                         merged_main = in_main(path, e["head"])
-                    except (OSError, RuntimeError, subprocess.SubprocessError):
-                        pass
-                    try:
-                        recent = time.time() - head_moved(path) < RECENT_HOURS * 3600
                     except (OSError, RuntimeError, subprocess.SubprocessError):
                         pass
                 if index == 0:
                     hint = "ok" if e["branch"] == "main" and changes == 0 else "check"
                 elif not exists:
                     hint = "check"
-                elif e["locked"] or owner_active or changes != 0 or recent:
-                    hint = "keep"
-                elif pr == "merged" or merged_main:
+                elif (pr == "merged" and registration == "registered" and not e["locked"]
+                      and len(owners.get(key, [])) == 1 and self.removable(owners[key][0])):
                     hint = "review-removal"
                 else:
+                    # Unregistered, excluded and survey copies have no verifiable owner or session.
                     hint = "keep"
                 rows.append({"kind": kind, "worktree": path, "branch": e["branch"],
                              "head": (e["head"] or "")[:12], "detached": e["detached"],
                              "locked": e["locked"], "missing": not exists, "changes": changes,
                              "registration": registration, "owner_active": owner_active,
-                             "pr": pr, "in_main": merged_main, "recent": recent if index else None,
-                             "hint": hint})
+                             "pr": pr, "in_main": merged_main, "hint": hint})
         return rows
 
 

@@ -150,22 +150,19 @@ class HousekeepingTests(unittest.TestCase):
         return next(r for r in rows if Path(r["worktree"]).exists() and
                     os.path.samefile(r["worktree"], path))
 
-    @staticmethod
-    def age(path, days=2):
-        """Make HEAD of a checkout look idle: the sample is always created moments ago."""
-        old = time.time() - days * 86400
-        for name in ("logs/HEAD", "HEAD"):
-            p = Path(aw.git(path, "rev-parse", "--path-format=absolute", "--git-path", name))
-            if p.exists():
-                os.utime(p, (old, old))
-
     def test_inventory_lists_main_clone_and_task_without_changing_anything(self):
-        self.age(self.cwd)
         before_state = sorted((p.name, p.stat().st_mtime_ns) for p in self.m.state.glob("*.json"))
         before_branches = self.g("branch", "--list")
+        calls, sweep_one = [], aw.Manager.sweep_one
+
+        def dry_only(manager, path, apply=False, check_pr=True):
+            calls.append((apply, check_pr))
+            return sweep_one(manager, path, apply, check_pr)
         with patch.object(aw, "pr_state", return_value="merged"), \
-                patch.object(aw.Manager, "sweep_one", side_effect=AssertionError("unexpected sweep")):
+                patch.object(aw.Manager, "sweep_one", dry_only):
             rows = self.m.inventory()
+        self.assertEqual(calls, [(False, False)])
+        self.m.merged_pr.assert_not_called()
         main = self.row(rows, self.repo)
         task = self.row(rows, self.cwd)
         self.assertEqual((main["kind"], main["branch"], main["changes"], main["hint"]),
@@ -196,18 +193,36 @@ class HousekeepingTests(unittest.TestCase):
         self.assertEqual((row["pr"], row["hint"]), ("unknown", "keep"))
         self.assertEqual(self.row(self.m.inventory(github=False), self.cwd)["pr"], "-")
 
-    def test_inventory_keeps_checkout_whose_head_moved_recently(self):
+    def test_inventory_suggests_removal_only_after_sweep_checks(self):
         with patch.object(aw, "pr_state", return_value="merged"):
+            # An ignored file is invisible in `changes`, but sweep's check sees it.
+            (self.cwd / "keep.scratch").write_text("x", encoding="utf-8")
             row = self.row(self.m.inventory(), self.cwd)
-            self.assertEqual((row["recent"], row["hint"]), (True, "keep"))
-            self.age(self.cwd)
-            row = self.row(self.m.inventory(), self.cwd)
-            self.assertEqual((row["recent"], row["hint"]), (False, "review-removal"))
-            with patch.object(aw, "head_moved", side_effect=RuntimeError("no HEAD")):
+            self.assertEqual((row["changes"], row["hint"]), (0, "keep"))
+            (self.cwd / "keep.scratch").unlink()
+            # A live session (here: OpenCode's "recent session") keeps the copy.
+            with patch.object(aw.Manager, "sweep_one", side_effect=ValueError("recent session")):
                 self.assertEqual(self.row(self.m.inventory(), self.cwd)["hint"], "keep")
-        # No origin/main in the sample: "in main" is unknown and never suggests removal.
-        self.assertIsNone(self.row(self.m.inventory(github=False), self.cwd)["in_main"])
+            # Two records for one checkout: no single verifiable owner.
+            twin = self.m.record_path("claude", "synthetic-twin")
+            twin.write_text(self.path.read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertEqual(self.row(self.m.inventory(), self.cwd)["hint"], "keep")
+            twin.unlink()
+            # An unregistered copy has no owner to check, even with a merged PR.
+            other = self.repo / ".claude/worktrees/other"
+            self.g("worktree", "add", "-q", "-b", "feature/other", str(other), "HEAD")
+            rows = self.m.inventory()
+            self.assertEqual(self.row(rows, other)["hint"], "keep")
+            self.assertEqual(self.row(rows, self.cwd)["hint"], "review-removal")
+        # Without GitHub the PR is unknown: never a removal hint.
         self.assertEqual(self.row(self.m.inventory(github=False), self.cwd)["hint"], "keep")
+        # No origin/main in the sample: "in main" is unknown.
+        self.assertIsNone(self.row(self.m.inventory(github=False), self.cwd)["in_main"])
+
+    def test_sweep_without_pr_check_is_dry_run_only(self):
+        with self.assertRaisesRegex(ValueError, "merged PR check required"):
+            self.m.sweep_one(self.path, apply=True, check_pr=False)
+        self.assertTrue(self.cwd.exists())
 
     def test_inventory_surveys_other_repository_without_managing_it(self):
         other = self.root / "other"
@@ -224,16 +239,15 @@ class HousekeepingTests(unittest.TestCase):
         aw.git(copy_dir, "commit", "-qam", "pushed")
         # The copy's work is in origin/main, as after `git push HEAD:main`.
         aw.git(other, "update-ref", "refs/remotes/origin/main", aw.git(copy_dir, "rev-parse", "HEAD"))
-        self.age(copy_dir)
         self.config["survey"] = [{"root": str(other), "github": "synthetic/other"}]
         m = aw.Manager(self.config)
         before = sorted(p.name for p in m.state.glob("*.json"))
-        row = self.row(m.inventory(github=False), copy_dir)
+        with patch.object(aw, "pr_state", return_value="merged"):
+            row = self.row(m.inventory(), copy_dir)
         self.assertEqual((row["kind"], row["registration"], row["detached"], row["in_main"],
-                          row["hint"]), ("survey-only", "survey-only", True, True, "review-removal"))
+                          row["hint"]), ("survey-only", "survey-only", True, True, "keep"))
         (copy_dir / "note.md").write_text("local\n", encoding="utf-8")
         aw.git(copy_dir, "commit", "-qam", "local only")
-        self.age(copy_dir)
         row = self.row(m.inventory(github=False), copy_dir)
         self.assertEqual((row["in_main"], row["hint"]), (False, "keep"))
         # Survey repositories never reach the registry or sweep.
