@@ -203,6 +203,17 @@ class HousekeepingTests(unittest.TestCase):
             # A live session (here: OpenCode's "recent session") keeps the copy.
             with patch.object(aw.Manager, "sweep_one", side_effect=ValueError("recent session")):
                 self.assertEqual(self.row(self.m.inventory(), self.cwd)["hint"], "keep")
+            # A commit made while inventory runs: the merged PR was checked for the old head.
+            sweep_one = aw.Manager.sweep_one
+
+            def commit_meanwhile(manager, path, apply=False, check_pr=True):
+                (self.cwd / "file.txt").write_text("newer\n", encoding="utf-8")
+                aw.git(self.cwd, "commit", "-qam", "newer")
+                return sweep_one(manager, path, apply, check_pr)
+            with patch.object(aw.Manager, "sweep_one", commit_meanwhile):
+                row = self.row(self.m.inventory(), self.cwd)
+            self.assertEqual((row["head"], row["hint"]), (self.head[:12], "keep"))
+            aw.git(self.cwd, "reset", "-q", "--hard", self.head)
             # Two records for one checkout: no single verifiable owner.
             twin = self.m.record_path("claude", "synthetic-twin")
             twin.write_text(self.path.read_text(encoding="utf-8"), encoding="utf-8")

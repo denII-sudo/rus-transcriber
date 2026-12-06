@@ -552,10 +552,12 @@ class Manager:
         write_json(self.state / "last-sweep.result", {"time": time.time(), "results": results})
         return results
 
-    def removable(self, record_path):
-        """The dry-run checks of sweep (clean with ignored files, Claude owner, OpenCode sessions)."""
+    def removable(self, record_path, cwd, head):
+        """The dry-run checks of sweep (clean with ignored files, Claude owner, OpenCode sessions),
+        then HEAD still the commit whose PR was checked: a newer commit is unproven work."""
         try:
-            return self.sweep_one(record_path, check_pr=False) == "would-remove"
+            return (self.sweep_one(record_path, check_pr=False) == "would-remove"
+                    and git(cwd, "rev-parse", "HEAD") == head)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
             return False
 
@@ -634,7 +636,7 @@ class Manager:
                 elif not exists:
                     hint = "check"
                 elif (pr == "merged" and registration == "registered" and not e["locked"]
-                      and len(owners.get(key, [])) == 1 and self.removable(owners[key][0])):
+                      and len(owners.get(key, [])) == 1 and self.removable(owners[key][0], path, e["head"])):
                     hint = "review-removal"
                 else:
                     # Unregistered, excluded and survey copies have no verifiable owner or session.
