@@ -148,8 +148,16 @@ audio{width:100%;height:36px}
   // на сессию страницы. Отказ «вопрос обновлён» — без предупреждения: карточку заменяют.
   const EVENTS_FAILED = "Часть отметок о просмотре и прослушивании не записана; на ответы это не влияет";
   let eventsFailed = 0;
+  // TR51-6: показ карточки меняет счётчик «показано» строки порции — одно перечитывание после серии показов
+  let portionReload = null;
+  const reloadPortionSoon = () => {
+    clearTimeout(portionReload);
+    portionReload = setTimeout(async () => { try { answers = await api.load(); render(); } catch (_) { /* строка обновится позже */ } }, 1500);
+  };
   const sendInteraction = (it, type) => {
-    if (api && api.event) api.event({id: it.id, version: man.version, rev: revOf(it), type, session: pageSession}).catch(e => {
+    if (api && api.event) api.event({id: it.id, version: man.version, rev: revOf(it), type, session: pageSession}).then(j => {
+      if (type === "card_visible" && man.portion && j && j.stored !== false) reloadPortionSoon();
+    }).catch(e => {
       if (e && e.message === STALE) return;
       if (++eventsFailed === 1) note(EVENTS_FAILED, "warn");
     });
@@ -739,7 +747,7 @@ audio{width:100%;height:36px}
     const r = p.remaining_by_level, k = p.pack;
     return `Порция ${p.number} на ${p.minutes} мин. Открыто вне пакета: обязательно ${r.required}, желательно ${r.wanted}, `
       + `по желанию ${r.optional}; одновременная речь без важного слова — ${p.overlap_without_important_word}. `
-      + `Карточек в пакете ${k.cards}, показано ${k.shown}, применено ответов ${k.answers_applied}. `
+      + `Карточек в пакете ${k.cards} (их мест открыто ${k.open}), показано ${k.shown}, применено ответов ${k.answers_applied}. `
       + "Это объём работы, а не проверка правильности стенограммы.";
   }
   function priorityText(it) {

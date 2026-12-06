@@ -70,7 +70,7 @@ class Portion(six.Case):
             self.assertEqual(rep["placed"][0], "late", "пропуск от 2 с — первым и всегда")
             self.assertEqual(base.ids(jp), rep["placed"])
             self.assertEqual(sum(rep["remaining_by_level"].values()), 2)
-            self.assertEqual(rep["pack"], {"cards": 2, "shown": 0, "answers_applied": 0})
+            self.assertEqual(rep["pack"], {"cards": 2, "open": 2, "shown": 0, "answers_applied": 0})
             self.assertIn("next", rep)
             self.assertIn("не критерий полноты", rep["note"])
             first = list(rep["placed"])
@@ -79,7 +79,7 @@ class Portion(six.Case):
                 self.build(jp, minutes=5)
             review_pack.add_interaction_event(jp, first[1], version, "card_visible", "session-1")
             for aid in first:
-                self.save(jp, version, aid, text="")
+                self.save(jp, version, aid, option=0)
             with self.assertRaisesRegex(core.CoreError, "Сначала примените"):
                 self.build(jp, minutes=5)
             self.apply(jp, md)
@@ -129,6 +129,38 @@ class Portion(six.Case):
             self.assertNotIn(rep["not_placed"][0], base.ids(jp))
             self.assertEqual(sum(rep["remaining_by_level"].values()), 1)
 
+    def test_unapplied_answer_completes_the_card_and_stays_counted_in_the_pack(self):
+        """TR51-2: ответ, который внести не удалось, — ответ: порция идёт дальше, место видно как открытое в пакете."""
+        with files(data(), qs=[]) as (jp, md, version), mock.patch.dict(priority.ESTIMATES, SLOW):
+            first = self.build(jp, minutes=5)["portion"]["placed"]
+            for aid in first:
+                self.save(jp, version, aid, text="")
+            self.apply(jp, md)
+            self.assertEqual({row["state"] for row in review_pack.answer_states(jp).values()}, {"not_applied"})
+            rep = self.build(jp, minutes=5)["portion"]
+            self.assertEqual(rep["pack"]["open"], 4)
+            self.assertEqual(rep["remaining_by_level"], {"required": 0, "wanted": 0, "optional": 0})
+
+    def test_rebuild_keeps_the_completion_rule(self):
+        """TR51-1: пересборка порции не обходит карточки без ответа."""
+        with files(data(), qs=[]) as (jp, _md, _version):
+            self.build(jp, minutes=5)
+            with self.assertRaisesRegex(core.CoreError, "Прежняя порция не завершена"):
+                self.build(jp, minutes=5, rebuild=True)
+
+    def test_parallel_build_cannot_extend_an_unfinished_portion(self):
+        """TR51-3: другая сборка дописала карточку без ответа, пока резались клипы, — отказ под замком."""
+        real = review_pack.append_cards
+
+        def race(jp, cards, **kw):
+            real(jp, [{"id": "r4", "question": "Чужая порция", "options": [six.AS_IS]}])
+            return real(jp, [c for c in cards if c["id"] != "r4"], **kw)
+
+        with files(data(), qs=[]) as (jp, _md, _version), mock.patch.dict(priority.ESTIMATES, SLOW),                 mock.patch.object(review_pack, "append_cards", side_effect=race):
+            with self.assertRaisesRegex(core.CoreError, "Прежняя порция не завершена: 1"):
+                self.build(jp, minutes=5)
+            self.assertEqual(base.ids(jp), ["r4"])
+
     def test_overlap_without_important_word_is_counted_apart(self):
         extra = data()
         extra["review"].append({"id": "ov", "status": "open", "t": 3.0, "t1": 3.0, "t2": 3.0, "w1": 1,
@@ -156,19 +188,22 @@ class PortionLine(unittest.TestCase):
     def test_line_names_counters_and_is_hidden_without_portion(self):
         self.assertIn('<p class="sub" id="portion-note" hidden></p>', self.CARDS)
         self.assertIn("man.portion = s.portion", self.CARDS)
+        send = self.CARDS[self.CARDS.index("const sendInteraction"):self.CARDS.index("const cardObserver")]
+        self.assertIn('type === "card_visible" && man.portion', send)
+        self.assertIn("reloadPortionSoon()", send)
         start = self.CARDS.index("  function portionText(")
         code = self.CARDS[start:self.CARDS.index("\n  }\n", start) + 4]
         node = shutil.which("node")
         if not node:
             self.skipTest("нет node")
         sample = {"number": 2, "minutes": 10, "remaining_by_level": {"required": 1, "wanted": 2, "optional": 3},
-                  "overlap_without_important_word": 4, "pack": {"cards": 5, "shown": 6, "answers_applied": 7}}
+                  "overlap_without_important_word": 4, "pack": {"cards": 5, "open": 8, "shown": 6, "answers_applied": 7}}
         script = code + f"\nconsole.log(JSON.stringify([portionText({json.dumps(sample)}), portionText(undefined)]));"
         out = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
         line, empty = json.loads(out.stdout)
         self.assertEqual(empty, "")
         for part in ("Порция 2 на 10 мин", "обязательно 1, желательно 2, по желанию 3", "без важного слова — 4",
-                     "Карточек в пакете 5, показано 6, применено ответов 7", "не проверка правильности"):
+                     "Карточек в пакете 5 (их мест открыто 8), показано 6, применено ответов 7", "не проверка правильности"):
             self.assertIn(part, line)
 
 

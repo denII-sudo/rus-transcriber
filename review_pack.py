@@ -559,6 +559,11 @@ def _build_write(json_path, data, pd, clips_dir, out, skipped, version, man):
     guard = rebuild_check(ans, ans.get("manifest") or {})
     if guard["waiting"]:
         raise RebuildRefused(guard["waiting"])
+    old = ans.get("manifest") or {}
+    if man.get("portion") and old.get("recording_id") == data.get("recording_id"):
+        why = portion_gate(ans, old, data)
+        if why:
+            raise PortionRefused(why)
     if ans.get("_expected_versions") != {
             "source_revision": data.get("source_revision"),
             "review_revision": data.get("review_revision")}:
@@ -1003,6 +1008,10 @@ def _append_locked(json_path, parts, skipped, clips_rel, pd, portion=None):
     if man.get("recording_id") and man["recording_id"] != data.get("recording_id"):
         raise RuntimeError("пакет относится к другой стенограмме")
     store = _read_answers(json_path, {"version": man["version"], "answers": {}, "conflicts": [], "rejected": []})
+    if portion:
+        why = portion_gate(store, man, data, adding={new["id"] for _, new, *_ in parts})
+        if why:
+            raise PortionRefused(why)
     stale = source_unavailable_ids(man, transcript_revisions(json_path))
     fresh, late = _append_plan(T, data, man, store, [q for q, *_ in parts], only={n["id"] for _, n, *_ in parts},
                                stale=stale)
@@ -1261,9 +1270,32 @@ def _heard_carried(old_store, new_man):
     return heard
 
 
+class PortionRefused(RuntimeError):
+    """Порция по минутам не собирается: прежняя не завершена (РАР-5.1, решение 7)."""
+
+
+def portion_gate(store, man, data, adding=frozenset()):
+    """Следующая порция по минутам — после «Применить» и ответа на каждую открытую карточку пакета (ответ,
+    пропуск, «оставить человеку»; ответ, который внести не удалось, — тоже ответ: карточка с причиной остаётся на
+    странице, место — в счётчике open_in_pack). -> текст отказа или None. adding — карточки этого вызова.
+    Проверяется до резки клипов и ещё раз под замком ответов: параллельная сборка не расширяет пакет."""
+    import transcript as T
+    states = answer_states_of(store, man or {})
+    waiting = [aid for aid, row in states.items() if rebuild_group(row["state"]) == "waiting"]
+    if waiting:
+        return f"Сначала примените сохранённые ответы ({len(waiting)}): следующая порция — после «Применить»."
+    open_ids = {p.get("id") for p in data.get("review") or [] if T.place_unresolved(p)}
+    unanswered = [it.get("id") for it in (man or {}).get("items") or []
+                  if it.get("id") in open_ids and it.get("id") not in adding and it.get("id") not in states]
+    if unanswered:
+        return (f"Прежняя порция не завершена: {len(unanswered)} карточек без ответа. Ответьте, пропустите или "
+                "оставьте их человеку, затем соберите следующую порцию.")
+    return None
+
+
 def pack_counters(json_path, man, store):
     """Объём работы по пакету (РАР-5.1, решение 7): открытый остаток вне пакета по уровням, отдельно одновременная
-    речь без важного слова, карточки в пакете, фактические показы (card_visible этой версии) и применённые
+    речь без важного слова, карточки в пакете и сколько их мест ещё открыто, фактические показы (card_visible этой версии) и применённые
     ответы. Не проверка правильности стенограммы. store — состояние ответов до снятия событий."""
     import priority
     import transcript as T
@@ -1271,9 +1303,12 @@ def pack_counters(json_path, man, store):
     pack = {it.get("id") for it in (man or {}).get("items") or []}
     data = T.load(json_path)
     context = vocab.priority_context(data)
-    remaining, overlap = {level: 0 for level in priority.LEVELS}, 0
+    remaining, overlap, open_in_pack = {level: 0 for level in priority.LEVELS}, 0, 0
     for place in data.get("review") or []:
-        if place.get("id") in pack or not T.place_unresolved(place):
+        if not T.place_unresolved(place):
+            continue
+        if place.get("id") in pack:
+            open_in_pack += 1
             continue
         a = priority.assess(place, context)
         if a["queue"] == priority.QUEUE_OVERLAP:
@@ -1284,7 +1319,7 @@ def pack_counters(json_path, man, store):
              if row.get("type") == "card_visible" and row.get("version") == (man or {}).get("version")}
     applied = sum(1 for row in answer_states_of(store, man).values() if rebuild_group(row["state"]) == "applied")
     return {"remaining_by_level": remaining, "overlap_without_important_word": overlap,
-            "pack": {"cards": len(pack), "shown": len(shown & pack), "answers_applied": applied}}
+            "pack": {"cards": len(pack), "open": open_in_pack, "shown": len(shown & pack), "answers_applied": applied}}
 
 
 def heard_ids(store, man):
