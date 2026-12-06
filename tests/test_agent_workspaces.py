@@ -613,6 +613,38 @@ class HousekeepingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "active session"):
                 self.m.opencode_sessions(data)
 
+    def test_opencode_sessions_follow_pages_until_empty(self):
+        # OpenCode 2.4 returns a next cursor even on the last page (live check 06.12.2026).
+        data = {"cwd": str(self.cwd), "session": "ses_a"}
+        a = {"id": "ses_a", "location": {"directory": str(self.cwd)},
+             "time": {"updated": 1, "busy": 0, "idle": 1, "archived": 1}}
+        b = {"id": "ses_b", "location": {"directory": str(self.cwd)},
+             "time": {"updated": 1, "busy": 2, "idle": 1}}
+        pages = {None: [a], "c1": [b], "c2": []}
+        calls = []
+        def api(op, **kw):
+            if op == "session.get":
+                return {"data": a}
+            calls.append(kw.get("cursor"))
+            nxt = {None: "c1", "c1": "c2", "c2": "c3"}[kw.get("cursor")]
+            return {"data": pages[kw.get("cursor")], "cursor": {"next": nxt}}
+        with patch.object(self.m, "api", side_effect=api):
+            with self.assertRaisesRegex(ValueError, "active session"):
+                self.m.opencode_sessions(data)
+        self.assertEqual(calls, [None, "c1", "c2"])
+        b["time"]["busy"] = 0
+        calls.clear()
+        with patch.object(self.m, "api", side_effect=api):
+            self.assertEqual([s["id"] for s in self.m.opencode_sessions(data)], ["ses_a", "ses_b"])
+
+    def test_opencode_sessions_without_end_are_unverifiable(self):
+        s = {"id": "ses_x", "location": {"directory": str(self.cwd)},
+             "time": {"updated": 1, "busy": 0, "idle": 1, "archived": 1}}
+        with patch.object(self.m, "api", side_effect=lambda op, **kw: {
+                "data": [s], "cursor": {"next": "again"}}):
+            with self.assertRaisesRegex(RuntimeError, "too many sessions"):
+                self.m.opencode_sessions({"cwd": str(self.cwd), "session": "ses_x"})
+
     def test_unknown_sandbox_is_not_adopted(self):
         sandbox = self.m.sandbox_path(self.cwd)
         (sandbox / "workspace-sandbox.marker").unlink()
