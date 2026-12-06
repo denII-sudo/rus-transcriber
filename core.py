@@ -1147,20 +1147,127 @@ def conversation_hotspots(job_id, limit=20, min_score=0.0):
             "note": hotspots.NOTE}
 
 
-def build_review_pack(job_id, items=None, rebuild=False):
+def build_review_pack(job_id, items=None, rebuild=False, minutes=None):
     """Подготовка карточек без зависимости от MCP или конкретной модели. Пакет уже собран и rebuild не задан —
     порция дописывается в него (PR 17а, только запись в базе; в файлах — отказ). rebuild — полная пересборка
     с проверкой ждущих ответов (17-Б). Пакет другой записи собирается заново. Словарь для приоритета —
-    один снимок на вызов: отбор, сортировка и подписи карточек согласованы (S341-4)."""
+    один снимок на вызов: отбор, сортировка и подписи карточек согласованы (S341-4).
+    minutes — необязательный режим порции (РАР-5.1, решение 7): число минут от priority.MIN_MINUTES или
+    "recommended" (предложение по длительности записи); только для нейтральных карточек. Без него — прежняя
+    сборка всех открытых мест."""
     import vocab
+    if minutes is not None and items is not None:
+        raise CoreError("minutes — только для нейтральных карточек (без items)")
     with vocab.priority_snapshot():
-        return _build_review_pack(job_id, items, rebuild)
+        return _build_review_pack(job_id, items, rebuild, minutes)
 
 
-def _build_review_pack(job_id, items, rebuild):
+def _duration_seconds(data):
+    """Длительность записи из поля duration («Ч:ММ:СС») -> секунды или None."""
+    parts = str(data.get("duration") or "").split(":")
+    try:
+        values = [float(x) for x in parts]
+    except ValueError:
+        return None
+    if not 1 <= len(values) <= 3 or any(v < 0 for v in values):
+        return None
+    total = 0.0
+    for v in values:
+        total = total * 60 + v
+    return total or None
+
+
+def _portion_places(jp, data, places, context, minutes, rebuild):
+    """Места порции по минутам (priority.plan) -> (места в порядке показа, сведения для отчёта). Следующая
+    порция — только когда ответы прежних карточек применены и у каждой открытой карточки пакета есть ответ
+    (ответ, пропуск или «оставить человеку»). Места, уже стоящие в пакете, в план не берутся."""
+    import math
+    import priority
+    import review_pack as P
+    recommended = priority.recommended_minutes(_duration_seconds(data))
+    if minutes == "recommended":
+        if recommended is None:
+            raise CoreError(f"длительность записи неизвестна: укажите минуты порции, от {priority.MIN_MINUTES}")
+        minutes = recommended
+    try:
+        minutes = float(minutes)
+    except (TypeError, ValueError):
+        minutes = math.nan
+    if not math.isfinite(minutes) or minutes < priority.MIN_MINUTES:
+        raise CoreError(f"minutes — число минут от {priority.MIN_MINUTES} или \"recommended\"")
+    man = None if rebuild else P.manifest(jp)
+    if man and man.get("recording_id") and man["recording_id"] != data.get("recording_id"):
+        man = None
+    in_pack = {it.get("id") for it in (man or {}).get("items") or []}
+    if man:
+        states = P.answer_states_of(P.answers_state(jp), man)
+        waiting = sorted(aid for aid, row in states.items() if P.rebuild_group(row["state"]) == "waiting")
+        if waiting:
+            raise CoreError(f"Сначала примените сохранённые ответы ({len(waiting)}): следующая порция — "
+                            "после «Применить».")
+        open_ids = {place["id"] for place in places}
+        unanswered = [aid for aid in in_pack if aid in open_ids and aid not in states]
+        if unanswered:
+            raise CoreError(f"Прежняя порция не завершена: {len(unanswered)} карточек без ответа. Ответьте, "
+                            "пропустите или оставьте их человеку, затем соберите следующую порцию.")
+    candidates = [place for place in places if place["id"] not in in_pack]
+    plan = priority.plan(candidates, minutes, seed=str(data.get("recording_id") or ""), context=context,
+                         first_portion=not in_pack)
+    room = max(0, P.APPEND_LIMIT - len(in_pack))
+    chosen = [row["id"] for row in plan["selected"]]
+    by_id = {place["id"]: place for place in candidates}
+    over = chosen[room:]
+    gaps_over = [aid for aid in over if priority.assess(by_id[aid], context)["signs"]["long_gap"]]
+    chosen = chosen[:room]
+    seconds = {row["id"]: row["seconds"] for row in plan["selected"]}
+    number = (((man or {}).get("portion") or {}).get("number") or 0) + 1 if in_pack else 1
+    return [by_id[aid] for aid in chosen], {"marker": {"number": number, "minutes": minutes},
+        "minutes": minutes, "recommended_minutes": recommended, "first": not in_pack, "before": in_pack,
+        "chosen": chosen, "seconds": seconds, "over_limit": over, "gaps_over_limit": gaps_over}
+
+
+def _portion_report(jp, info):
+    """Отчёт порции по реально сохранённому пакету (гонка с другой сборкой — по факту, не по плану)."""
+    import priority
+    import review_pack as P
+    man = P.manifest(jp) or {}
+    pack = [it.get("id") for it in man.get("items") or []]
+    placed = [aid for aid in info["chosen"] if aid in pack and aid not in info["before"]]
+    counters = P.pack_counters(jp, man, P.answers_state(jp))
+    remaining, overlap = counters["remaining_by_level"], counters["overlap_without_important_word"]
+    budget = info["minutes"] * 60.0
+    estimate = float(sum(info["seconds"][aid] for aid in placed))
+    rep = {"number": info["marker"]["number"], "minutes": info["minutes"],
+           "recommended_minutes": info["recommended_minutes"],
+           "first_portion": info["first"], "placed": placed,
+           "not_placed": [aid for aid in info["chosen"] if aid not in placed],
+           "estimate_seconds": estimate, "budget_seconds": budget,
+           "overflow_seconds": max(0.0, estimate - budget),
+           "remaining_by_level": remaining, "overlap_without_important_word": overlap,
+           "pack": counters["pack"],
+           "note": "Минуты — оценка труда, не критерий полноты; счётчики показывают объём работы, "
+                   "а не правильность стенограммы."}
+    if rep["overflow_seconds"]:
+        rep["overflow_note"] = (f"Пропуски от {priority.LONG_GAP_SECONDS:g} секунд берутся все: оценка порции "
+                                f"больше минут на {rep['overflow_seconds']:.0f} с.")
+    if info["over_limit"]:
+        rep["over_limit"] = info["over_limit"]
+        rep["gaps_over_limit"] = info["gaps_over_limit"]
+        rep["over_limit_note"] = (f"Пакет полон ({P.APPEND_LIMIT} карточек): не поместилось {len(info['over_limit'])} "
+                                  f"мест порции, из них пропусков от {priority.LONG_GAP_SECONDS:g} секунд — "
+                                  f"{len(info['gaps_over_limit'])}. После «Применить» соберите новый пакет "
+                                  "(rebuild) с теми же минутами.")
+    if sum(remaining.values()) or overlap:
+        rep["next"] = ("Следующая порция — после ответов на эту и «Применить»: тот же вызов с minutes. "
+                       "Без minutes собираются все открытые места.")
+    return rep
+
+
+def _build_review_pack(job_id, items, rebuild, minutes=None):
     import review_pack as P
     import transcript
     jp = _done_json(job_id)["json"]
+    portion = None
     if items is None:
         import priority
 
@@ -1169,6 +1276,8 @@ def _build_review_pack(job_id, items, rebuild):
         context = vocab.priority_context(data)
         places = [place for place in data.get("review", []) if transcript.place_unresolved(place)]
         places.sort(key=lambda place: priority.LEVELS.index(priority.assess(place, context)["level"]))
+        if minutes is not None:
+            places, portion = _portion_places(jp, data, places, context, minutes, rebuild)
         items = []
         for place in places:
             card = {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",
@@ -1176,22 +1285,24 @@ def _build_review_pack(job_id, items, rebuild):
             if place.get("merged_voice") and place.get("reasons") == ["voice"]:
                 card["question"] = "Кто говорит в этом фрагменте? Прослушайте клип и укажите имя."
             items.append(card)
-    other = None
+    other, rep = None, None
     if not rebuild and P.manifest(jp):
         try:
-            rep = P.append_cards(jp, items)
+            rep = P.append_cards(jp, items, portion=portion and portion["marker"])
         except RuntimeError as ex:
             raise CoreError(str(ex)) from ex
-        if rep is not None:
-            return rep
-        other = "открытый пакет относился к другой записи: собран новый, его ответы ушли в архив"
-    try:
-        P.check_rebuild(jp)             # быстрый отказ до резки клипов; build повторяет проверку под замком
-        rep = P.build(jp, items)
-    except P.RebuildRefused as ex:
-        raise CoreError(str(ex)) from ex
+        if rep is None:
+            other = "открытый пакет относился к другой записи: собран новый, его ответы ушли в архив"
+    if rep is None:
+        try:
+            P.check_rebuild(jp)             # быстрый отказ до резки клипов; build повторяет проверку под замком
+            rep = P.build(jp, items, portion=portion and portion["marker"])
+        except P.RebuildRefused as ex:
+            raise CoreError(str(ex)) from ex
     if other:
         rep["other_recording"] = other
+    if portion is not None:
+        rep["portion"] = _portion_report(jp, portion)
     return rep
 
 

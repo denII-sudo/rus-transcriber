@@ -118,6 +118,7 @@ audio{width:100%;height:36px}
       </div>
     </div>
     <div class="note" id="mode-note" hidden></div>
+    <p class="sub" id="portion-note" hidden></p>
     <div class="note plan" id="plan-list" hidden aria-live="polite"></div>
     <button class="btn" id="apply" type="button" hidden>Применить сохранённые ответы</button>
     <div class="note" id="apply-report" hidden aria-live="polite"></div>
@@ -502,7 +503,7 @@ audio{width:100%;height:36px}
           await reloadManifest(() => seq === loadSeq);
           if (seq !== loadSeq) return answers;
         }
-        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; live = pick(Object.values(s.answers || {}));
+        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; man.portion = s.portion; live = pick(Object.values(s.answers || {}));
         const merged = merge(); resolveLost(merged); return merged; },
       async answer(a) {
         return reloadAfter(this, await post("api/answer", a));
@@ -1263,8 +1264,19 @@ audio{width:100%;height:36px}
     return c;
   }
 
+  // РАР-5.1, решение 7: пакет собран порциями по минутам — объём работы, а не проверка правильности стенограммы
+  function portionText(p) {
+    if (!p || !p.pack || !p.remaining_by_level) return "";
+    const r = p.remaining_by_level, k = p.pack;
+    return `Порция ${p.number} на ${p.minutes} мин. Открыто вне пакета: обязательно ${r.required}, желательно ${r.wanted}, `
+      + `по желанию ${r.optional}; одновременная речь без важного слова — ${p.overlap_without_important_word}. `
+      + `Карточек в пакете ${k.cards}, показано ${k.shown}, применено ответов ${k.answers_applied}. `
+      + "Это объём работы, а не проверка правильности стенограммы.";
+  }
   function render() {
     if (!man) return;
+    const portion = portionText(man.portion);
+    $("portion-note").textContent = portion; $("portion-note").hidden = !portion;
     const list = $("list");
     const done = man.items.filter(it => !needsAnswer(it)).length;
     $("count").textContent = `${done} / ${man.items.length}`;
