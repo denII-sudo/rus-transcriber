@@ -1,4 +1,5 @@
 """Housekeeping is exercised only on disposable Git repositories, never on user worktrees."""
+from contextlib import contextmanager
 import copy
 import importlib.util
 import json
@@ -365,6 +366,56 @@ class HousekeepingTests(unittest.TestCase):
         self.assertTrue(self.repo.exists())
         self.assertFalse(self.m.sandbox_path(self.cwd).exists())
         self.assertEqual(self.m.sweep_one(self.path, True), "already-removed")
+
+    def removed_task(self):
+        """The task checkout removed by sweep; its sandbox left behind and its record 31 days old."""
+        self.assertEqual(self.m.sweep_one(self.path, True), "removed")
+        sandbox = self.m.prepare_sandbox(self.cwd)
+        old = time.time() - 31 * 86400
+        os.utime(self.path, (old, old))
+        return sandbox
+
+    def race_before_lock(self, action):
+        """Run `action` after sweep has read a record but before it gets the registry lock."""
+        real, pending = aw.registry_lock, [action]
+
+        @contextmanager
+        def racing(state, timeout=20):
+            while pending:
+                pending.pop()()
+            with real(state, timeout):
+                yield
+        return patch.object(aw, "registry_lock", racing)
+
+    def test_removed_task_sandbox_and_old_record_are_cleaned(self):
+        sandbox = self.removed_task()
+        self.assertEqual(self.m.sweep(True)[0]["status"], "already-removed")
+        self.assertFalse(sandbox.exists())
+        self.assertFalse(self.path.exists())
+
+    def test_rebinding_before_lock_keeps_new_record(self):
+        sandbox = self.removed_task()
+        record = json.loads(self.path.read_text(encoding="utf-8"))
+        new = dict(record, removed=False, cwd=str(self.root / "elsewhere"), updated=time.time())
+        with self.race_before_lock(lambda: aw.write_json(self.path, new)):
+            result = self.m.sweep(True)[0]
+        self.assertEqual((result["status"], result["reason"]),
+                         ("kept-unverified", "task record changed during verification"))
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), new)
+        self.assertTrue(sandbox.exists())
+
+    def test_path_reused_before_lock_keeps_new_sandbox(self):
+        sandbox = self.removed_task()
+
+        def new_task():
+            self.g("worktree", "add", "-q", "-b", "feature/new", str(self.cwd), self.base)
+            self.m.register("claude", "new-session", str(self.cwd), owner=os.getpid())
+            (sandbox / "data" / "new-work.txt").write_text("new", encoding="utf-8")
+        with self.race_before_lock(new_task):
+            results = {r["task"]: r["status"] for r in self.m.sweep(True)}
+        self.assertEqual(results[self.path.stem], "already-removed")
+        self.assertTrue((sandbox / "data" / "new-work.txt").exists())
+        self.assertTrue((self.cwd / "file.txt").exists())
 
     def test_branch_delete_failure_records_removed_checkout(self):
         self.g("merge", "--squash", "feature/test")

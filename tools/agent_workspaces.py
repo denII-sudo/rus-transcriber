@@ -443,7 +443,7 @@ class Manager:
         if data.get("removed"):
             if apply:
                 with registry_lock(self.state):
-                    self.cleanup_sandbox(data["cwd"])
+                    self.finish_removed(path, data)
             return "already-removed"
         repo = next((r for r in self.config["repos"]
                      if os.path.normcase(str(Path(r["root"]).resolve())) ==
@@ -486,6 +486,26 @@ class Manager:
         # registration of other tasks. The registry is read again and changed only under it.
         with registry_lock(self.state):
             return self.remove_checkout(path, data, repo, info, sessions, pr)
+
+    def finish_removed(self, path, data):
+        """Under the registry lock: the sandbox and, after 30 days, the record of a removed task.
+
+        The record was read before the lock. If the session registered again since, the file
+        holds its new binding: leave it. If the path is in use again (a checkout there or another
+        binding to it), the sandbox for that path belongs to the new task: leave it too.
+        """
+        if json.loads(path.read_text(encoding="utf-8")) != data:
+            raise ValueError("task record changed during verification")
+        reused = Path(data["cwd"]).exists()
+        for other_path in self.state.glob("*.json"):
+            other = json.loads(other_path.read_text(encoding="utf-8"))
+            if (other_path != path and isinstance(other, dict) and other.get("cwd") == data["cwd"]
+                    and not other.get("removed")):
+                reused = True
+        if not reused:
+            self.cleanup_sandbox(data["cwd"])
+        if time.time() - path.stat().st_mtime > 30 * 86400:
+            path.unlink()  # Bounded retention for completed task metadata, never for checkouts.
 
     def remove_checkout(self, path, data, repo, info, sessions, pr):
         """Second half of sweep_one, under the registry lock: local rechecks, then removal."""
@@ -558,12 +578,6 @@ class Manager:
                                 "status": status, "reason": reason})
                 continue
             results.append({"task": p.stem, "branch": branch, "cwd": cwd, "status": status})
-            if apply and status == "already-removed" and time.time() - p.stat().st_mtime > 30 * 86400:
-                try:
-                    with registry_lock(self.state):
-                        p.unlink()  # Bounded retention for completed task metadata, never for checkouts.
-                except OSError:
-                    pass  # Retried by the next sweep.
         write_json(self.state / "last-sweep.result", {"time": time.time(), "results": results})
         return results
 
