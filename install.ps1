@@ -1215,23 +1215,14 @@ if ($SkipSelfCheck) {
 }
 # Итог установки: версии, WAL-reset и идентификатор сборки программы.
 try {
-    $infoPath = Join-Path $runtimeDir "runtime-info.json"
     if ($venvFacts) {
-        Assert-NoInstallLinks $infoPath
-        $info = if (Test-Path -LiteralPath $infoPath) {
-            Get-Content -LiteralPath $infoPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
-        } else {
-            # Ранее подготовленный runtime может не иметь отчёта. Записываем только проверенные факты.
-            [pscustomobject]@{ python = $venvFacts.python; sqlite = $venvFacts.sqlite; sqlite_dll_sha256 = $RuntimeSpec.SqliteDllSha256 }
-        }
         $last = [ordered]@{
             at = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss"); python = $venvFacts.python; sqlite = $venvFacts.sqlite
             wal_reset_fixed = $(if (-not $SkipSelfCheck -and $sc -and $sc.runtime) { $sc.runtime.wal_reset_fixed } else { $null })
             selfcheck_ok = $(if ($SkipSelfCheck) { $null } else { [bool]$selfCheckOk })
             build = [string]$buildSummary; runtime_built_now = [bool]$runtimeBuilt
         }
-        $info | Add-Member -NotePropertyName last_install -NotePropertyValue ([pscustomobject]$last) -Force
-        WriteUtf8NoBom $infoPath (($info | ConvertTo-Json -Depth 4) + "`n")
+        Save-RuntimeInstallReport $runtimeDir $RuntimeSpec ([pscustomobject]$last)
     }
 } catch { Write-Host "  не удалось дописать runtime-info.json: $($_.Exception.Message)" -ForegroundColor DarkGray }
 

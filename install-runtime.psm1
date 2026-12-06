@@ -155,29 +155,48 @@ function Get-RuntimeIdentity($Spec) {
     }
 }
 
-function Test-RuntimeIdentity([string]$RuntimeDir, $Spec) {
+function Read-VerifiedRuntimeIdentity([string]$RuntimeDir, $Spec) {
     $path = Join-Path $RuntimeDir "runtime-info.json"
     try {
         Assert-NoInstallLinks $path
         $info = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         if ($info -isnot [pscustomobject] -or ($info.schema -isnot [int] -and $info.schema -isnot [long])) {
-            return $false
+            return $null
         }
         $expected = Get-RuntimeIdentity $Spec
         foreach ($name in $expected.Keys) {
             $saved = $info.PSObject.Properties[$name]
             if ($null -eq $saved -or
                 ($name -ne "schema" -and $saved.Value -isnot [string]) -or $saved.Value -cne $expected[$name]) {
-                return $false
+                return $null
             }
         }
-        return $true
-    } catch { return $false }
+        return $info
+    } catch { return $null }
+}
+
+function Save-RuntimeInstallReport([string]$RuntimeDir, $Spec, $Report) {
+    $ErrorActionPreference = "Stop"
+    $info = Read-VerifiedRuntimeIdentity $RuntimeDir $Spec
+    if (-not $info) { throw "Паспорт среды не соответствует файлу версий: $RuntimeDir." }
+    $path = Join-Path $RuntimeDir "runtime-info.json"
+    $info | Add-Member -NotePropertyName last_install -NotePropertyValue $Report -Force
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($info | ConvertTo-Json -Depth 4) + [char]10)
+    $tmp = "$path.$([Guid]::NewGuid().ToString('N')).tmp"
+    $stream = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        Assert-NoInstallLinks $path
+        [IO.File]::Replace($tmp, $path, [NullString]::Value)
+    } finally { [IO.File]::Delete($tmp) }
 }
 
 # $true — в $RuntimeDir стоит ровно закреплённый Python с закреплённой sqlite3.dll, и Python загружает именно её.
 function Test-RuntimeOk([string]$RuntimeDir, $Spec, [string]$PyExe = (Join-Path $RuntimeDir "python.exe")) {
-    if (-not (Test-RuntimeIdentity $RuntimeDir $Spec)) { return $false }
+    if (-not (Read-VerifiedRuntimeIdentity $RuntimeDir $Spec)) { return $false }
     try {
         Assert-NoInstallLinks $PyExe
         Assert-NoInstallLinks (Join-Path $RuntimeDir $Spec.SqliteDllPath)
@@ -317,4 +336,4 @@ function Initialize-PrivateVenv([string]$VenvDir, [string]$RuntimePy, [string]$S
     }
 }
 Export-ModuleMember -Function Read-RuntimeSpec, Get-InstallEnvironment, Initialize-PrivateRuntime,
-    Initialize-PrivateVenv, Get-VenvState, Get-RuntimeFacts, Test-RuntimeOk, Assert-NoInstallLinks
+    Initialize-PrivateVenv, Save-RuntimeInstallReport, Get-VenvState, Get-RuntimeFacts, Test-RuntimeOk, Assert-NoInstallLinks
