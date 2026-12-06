@@ -3,8 +3,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import subprocess
-import sys
 import tempfile
 import unittest
 import uuid
@@ -73,53 +71,6 @@ class StorageTests(unittest.TestCase):
         self.store.db.execute("UPDATE review_revisions SET list_summary=?", (json.dumps(summary),))
         with self.assertRaisesRegex(storage.StorageError, "summary mismatch"):
             storage.validate_copy(self.path, live=True)
-
-    def test_v4_rejected_without_touching_archive(self):
-        import autobackup
-        import core
-        import core_conflicts
-
-        archive = Path(self.temp.name) / "archive"
-        archive.mkdir()
-        path = archive / "state.sqlite3"
-        with sqlite3.connect(path) as old:
-            old.executescript("CREATE TABLE store_meta (schema_version INTEGER); INSERT INTO store_meta VALUES (4);")
-        old.close()
-        backups = archive / "db-backups" / "auto"
-        backups.mkdir(parents=True)
-        (backups / "status.json").write_bytes(b"{}")
-        (archive / "state.sqlite3-wal").write_bytes(b"synthetic old journal")
-
-        def contents():
-            return {str(entry.relative_to(archive)): hashlib.sha256(entry.read_bytes()).hexdigest()
-                    if entry.is_file() else None for entry in archive.rglob("*")}
-
-        before = contents()
-        for check in (storage.open_store, storage.open_store_readonly, storage.validate_copy):
-            with self.subTest(check=check.__name__), self.assertRaisesRegex(storage.UnsupportedSchema, "Версия базы 4"):
-                check(path)
-        for enabled in (True, False):
-            result = autobackup.start_daily(path, config={"db_backup_auto": enabled})
-            self.assertEqual(result["state"], "unsupported_schema")
-            self.assertIn("Версия базы 4", result["message"])
-        with self.assertRaisesRegex(core.CoreError, "Версия базы 4"):
-            core_conflicts.restore_from_backup(path, archive / "new.sqlite3",
-                                               {uid(): archive}, uid())
-        scripts = (("rt.py", "db-init", "--check"), ("rt.py", "screen"), ("server.py",))
-        for command in scripts:
-            with self.subTest(command=command):
-                result = subprocess.run([sys.executable, "-B", *command], capture_output=True, text=True,
-                                        encoding="utf-8", timeout=25,
-                                        env={**os.environ, "RUS_TRANSCRIBER_DATA": str(archive)})
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Версия базы 4", result.stderr)
-        result = subprocess.run(
-            [sys.executable, "-B", "-c", "import selfcheck; print(selfcheck.run_database())"],
-            capture_output=True, text=True, encoding="utf-8", timeout=25,
-            env={**os.environ, "RUS_TRANSCRIBER_DATA": str(archive)}, check=True)
-        self.assertIn("'ok': False", result.stdout)
-        self.assertIn("Версия базы 4", result.stdout)
-        self.assertEqual(contents(), before)
 
     def test_limit_refusal_preserves_previous_revision_and_operation(self):
         self.create()

@@ -1154,11 +1154,11 @@ def inspect_backup(backup_path):
 
 def _on_removable_drive(path):
     """Резерв лежит на съёмном диске (флешка, карта памяти; Windows). Резерв туда кладёт сама программа (БД-7)."""
-    from storage_schema import DRIVE_REMOVABLE, drive_type
+    import storage
     if os.name != "nt":
         return False
     try:
-        return drive_type(Path(path).resolve()) == DRIVE_REMOVABLE
+        return storage._drive_type(Path(path).resolve()) == storage._DRIVE_REMOVABLE
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -1168,7 +1168,6 @@ def _open_removable_backup(backup):
     без служебных файлов рядом — неизменяемым (следов на носителе нет), иначе mode=ro. Общий читатель хранилища
     принимает только несъёмный диск: так он защищает живые базы, а резерв никто не пишет."""
     import storage
-    storage.preflight_existing_store(backup, allow_removable=True)
     uri = backup.resolve().as_uri() + ("?mode=ro" if _side_files(backup) else "?mode=ro&immutable=1")
     try:
         db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
@@ -1293,10 +1292,6 @@ def _check_destination_free(destination, replace):
                        "защиту и повторите")
     if any(storage.file_held_elsewhere(item) for item in (destination, *orphans)):
         raise _Refused("прежнюю базу сейчас использует другая программа: " + _BUSY_HINT)
-    try:
-        storage.preflight_existing_store(destination)
-    except (OSError, ValueError, storage.StorageError) as exc:
-        raise _Refused(f"схема прежней базы не подтверждена ({exc}); укажите другой путь") from exc
 
 
 def _copy_backup(backup, staged):
@@ -1497,13 +1492,10 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
         if not Path(path).is_dir():
             raise core.CoreError(f"путь документного корня не существует: {path}")
     try:
-        storage.preflight_existing_store(backup, allow_removable=True)
         _check_backup(backup)
         _check_destination_free(destination, replace)
     except _Refused as ex:
         raise core.CoreError(f"{ex}. Ничего не изменено.") from ex
-    except (OSError, ValueError, storage.StorageError) as ex:
-        raise core.CoreError(f"Резерв не принят ({ex}). Ничего не изменено.") from ex
     staged = destination.with_name(destination.name + ".incomplete-" + uuid.uuid4().hex)
     state = {"roots": [], "shm": False, "settled": False, "tidied": False}
 

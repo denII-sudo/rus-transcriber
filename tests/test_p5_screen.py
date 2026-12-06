@@ -63,34 +63,20 @@ class P5ServiceTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
 
-    def test_list_and_label_keep_json_projection(self):
-        fields = ("file", "title", "recorded_at", "duration", "names_confirmed")
+    def test_list_and_label_read_v5_summary(self):
         ctx = recordings.operation_context(self.store, "model")
-        missing = object()
-        for value in (missing, None, False, True, 0, 7, 1.5, "", " ", "dir/", "dir\\sample.wav",
-                      ["x", 2], {"a": 1, "b": "x"}):
-            with self.subTest(value=value):
-                payload = {} if value is missing else dict.fromkeys(fields, value)
+        populated = {"file": "dir\\sample.wav", "title": "Проверка", "recorded_at": "2026-01-01",
+                     "duration": 12.5, "names_confirmed": False}
+        for payload, expected in ((populated, ("sample.wav", "Проверка", "2026-01-01", 12.5, False)),
+                                  ({}, ("audio.wav", None, None, None, None))):
+            with self.subTest(payload=payload):
                 rid = str(uuid.uuid4())
-                location = "fallback/audio.wav"
-                self.store.create_recording(rid, location, payload, {}, str(uuid.uuid4()), ctx)
-                raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-                file, title, recorded_at, duration, confirmed = self.store.db.execute(
-                    """SELECT json_extract(?1,'$.file'), json_extract(?1,'$.title'),
-                              json_extract(?1,'$.recorded_at'), json_extract(?1,'$.duration'),
-                              json_type(?1,'$.names_confirmed')""", (raw,)).fetchone()
-                source = file if isinstance(file, str) and file else location
-                title = title if isinstance(title, str) else None
-                recorded_at = recorded_at if isinstance(recorded_at, str) else None
-                name = source.replace("\\", "/").rsplit("/", 1)[-1]
+                self.store.create_recording(rid, "fallback/audio.wav", payload, {}, str(uuid.uuid4()), ctx)
                 row = core_screen._recording_row(self.store, rid)
                 self.assertEqual((row["name"], row["title"], row["recorded_at"], row["duration"],
-                                  row["names_confirmed"]),
-                                 (name, title, recorded_at, duration,
-                                  {"true": True, "false": False}.get(confirmed)))
+                                  row["names_confirmed"]), expected)
                 label = self.store.recording_label(rid)
-                self.assertEqual((label["file_name"], label["title"], label["recorded_at"]),
-                                 (name, title if title and title.strip() else None, recorded_at))
+                self.assertEqual((label["file_name"], label["title"], label["recorded_at"]), expected[:3])
 
     def make_recording(self, count=2):
         layout = recordings.document_layout(self.source, "")

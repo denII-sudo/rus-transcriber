@@ -1141,14 +1141,6 @@ def start_daily(path=None, *, now=None, tz=None, background=True, config=None):
     path = _store_path(path)
     if not path.is_file():
         return {"state": "absent"}
-    try:
-        storage.preflight_existing_store(path)
-    except storage.Busy:
-        return {"state": "busy"}
-    except storage.UnsupportedSchema as exc:
-        return {"state": "unsupported_schema", "message": str(exc)}
-    except (OSError, storage.StorageError):
-        return {"state": "failed", "kind": "unverified"}
     if config is None:
         import settings
         config = settings.load_config()
@@ -1234,13 +1226,13 @@ def _asked_other_base(status):
 def _decide(folder, path, now, tz, config):
     status = folder.load_status()
     manifest = folder.load_manifest()
+    recover(folder, manifest, now)
     today = workday(_now(now), tz)
+    if status.get("checked_workday") == today:
+        return {"state": "done_today"}
     identity = file_identity(path)
     store = storage.open_store_readonly(path)     # живой читатель (T266-14): основной файл и -wal не меняются
     try:
-        recover(folder, manifest, now)
-        if status.get("checked_workday") == today:
-            return {"state": "done_today"}
         live = last_write(store.db)
         newest = _newest(manifest)
         known = known_store_id(folder, manifest)  # M-1: копии описи — от другой базы; решает человек (answer)
@@ -1713,9 +1705,6 @@ def start_at_launch(who):
     """Вызов при запуске сервера и экрана: шаг и строки журнала (stderr), без путей. Не бросает."""
     try:
         result = start_daily()
-        if result.get("state") == "unsupported_schema":
-            print(f"[{who}] {result['message']}", file=sys.stderr, flush=True)
-            return result
         view = status_view()
     except Exception as exc:                      # запуск программы важнее резерва
         print(f"[{who}] авторезерв базы: сбой {type(exc).__name__}", file=sys.stderr, flush=True)

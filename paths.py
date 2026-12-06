@@ -23,8 +23,6 @@
 import os
 from pathlib import Path
 
-from storage_schema import preflight_existing_store
-
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / "cache"
 DATA_SCHEMA = 1
@@ -57,8 +55,6 @@ CONFIG_FILE = DATA_DIR / "config.json"
 STATE_DB = DATA_DIR / "state.sqlite3"  # создаётся только явной операцией: initialize_recording_store,
                                        # rt.py db-init или шаг «База записей» install.ps1 (новая установка)
 HYPOTHESES = DATA_DIR / "hypotheses"   # гипотезы моделей (hypstore); создаётся только при первой записи
-
-preflight_existing_store(STATE_DB)
 for _d in (GROUPS, JOBS, BENCH):
     try:
         _d.mkdir(parents=True, exist_ok=True)

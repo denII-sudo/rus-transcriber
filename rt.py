@@ -50,14 +50,7 @@ import json
 import sys
 from pathlib import Path
 
-import storage
-
-try:
-    import core
-except storage.StorageError as exc:
-    if __name__ == "__main__":
-        sys.exit(str(exc))
-    raise
+import core
 import confirm
 import paths
 import product_policy

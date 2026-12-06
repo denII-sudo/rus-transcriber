@@ -14,12 +14,14 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from storage_schema import (
-    DOCUMENT_BLOB_FIELDS, DRIVE_REMOVABLE, SCHEMA_VERSION, Busy, Conflict,
-    StorageError, UnsupportedSchema, check_local_path, check_schema as _check_schema,
-    connect as _connect, is_busy as _is_busy, preflight_existing_store,
-)
-import storage_schema
+
+SCHEMA_VERSION = 5
+REVIEW_EVENTS_COLUMNS = frozenset(("recording_id", "seq", "event_json", "review_revision", "origin",
+                                   "operation_id", "created_at"))
+HYPOTHESES_COLUMNS = frozenset(("run_id", "recording_id", "sound_id", "job_id", "format", "record_json",
+                                "size_bytes", "created_at"))
+CLOUD_DECISIONS_COLUMNS = frozenset(("scope", "key", "client", "decision", "basis", "how", "decided_at"))
+DOCUMENT_BLOB_FIELDS = ("md", "json", "manifest", "archive_manifest")
 
 
 TRANSCRIPT_FIELDS = frozenset(("file", "duration", "speakers", "speaker_names",
@@ -69,6 +71,59 @@ CLOUD_DECISIONS_DDL = """CREATE TABLE cloud_decisions (
             PRIMARY KEY(scope, key))"""
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+class StorageError(Exception):
+    pass
+
+
+class Conflict(StorageError):
+    pass
+
+
+class UnsupportedSchema(StorageError):
+    pass
+
+
+class Busy(Conflict):
+    pass
+
+
+def _is_busy(exc):
+    code = getattr(exc, "sqlite_errorcode", None)
+    return ((isinstance(code, int) and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+            or "locked" in str(exc).lower() or "busy" in str(exc).lower())
+
+
+_DRIVE_REMOVABLE, _DRIVE_FIXED = 2, 3
+
+
+def _drive_type(path):
+    """Windows: тип диска пути (GetDriveTypeW: 2 — съёмный, 3 — несъёмный, 4 — сетевой…). Вне Windows — None."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(str(Path(path).resolve().anchor))
+
+
+def check_local_path(path, *, allow_removable=False):
+    """Не принимать UNC и диски Windows, не являющиеся локальными fixed-дисками.
+
+    allow_removable=True — ещё и съёмный диск (тип 2): только для назначения резерва (БД-7, решение владельца
+    28.11.2026 по вопросу 8). Папка данных, база и корни документов — как прежде, только несъёмный локальный диск."""
+    try:
+        path = Path(path).absolute()
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("invalid path") from exc
+    if os.name == "nt":
+        anchor = resolved.anchor
+        if anchor.startswith("\\\\") or not anchor:
+            raise ValueError("network paths are not supported")
+        kind = _drive_type(resolved)
+        if kind not in ((_DRIVE_FIXED, _DRIVE_REMOVABLE) if allow_removable else (_DRIVE_FIXED,)):
+            raise ValueError("only local fixed drives are supported")
+    return path
 
 
 _NO_HARD_LINKS = (1, 50)         # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED: том без жёстких ссылок (FAT, exFAT)
@@ -288,26 +343,17 @@ def _decode_snapshot(blob, digest):
     return value
 
 
-def _list_value(value):
-    """Сохранить представление, которое список получал из json_extract в v4."""
-    if isinstance(value, (dict, list)):
-        return _json(value)
-    if type(value) is bool:
-        return int(value)
-    return value
-
-
 def _transcript_summary(payload):
-    file = _list_value(payload.get("file"))
-    title = _list_value(payload.get("title"))
-    recorded_at = _list_value(payload.get("recorded_at"))
-    duration = _list_value(payload.get("duration"))
+    file = payload.get("file")
+    title = payload.get("title")
+    recorded_at = payload.get("recorded_at")
+    duration = payload.get("duration")
     confirmed = payload.get("names_confirmed")
     return {"summary_version": 1,
             "name": re.split(r"[\\/]", file)[-1] if isinstance(file, str) and file else None,
             "title": title if isinstance(title, str) else None,
             "recorded_at": recorded_at if isinstance(recorded_at, str) else None,
-            "duration": duration,
+            "duration": duration if type(duration) in (str, int, float) else None,
             "names_confirmed": confirmed if type(confirmed) is bool else None}
 
 
@@ -586,6 +632,26 @@ def _connect_snapshot_readonly(path):
     return _connect(resolved, "ro" if busy else "ro&immutable=1")
 
 
+def _connect(path, mode):
+    uri = check_local_path(path).resolve().as_uri() + "?mode=" + mode
+    try:
+        db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
+    except sqlite3.OperationalError as exc:
+        if _is_busy(exc):
+            raise Busy("database is busy") from exc
+        raise StorageError("cannot open database") from exc
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.DatabaseError as exc:
+        db.close()
+        if _is_busy(exc):
+            raise Busy("database is busy") from exc
+        raise UnsupportedSchema("invalid or unsupported database") from exc
+    return db
+
+
 def _initialize_at(path, initial_display_name=None):
     """Явно создать новую пустую БД; существующий файл не заменяется."""
     if initial_display_name is not None and not isinstance(initial_display_name, str):
@@ -851,9 +917,78 @@ def _remove_unpublished(staged):
             pass
 
 
+def _check_schema(db):
+    required = {"store_meta", "local_users", "installations", "recordings", "operations",
+                "transcript_revisions", "review_revisions", "document_versions", "allowed_roots",
+                "restore_guard", "document_outbox", "document_conflicts", "file_locations",
+                "materialization_events", "conspects", "conspect_revisions", "conspect_outbox",
+                "conspect_file_locations", "conspect_conflicts", "workflow_requests",
+                "workflow_runs", "workflow_steps", "workflow_policy_versions", "workflow_assessments",
+                "workflow_verifications", "workflow_model_parts", "workflow_question_slots",
+                "review_events", "hypotheses", "cloud_decisions"}
+    try:
+        rows = db.execute("SELECT schema_version FROM store_meta").fetchall()
+        if len(rows) != 1 or rows[0][0] != SCHEMA_VERSION:
+            raise UnsupportedSchema("unsupported schema")
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not required <= names:
+            raise UnsupportedSchema("required tables missing")
+        columns = {
+            "store_meta": {"store_id", "schema_version"},
+            "recordings": {"recording_id", "source_revision", "review_revision"},
+            "operations": {"operation_id", "context_json", "parameters_hash", "result_json"},
+            "transcript_revisions": {"recording_id", "revision", "payload", "payload_hash", "list_summary"},
+            "review_revisions": {"recording_id", "revision", "source_revision", "payload", "payload_hash", "list_summary"},
+            "document_versions": {"recording_id", "document_revision", "source_revision", "review_revision",
+                                  "md", "json", "manifest", "archive_manifest", "hashes"},
+            "document_outbox": {"recording_id", "document_revision", "root_id", "state",
+                                "generation", "expected_previous_hashes"},
+            "file_locations": {"root_id", "relative_path", "canonical_path", "confirmed_revision",
+                               "confirmed_hash", "generation", "conflict"},
+            "conspects": {"conspect_id", "recording_id", "name", "root_id", "json_relative",
+                          "md_relative", "current_revision"},
+            "conspect_revisions": {"conspect_id", "recording_id", "revision", "parent_revision", "source_revision",
+                                   "payload", "payload_hash", "json", "md", "json_hash", "md_hash"},
+            "conspect_outbox": {"conspect_id", "revision", "root_id", "state",
+                                "expected_previous_hashes", "attempts"},
+            "conspect_file_locations": {"root_id", "relative_path", "canonical_path", "conspect_id",
+                                        "kind", "confirmed_revision", "confirmed_hash", "generation", "conflict"},
+            "conspect_conflicts": {"conflict_id", "conspect_id", "revision", "kind", "relative_path",
+                                   "observed_bytes", "observed_hash", "observed_size", "resolution_operation_id"},
+            "workflow_requests": {"request_id", "source", "policy_json", "context_json", "state",
+                                  "job_id", "recording_id", "model_task_json", "model_result_json",
+                                  "model_attempts", "policy_revision", "model_run_id", "created_at", "updated_at"},
+            "workflow_policy_versions": {"request_id", "revision", "policy_json", "context_json", "created_at"},
+            "workflow_assessments": {"request_id", "assessment_hash", "payload_json", "created_at"},
+            "workflow_verifications": {"verification_id", "request_id", "recording_id", "source_revision",
+                                       "review_revision", "context_json", "created_at"},
+            "workflow_model_parts": {"request_id", "task_hash", "part_index", "result_json", "created_at"},
+            "workflow_question_slots": {"request_id", "slot", "question_id", "created_at"},
+            "workflow_runs": {"run_id", "request_id", "kind", "state", "executor", "created_at", "updated_at"},
+            "workflow_steps": {"step_id", "run_id", "kind", "state", "result_json", "created_at", "updated_at"},
+        }
+        columns.update(review_events=REVIEW_EVENTS_COLUMNS, hypotheses=HYPOTHESES_COLUMNS,
+                       cloud_decisions=CLOUD_DECISIONS_COLUMNS)
+        blob_columns = {
+            "transcript_revisions": ("payload",),
+            "review_revisions": ("payload",),
+            "document_versions": DOCUMENT_BLOB_FIELDS,
+            "conspect_revisions": ("payload", "json", "md"),
+        }
+        for table, expected in columns.items():
+            declared = {row[1]: row[2].upper() for row in db.execute(f"PRAGMA table_info({table})")}
+            if not expected <= declared.keys():
+                raise UnsupportedSchema("required columns missing")
+            if any(declared.get(field) != "BLOB" for field in blob_columns.get(table, ())):
+                raise UnsupportedSchema("unsupported field type")
+    except sqlite3.DatabaseError as exc:
+        if _is_busy(exc):
+            raise Busy("database is busy") from exc
+        raise UnsupportedSchema("invalid or unsupported database") from exc
+
+
 def open_store(path):
     """Открыть существующую совместимую БД, не создавать и не мигрировать."""
-    preflight_existing_store(path)
     db = _connect(path, "rw")
     try:
         _check_schema(db)
@@ -872,7 +1007,6 @@ def open_store_readonly(path, *, snapshot=False):
     до следующего закрытия соединения на запись (см. _connect_live_readonly). snapshot=True — файл, который никто не
     пишет (резерв, своя неопубликованная копия): без служебных файлов рядом — неизменяемым, следов не оставляет
     (см. _connect_snapshot_readonly); обычно через open_snapshot_readonly."""
-    preflight_existing_store(path)
     return _readonly_store(_connect_snapshot_readonly(path) if snapshot else _connect_live_readonly(path))
 
 
@@ -941,7 +1075,6 @@ def validate_copy(path, *, allow_damaged_copies=False, live=False):
     следов; True — файл может писать открытое соединение (живая база или копия, открытая на запись): живое
     чтение, запись запрещена (_connect_live_readonly); живое чтение выполняется одним снимком базы (Б29-2).
     """
-    preflight_existing_store(path)
     db = _connect_live_readonly(path) if live else _connect_snapshot_readonly(path)
     try:
         if live:
@@ -1161,7 +1294,7 @@ class Store:
         destination = check_local_path(destination, allow_removable=True)
         if destination.exists():
             raise FileExistsError(destination)
-        if storage_schema.drive_type(destination) == DRIVE_REMOVABLE and self.path is not None:
+        if _drive_type(destination) == _DRIVE_REMOVABLE and self.path is not None:
             return self._backup_via_local(destination, allow_damaged_copies, on_stage)
         staged = destination.with_name(destination.name + ".incomplete-" + uuid.uuid4().hex)
         report = self._backup_staged(staged, allow_damaged_copies, on_stage)
