@@ -115,6 +115,7 @@ FAILURES = {
                 "ничего не удалено; нужна помощь",
     "space": "не хватило места на диске для новой копии",
     "snapshot": "не удалось снять копию базы",
+    "snapshot_timeout": "истекло время ожидания копии базы",
     "verify": "новая копия не прошла проверку — она не сохранена, прежние копии на месте",
     "publish": "не удалось сохранить новую копию",
     "delete": "не удалось удалить вытесняемую копию (файл занят или защищён) — она осталась",
@@ -1269,6 +1270,8 @@ def _decide(folder, path, now, tz, config):
         staged = folder.path / f"{name}.incomplete-{uuid.uuid4().hex}"
         try:
             store.snapshot_into(staged, timeout=STARTUP_SNAPSHOT_TIMEOUT)
+        except storage.SnapshotTimeout as exc:
+            raise Failure("snapshot_timeout") from exc
         except (OSError, storage.StorageError, sqlite3.Error) as exc:
             raise Failure("snapshot") from exc
     finally:

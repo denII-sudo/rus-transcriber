@@ -102,7 +102,7 @@ class SnapshotTimeoutTests(unittest.TestCase):
                 release_lock = threading.Timer(5, writer.rollback)
                 release_lock.start()
                 try:
-                    with self.assertRaisesRegex(storage.Conflict, "deadline exceeded"):
+                    with self.assertRaisesRegex(storage.SnapshotTimeout, "deadline exceeded"):
                         store.snapshot_into(staged, timeout=0.1)
                     self.assertFalse(staged.exists())
                 finally:
@@ -442,6 +442,12 @@ class DailyTests(unittest.TestCase):
 
     def files(self):
         return sorted(p.name for p in self.folder.path.iterdir() if p.is_file())
+
+    def test_snapshot_timeout_has_its_own_status(self):
+        now = local(date(2030, 3, 4), 12)
+        with mock.patch.object(storage.Store, "snapshot_into", side_effect=storage.SnapshotTimeout):
+            self.assertEqual(self.launch(now), {"state": "failed", "kind": "snapshot_timeout"})
+        self.assertEqual(self.folder.load_status()["last_failure"]["kind"], "snapshot_timeout")
 
     def test_first_launch_of_workday_dates_copy_by_last_write(self):
         monday = date(2030, 3, 4)

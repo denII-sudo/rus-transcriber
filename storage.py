@@ -81,6 +81,10 @@ class Conflict(StorageError):
     pass
 
 
+class SnapshotTimeout(Conflict):
+    pass
+
+
 class UnsupportedSchema(StorageError):
     pass
 
@@ -1372,7 +1376,7 @@ class Store:
 
                     def check_deadline(status, _remaining, _total):
                         if status != sqlite3.SQLITE_DONE and time.monotonic() >= deadline:
-                            raise Conflict("SQLite backup deadline exceeded")
+                            raise SnapshotTimeout("SQLite backup deadline exceeded")
 
                     self.db.backup(target, pages=256, progress=check_deadline, sleep=0.05)
             finally:
