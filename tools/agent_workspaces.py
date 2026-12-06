@@ -551,8 +551,11 @@ class Manager:
         else:
             git(repo["root"], "worktree", "remove", str(cwd))
         data.update(removed=True, pr=pr["number"] if pr else None, updated=time.time())
-        with registry_lock(self.state):
-            write_json(path, data)
+        try:
+            with registry_lock(self.state):
+                write_json(path, data)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+            return "removed-record-unconfirmed"
         # Record successful checkout removal before attempting branch deletion.
         # A changed or undeletable branch remains intact and is reported separately.
         status = "removed"
@@ -591,7 +594,7 @@ class Manager:
                                 "status": status, "reason": reason})
                 continue
             entry = {"task": p.stem, "branch": branch, "cwd": cwd, "status": status}
-            if status in ("removed", "removed-branch-kept"):
+            if status in ("removed", "removed-branch-kept", "removed-record-unconfirmed"):
                 # The cleaner never deletes sandboxes: the session and the OpenCode shell hook
                 # write to them without any lock, so no order of checks proves one unused. It is
                 # named once, in the pass that removed its checkout; later, `inventory` lists it.
@@ -619,14 +622,19 @@ class Manager:
 
         `hint` is only a suggestion for a human: review-removal | keep | check | ok.
         Any check that cannot be made leaves the worktree on keep/check, never on removal.
-        Task sandboxes that neither a live record nor an existing worktree claims are listed
-        after the worktrees (`sandbox-leftover`, hint `check`): never deleted here.
+        Unclaimed task sandboxes follow the worktrees, as `sandbox-leftover` when sources are
+        complete, otherwise `sandbox-ownership-unknown` (hint `check`): never deleted here.
         """
         records, owners = {}, {}
+        complete = True
         for p in self.state.glob("*.json"):
             try:
                 r = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                complete = False
+                continue
+            if not isinstance(r, dict) or not isinstance(r.get("cwd"), str):
+                complete = False
                 continue
             if isinstance(r, dict) and isinstance(r.get("cwd"), str) and not r.get("removed"):
                 key = norm_path(r["cwd"])
@@ -640,6 +648,7 @@ class Manager:
             try:
                 entries = worktree_entries(repo["root"])
             except (OSError, RuntimeError, subprocess.SubprocessError):
+                complete = False
                 rows.append({"kind": "repo-unreadable", "worktree": repo["root"], "hint": "check"})
                 continue
             for index, e in enumerate(entries):
@@ -707,7 +716,8 @@ class Manager:
         sandboxes = self.state / "sandboxes"
         for p in sorted(sandboxes.iterdir()) if sandboxes.is_dir() else []:
             if p.name not in in_use:
-                rows.append({"kind": "sandbox-leftover", "worktree": str(p), "branch": None,
+                rows.append({"kind": "sandbox-leftover" if complete else "sandbox-ownership-unknown",
+                             "worktree": str(p), "branch": None,
                              "head": "", "detached": False, "locked": False, "missing": False,
                              "changes": None, "registration": "-", "owner_active": False,
                              "pr": "-", "in_main": None, "hint": "check"})
@@ -730,6 +740,7 @@ REPORT_STATUS_REASONS = {
     "would-remove": "checks passed; dry-run",
     "removed": "checks passed; removed",
     "removed-branch-kept": "checkout removed; branch retained",
+    "removed-record-unconfirmed": "checkout removed; registry update unconfirmed",
     "already-removed": "previously removed",
     "missing-kept": "checkout missing; metadata kept",
 }

@@ -430,6 +430,45 @@ class HousekeepingTests(unittest.TestCase):
         self.assertTrue(self.m.sandbox_path(self.cwd).exists())
         self.assertTrue(orphan.exists())
 
+    def test_inventory_unknown_sandbox_ownership_on_unreadable_record(self):
+        orphan = self.m.state / "sandboxes" / "0123456789ab"
+        orphan.mkdir()
+        (self.m.state / "broken.json").write_text("{", encoding="utf-8")
+        rows = self.m.inventory(github=False)
+        row = next(r for r in rows if r["worktree"] == str(orphan))
+        self.assertEqual((row["kind"], row["hint"]), ("sandbox-ownership-unknown", "check"))
+
+    def test_inventory_unknown_sandbox_ownership_on_worktree_list_failure(self):
+        orphan = self.m.state / "sandboxes" / "0123456789ab"
+        orphan.mkdir()
+        with patch.object(aw, "worktree_entries", side_effect=RuntimeError("failed")):
+            rows = self.m.inventory(github=False)
+        row = next(r for r in rows if r["worktree"] == str(orphan))
+        self.assertEqual((row["kind"], row["hint"]), ("sandbox-ownership-unknown", "check"))
+        self.assertTrue(any(r["kind"] == "repo-unreadable" for r in rows))
+
+    def test_registry_write_failure_after_removal_reports_removed_once(self):
+        real_write = aw.write_json
+        real_git = aw.git
+        removals = []
+
+        def write(path, data):
+            if path == self.path:
+                raise OSError("synthetic write failure")
+            return real_write(path, data)
+
+        def git(cwd, *args):
+            if args[:2] == ("worktree", "remove"):
+                removals.append(args)
+            return real_git(cwd, *args)
+
+        with patch.object(aw, "write_json", side_effect=write), patch.object(aw, "git", side_effect=git):
+            result = self.m.sweep(True)[0]
+        self.assertEqual(result["status"], "removed-record-unconfirmed")
+        self.assertFalse(self.cwd.exists())
+        self.assertFalse(json.loads(self.path.read_text(encoding="utf-8")).get("removed"))
+        self.assertEqual(len(removals), 1)
+
     def test_broken_other_record_does_not_block_expiry(self):
         # T355-12: one unreadable record must not stop old removed records from expiring.
         self.removed_task()
