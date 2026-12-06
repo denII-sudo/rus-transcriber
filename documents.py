@@ -9,7 +9,7 @@ import re
 import stat
 import uuid
 from contextlib import ExitStack, contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import storage
 
@@ -120,8 +120,9 @@ def checked_root(path):
 
 
 def _relative_parts(relative):
-    path = Path(relative)
-    if path.is_absolute() or not path.parts or any(x in ("..", ".", "") for x in path.parts):
+    # Проверяем Windows-якоря и разделители одинаково на любой машине.
+    path = PureWindowsPath(relative)
+    if path.anchor or not path.parts or any(part == ".." or ":" in part or "\0" in part for part in path.parts):
         raise ValueError("invalid relative path")
     return path.parts
 
