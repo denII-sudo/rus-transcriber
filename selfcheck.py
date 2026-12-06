@@ -337,11 +337,22 @@ def run_database():
     в папке данных по умолчанию, а проверялась бы не та база."""
     paths_mod = sys.modules.get("paths")
     if paths_mod is None or not hasattr(paths_mod, "STATE_DB"):
+        configured = os.environ.get("RUS_TRANSCRIBER_DATA", "").strip()
+        if configured:
+            from storage import StorageError, preflight_existing_store
+
+            try:
+                preflight_existing_store(Path(configured).expanduser() / "state.sqlite3")
+            except (OSError, ValueError, StorageError) as exc:
+                return {"ok": False, "state": "unreadable", "note": str(exc)}
         return {"ok": True, "state": "not_checked",
                 "note": "база записей не проверялась: самопроверка запущена вне сервера и rt.py"}
     try:
         import autobackup
         import dbguard
+        from storage import preflight_existing_store
+
+        preflight_existing_store(paths_mod.STATE_DB)
         report = dbguard.self_check_report()
         report["autobackup"] = autobackup.self_check_report()    # строки для человека; ok не меняют
         return report

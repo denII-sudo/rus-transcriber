@@ -26,6 +26,7 @@ import core_conflicts  # noqa: E402
 import dbguard  # noqa: E402
 import paths  # noqa: E402
 import storage  # noqa: E402
+import storage_schema  # noqa: E402
 import workflow_page  # noqa: E402
 
 WINDOWS = os.name == "nt"
@@ -189,7 +190,7 @@ class PublishedLeftoverTests(Base):
         stick = self.base / "stick"
         stick.mkdir()
         mark = os.path.normcase(str(stick.resolve()))
-        with mock.patch.object(storage, "_drive_type", side_effect=lambda p: 2 if os.path.normcase(
+        with mock.patch.object(storage_schema, "drive_type", side_effect=lambda p: 2 if os.path.normcase(
                 str(Path(p).resolve())).startswith(mark) else 3):
             result = self.check(stick / "copy.sqlite3")
         self.assertEqual(len(result["report"]["staging_left"]), 2, "на носителе и рядом с базой")
@@ -226,7 +227,7 @@ class RemovableTests(Base):
         self.stick.mkdir()
         stick = os.path.normcase(str(self.stick.resolve()))
         self.drive = mock.patch.object(
-            storage, "_drive_type",
+            storage_schema, "drive_type",
             side_effect=lambda p: 2 if os.path.normcase(str(Path(p).resolve())).startswith(stick) else 3)
         self.drive.start()
         self.addCleanup(self.drive.stop)

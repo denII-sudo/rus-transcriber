@@ -20,11 +20,17 @@ except ImportError:  # MCP SDK 1.x
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import core  # noqa: E402  (импортирует paths первым: дочерние процессы унаследуют HF_HOME и др.)
+import storage  # noqa: E402
+
+try:
+    import core  # noqa: E402  (импортирует paths первым: дочерние процессы унаследуют HF_HOME и др.)
+except storage.StorageError as exc:
+    if __name__ == "__main__":
+        sys.exit(str(exc))
+    raise
 import paths  # noqa: E402
 import settings  # noqa: E402
 import confirm  # noqa: E402
-import storage  # noqa: E402
 
 JOBS = core.JOBS
 def _status(job_id):
