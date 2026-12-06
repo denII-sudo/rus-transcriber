@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -327,20 +326,22 @@ class Manager:
             (p / sub).mkdir(exist_ok=True)
         return p
 
-    def cleanup_sandbox(self, cwd):
-        p = self.sandbox_path(cwd)
-        if not p.exists():
-            return
-        if any(linked(x) for x in (p, p.parent)):
-            raise ValueError("linked sandbox")
-        marker = p / "workspace-sandbox.marker"
-        if linked(marker) or marker.read_text(encoding="ascii").strip() != p.name:
-            raise ValueError("sandbox not owned")
-        for root, dirs, files in os.walk(p, followlinks=False):
-            if any(linked(Path(root) / n) for n in dirs + files):
-                raise ValueError("linked sandbox")
-        # Only this positively identified disposable task sandbox; never user data.
-        shutil.rmtree(p)
+    def leftover_sandbox(self, data):
+        """The sandbox of a removed task that nothing else can claim now, for the report.
+
+        The cleaner never deletes sandboxes: the session and the OpenCode shell hook write to them
+        without any lock, so no order of checks proves one unused. A sandbox stays for review by
+        a person; this only names it. A path in use again (a checkout there or a live binding to
+        it) means the sandbox may already be a new task's: then it is not named as left over.
+        """
+        p = self.sandbox_path(data["cwd"])
+        if not p.exists() or Path(data["cwd"]).exists():
+            return None
+        for other_path in self.state.glob("*.json"):
+            other = json.loads(other_path.read_text(encoding="utf-8"))
+            if isinstance(other, dict) and other.get("cwd") == data["cwd"] and not other.get("removed"):
+                return None
+        return p
 
     def api(self, operation, body=None, **params):
         args = [self.config["opencode"], "api", operation]
@@ -522,13 +523,12 @@ class Manager:
         """Under registry.lock: after 30 days, the record of a removed task.
 
         The record was read before the lock; if the session registered again since, the file
-        holds its new binding and stays. The sandbox of a removed task is never touched here:
-        with its checkout gone, a new checkout may take the same path, and its shell hook fills
-        the same sandbox without any lock. remove_checkout deletes it while the checkout stands.
+        holds its new binding and stays. While its sandbox is left over, the record stays too:
+        it is what names the sandbox in the report.
         """
         if json.loads(path.read_text(encoding="utf-8")) != data:
             raise ValueError("task record changed during verification")
-        if time.time() - path.stat().st_mtime > 30 * 86400:
+        if time.time() - path.stat().st_mtime > 30 * 86400 and not self.leftover_sandbox(data):
             path.unlink()  # Bounded retention for completed task metadata, never for checkouts.
 
     def remove_checkout(self, path, data, repo, info, sessions, pr):
@@ -555,10 +555,6 @@ class Manager:
                 raise ValueError("owner unknown")
         if data["tool"] == "opencode":
             self.opencode_sessions(data)  # Local OpenCode calls, well under a second each.
-        # While this verified checkout still stands at its path, no new task can take the path,
-        # so its sandbox is this task's. After removal it may already be a new task's (T355-5).
-        self.cleanup_sandbox(data["cwd"])
-        if data["tool"] == "opencode":
             for s in sessions:
                 if s["location"]["directory"] == data["cwd"]:
                     self.api("session.move", {"directory": repo["root"]}, sessionID=s["id"])
@@ -612,7 +608,15 @@ class Manager:
                 results.append({"task": p.stem, "branch": branch, "cwd": cwd,
                                 "status": status, "reason": reason})
                 continue
-            results.append({"task": p.stem, "branch": branch, "cwd": cwd, "status": status})
+            entry = {"task": p.stem, "branch": branch, "cwd": cwd, "status": status}
+            if status in ("removed", "removed-branch-kept", "already-removed"):
+                try:
+                    left = self.leftover_sandbox(record)
+                except (OSError, ValueError, KeyError, TypeError):
+                    left = None  # Only a note for the report; the status itself is verified.
+                if left:
+                    entry["sandbox"] = str(left)
+            results.append(entry)
         write_json(self.state / "last-sweep.result", {"time": time.time(), "results": results})
         return results
 
@@ -776,7 +780,9 @@ def write_report(path, apply, results, now=None):
             reason = "verification failed"
         tasks.append({"branch": result.get("branch"), "worktree": result.get("cwd"),
                       "status": result["status"],
-                      "reason": reason or REPORT_STATUS_REASONS.get(result["status"], "unknown")})
+                      "reason": reason or REPORT_STATUS_REASONS.get(result["status"], "unknown"),
+                      **({"sandbox": "kept for review: " + result["sandbox"]}
+                         if result.get("sandbox") else {})})
     entry = {"time": datetime.fromtimestamp(now, timezone.utc).isoformat(),
              "mode": "apply" if apply else "dry-run", "tasks": tasks}
     append_report_line(path, REPORT_PREFIX, entry, now)

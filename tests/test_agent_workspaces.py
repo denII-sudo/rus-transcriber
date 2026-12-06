@@ -373,7 +373,7 @@ class HousekeepingTests(unittest.TestCase):
         self.assertEqual(self.m.sweep_one(self.path, True), "removed")
         self.assertFalse(self.cwd.exists())
         self.assertTrue(self.repo.exists())
-        self.assertFalse(self.m.sandbox_path(self.cwd).exists())
+        self.assertTrue(self.m.sandbox_path(self.cwd).exists())  # Left for review, never deleted.
         self.assertEqual(self.m.sweep_one(self.path, True), "already-removed")
 
     def removed_task(self):
@@ -396,16 +396,39 @@ class HousekeepingTests(unittest.TestCase):
                 yield
         return patch.object(aw, "registry_lock", racing)
 
-    def test_removed_task_old_record_goes_and_sandbox_stays(self):
-        # T355-5: with the checkout gone the path is free, and a new checkout's shell hook may
-        # already be filling the same sandbox, without registration or any lock.
+    def test_left_over_sandbox_is_reported_and_keeps_its_record(self):
+        # T355-5, T355-8: with the checkout gone the path is free, and a new checkout's shell hook
+        # may already be filling the same sandbox, without registration or any lock. So the
+        # sandbox stays and is named for review; its record stays while it does.
         sandbox = self.removed_task()
         (sandbox / "data" / "hook-work.txt").write_text("new", encoding="utf-8")
-        self.assertEqual(self.m.sweep(True)[0]["status"], "already-removed")
+        result = self.m.sweep(True)[0]
+        self.assertEqual((result["status"], result["sandbox"]), ("already-removed", str(sandbox)))
         self.assertTrue((sandbox / "data" / "hook-work.txt").exists())
+        self.assertTrue(self.path.exists())
+        report = self.root / "reports" / "daily.log"
+        aw.write_report(report, True, [result])
+        self.assertIn("kept for review: " + str(sandbox).replace("\\", "\\\\"),
+                      report.read_text(encoding="utf-8"))
+        remove_tree(sandbox)  # A person reviewed and removed it.
+        result = self.m.sweep(True)[0]
+        self.assertNotIn("sandbox", result)
         self.assertFalse(self.path.exists())
 
-    def test_sandbox_goes_before_checkout_so_reused_path_keeps_new_work(self):
+    def test_failed_checkout_removal_keeps_sandbox(self):
+        # T355-7: the session came back after the last check and wrote to its sandbox, then the
+        # checkout removal fails. Nothing of the sandbox may be lost.
+        sandbox = self.m.sandbox_path(self.cwd)
+
+        def resumed_then_refused():
+            (sandbox / "data" / "late-work.txt").write_text("new", encoding="utf-8")
+            raise RuntimeError("command failed")
+        with self.at_removal(resumed_then_refused):
+            self.assertEqual(self.m.sweep(True)[0]["status"], "kept-unverified")
+        self.assertTrue((sandbox / "data" / "late-work.txt").exists())
+        self.assertTrue((self.cwd / "file.txt").exists())
+
+    def test_reused_path_keeps_new_work_and_is_not_reported(self):
         # T355-5 in removal itself: a new checkout takes the path right after the old one is gone.
         self.g("update-ref", "refs/remotes/origin/main", self.base)
         sandbox = self.m.sandbox_path(self.cwd)
@@ -423,6 +446,7 @@ class HousekeepingTests(unittest.TestCase):
         with patch.object(aw, "git", side_effect=reuse_path):
             self.assertEqual(self.m.sweep_one(self.path, True), "removed")
         self.assertTrue((sandbox / "data" / "hook-work.txt").exists())
+        self.assertIsNone(self.m.leftover_sandbox(json.loads(self.path.read_text(encoding="utf-8"))))
         self.assertTrue((self.cwd / "file.txt").exists())
 
     def test_rebinding_before_lock_keeps_new_record(self):
@@ -444,8 +468,9 @@ class HousekeepingTests(unittest.TestCase):
             self.m.register("claude", "new-session", str(self.cwd), owner=os.getpid())
             (sandbox / "data" / "new-work.txt").write_text("new", encoding="utf-8")
         with self.race_before_lock(new_task):
-            results = {r["task"]: r["status"] for r in self.m.sweep(True)}
-        self.assertEqual(results[self.path.stem], "already-removed")
+            results = {r["task"]: r for r in self.m.sweep(True)}
+        self.assertEqual(results[self.path.stem]["status"], "already-removed")
+        self.assertNotIn("sandbox", results[self.path.stem])
         self.assertTrue((sandbox / "data" / "new-work.txt").exists())
         self.assertTrue((self.cwd / "file.txt").exists())
 
@@ -525,6 +550,16 @@ class HousekeepingTests(unittest.TestCase):
         except OSError:
             return "held"
 
+    def at_removal(self, hook):
+        """Run `hook` inside removal, under task locks, right before `git worktree remove`."""
+        real_git = aw.git
+
+        def wrapper(repo, *args):
+            if args[:2] == ("worktree", "remove"):
+                hook()
+            return real_git(repo, *args)
+        return patch.object(aw, "git", side_effect=wrapper)
+
     def test_sweep_does_not_hold_registry_lock_for_removal(self):
         seen = {}
 
@@ -532,12 +567,7 @@ class HousekeepingTests(unittest.TestCase):
             seen["pr check"] = self.lock_state()
             return {"number": 1}
         self.m.merged_pr.side_effect = pr_check
-        cleanup = self.m.cleanup_sandbox
-
-        def cleanup_spy(cwd):
-            seen["removal"] = self.lock_state()
-            return cleanup(cwd)
-        with patch.object(self.m, "cleanup_sandbox", cleanup_spy):
+        with self.at_removal(lambda: seen.__setitem__("removal", self.lock_state())):
             self.assertEqual(self.m.sweep(True)[0]["status"], "removed")
         self.assertEqual(seen, {"pr check": "free", "removal": "free"})
         self.assertEqual(self.lock_state(), "free")
@@ -558,15 +588,13 @@ class HousekeepingTests(unittest.TestCase):
         other = self.repo / ".claude/worktrees/other"
         self.g("worktree", "add", "-q", "-b", "feature/other", str(other), self.base)
         paused, proceed = threading.Event(), threading.Event()
-        cleanup = self.m.cleanup_sandbox
 
-        def waiting_cleanup(cwd):
+        def waiting():
             paused.set()
             if not proceed.wait(10):
                 raise RuntimeError("test barrier timed out")
-            return cleanup(cwd)
 
-        with patch.object(self.m, "cleanup_sandbox", waiting_cleanup):
+        with self.at_removal(waiting):
             with ThreadPoolExecutor() as pool:
                 deletion = pool.submit(self.m.sweep_one, self.path, True)
                 try:
@@ -584,7 +612,7 @@ class HousekeepingTests(unittest.TestCase):
         paused, proceed = threading.Event(), threading.Event()
         blocked = {"new": threading.Event(), "move": threading.Event()}
         local = threading.local()
-        real_lock, cleanup = aw.registry_lock, self.m.cleanup_sandbox
+        real_lock = aw.registry_lock
 
         @contextmanager
         def observed_lock(state, timeout=20, name="registry.lock"):
@@ -603,11 +631,10 @@ class HousekeepingTests(unittest.TestCase):
             return self.m.register("opencode" if label == "move" else "claude",
                                    session, str(cwd), project="synthetic")
 
-        def waiting_cleanup(cwd):
+        def waiting():
             paused.set()
             if not proceed.wait(10):
                 raise RuntimeError("test barrier timed out")
-            return cleanup(cwd)
 
         # A session record on A, eligible for a later explicit move to B.
         original = json.loads(self.path.read_text(encoding="utf-8"))
@@ -617,7 +644,7 @@ class HousekeepingTests(unittest.TestCase):
         self.path.unlink()
         aw.write_json(moving, original)
         with patch.object(aw, "registry_lock", observed_lock):
-            with patch.object(self.m, "cleanup_sandbox", waiting_cleanup):
+            with self.at_removal(waiting):
                 # Removal uses Claude's already verified owner state; only its lock identity matters.
                 original["tool"] = "claude"
                 aw.write_json(moving, original)
@@ -807,26 +834,6 @@ class HousekeepingTests(unittest.TestCase):
         self.assertEqual(aw.reason_code(OSError(str(self.root))), "error")
         self.assertEqual(aw.reason_code(ValueError("Expecting value: line 1 column 1")), "error")
         self.assertEqual(aw.reason_code(RuntimeError("command failed")), "command failed")
-
-    def test_sandbox_symlink_is_kept_without_traversal(self):
-        sandbox = self.m.sandbox_path(self.cwd)
-        link = sandbox / "temp" / "linked"
-        if os.name == "nt":
-            p = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(self.cwd)],
-                               capture_output=True)
-            if p.returncode:
-                self.skipTest("junction unavailable")
-        else:
-            link.symlink_to(self.cwd, target_is_directory=True)
-        try:
-            with self.assertRaisesRegex(ValueError, "linked sandbox"):
-                self.m.cleanup_sandbox(self.cwd)
-            self.assertTrue((self.cwd / "file.txt").exists())
-        finally:
-            if os.name == "nt":
-                link.rmdir()
-            else:
-                link.unlink()
 
     def test_task_cannot_silently_switch_to_other_copy(self):
         other = self.repo / ".claude/worktrees/other"
