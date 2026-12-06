@@ -159,6 +159,93 @@ class BuildTests(unittest.TestCase):
         self.assertFalse((self.target / "app").exists())
         self.assertFalse((self.target / buildinfo.MANIFEST).exists())
 
+    def prepare_switch(self, *, update=False):
+        target = self.target.with_name("publication")
+        target.mkdir()
+        data = target.with_name("data")
+        (self.source / "buildinfo.py").write_text("# build identity", encoding="utf-8")
+        if update:
+            buildinfo.stage_application(self.source, target)
+            (target / "app.new").rename(target / "app")
+            buildinfo.write_manifest(self.source, target, data_dir=data)
+            (self.source / "server.py").write_text('VERSION = "2099.1.1.2"', encoding="utf-8")
+        digest = buildinfo.stage_application(self.source, target)
+        return target, data, digest
+
+    def test_app_switch_publishes_clean_app_with_launch_still_blocked(self):
+        target, data, digest = self.prepare_switch()
+        result = subprocess.run(
+            [sys.executable, "-B", str(REPO / "buildinfo.py"), "--source", str(self.source),
+             "--target", str(target), "--data-dir", str(data), "--begin-app-switch"],
+            check=True, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.stdout.strip(), digest)
+        self.assertFalse((target / "app.new").exists())
+        self.assertFalse((target / "app.old").exists())
+        self.assertFalse((target / buildinfo.MANIFEST).exists())
+        journal = json.loads((target / buildinfo.INSTALL_OPERATION).read_text(encoding="utf-8"))
+        self.assertEqual(journal["application_sha256"], digest)
+        self.assertEqual(Path(journal["data_dir"]), data)
+        self.assertIsNone(journal["previous_manifest_sha256"])
+        with self.assertRaisesRegex(SystemExit, "не завершена"):
+            buildinfo.verify_application_start(target / "app")
+        self.assertFalse(data.exists())
+
+    def test_app_switch_preserves_previous_app_and_passport_until_completion(self):
+        target, data, digest = self.prepare_switch(update=True)
+        passport = (target / buildinfo.MANIFEST).read_bytes()
+        previous_content = (target / "app/server.py").read_bytes()
+        self.assertEqual(buildinfo.begin_application_switch(self.source, target, data), digest)
+        self.assertEqual((target / "app.old/server.py").read_bytes(), previous_content)
+        self.assertEqual((target / "app/server.py").read_bytes(), (self.source / "server.py").read_bytes())
+        self.assertEqual((target / buildinfo.MANIFEST).read_bytes(), passport)
+        self.assertFalse(data.exists())
+
+    def test_app_switch_returns_previous_app_on_second_rename_failure(self):
+        target, data, _ = self.prepare_switch(update=True)
+        passport = (target / buildinfo.MANIFEST).read_bytes()
+        previous_content = (target / "app/server.py").read_bytes()
+        rename = Path.rename
+
+        def fail_second(directory, destination):
+            if directory == target / "app.new":
+                raise PermissionError("locked staging directory")
+            return rename(directory, destination)
+
+        with patch.object(Path, "rename", fail_second):
+            with self.assertRaisesRegex(PermissionError, "locked staging directory"):
+                buildinfo.begin_application_switch(self.source, target, data)
+        self.assertEqual((target / "app/server.py").read_bytes(), previous_content)
+        self.assertEqual((target / buildinfo.MANIFEST).read_bytes(), passport)
+        self.assertTrue((target / "app.new/server.py").is_file())
+        self.assertFalse((target / "app.old").exists())
+        self.assertTrue((target / buildinfo.INSTALL_OPERATION).is_file())
+
+    def test_app_switch_does_not_replace_an_existing_operation_record(self):
+        target, data, _ = self.prepare_switch(update=True)
+        operation = target / buildinfo.INSTALL_OPERATION
+        operation.write_bytes(b"partial earlier write")
+        previous_content = (target / "app/server.py").read_bytes()
+        with self.assertRaises(FileExistsError):
+            buildinfo.begin_application_switch(self.source, target, data)
+        self.assertEqual(operation.read_bytes(), b"partial earlier write")
+        self.assertEqual((target / "app/server.py").read_bytes(), previous_content)
+        self.assertFalse((target / "app.old").exists())
+
+    def test_app_switch_refuses_unknown_target_and_changed_payload_before_journaling(self):
+        target, data, _ = self.prepare_switch()
+        note = target / "unrelated.txt"
+        note.write_text("keep", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "occupied target"):
+            buildinfo.begin_application_switch(self.source, target, data)
+        self.assertEqual(note.read_text(encoding="utf-8"), "keep")
+        note.unlink()
+        (target / "app.new/server.py").write_text("# changed", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "staged payload differs"):
+            buildinfo.begin_application_switch(self.source, target, data)
+        self.assertFalse((target / "app").exists())
+        self.assertFalse((target / buildinfo.INSTALL_OPERATION).exists())
+
     def test_rt_refuses_to_launch_from_an_inactive_application_before_data_access(self):
         for name in ("app.new", "app.old"):
             with self.subTest(name=name):

@@ -133,8 +133,8 @@ $guardCases = @(
     @{ name = "data inside target"; t = (Join-Path $guard "program"); dd = (Join-Path $guard "program\data"); reason = "пересекаются" },
     @{ name = "target inside source"; t = (Join-Path $src "program"); dd = (Join-Path $guard "data"); reason = "отдельноотисточника" },
     @{ name = "data inside source"; t = (Join-Path $guard "program"); dd = (Join-Path $src "data"); reason = "отдельноотисточника" },
-    @{ name = "target inside worktree"; t = (Join-Path $repoParent "program"); dd = (Join-Path $guard "data"); reason = "врабочейкопииGit" },
-    @{ name = "data inside worktree"; t = (Join-Path $guard "program"); dd = (Join-Path $repoParent "data"); reason = "врабочейкопииGit" }
+    @{ name = "target inside worktree"; t = (Join-Path $repoParent "program"); dd = (Join-Path $guard "data"); reason = "рабочаякопияразработкиGit" },
+    @{ name = "data inside worktree"; t = (Join-Path $guard "program"); dd = (Join-Path $repoParent "data"); reason = "рабочаякопияразработкиGit" }
 )
 foreach ($case in $guardCases) {
     $r = Run $case (Join-Path $src "install.ps1") @()

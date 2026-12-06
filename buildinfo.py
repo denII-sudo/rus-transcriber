@@ -274,10 +274,8 @@ def identity(here):
     return out
 
 
-def stage_application(source, target):
-    """Populate an exclusive app.new from the verified delivery inventory."""
-    source = Path(os.path.abspath(source))
-    target = Path(os.path.abspath(target))
+def _application_directories(source, target):
+    source, target = (Path(os.path.abspath(path)) for path in (source, target))
     for directory in (source, target):
         if not directory.is_dir() or any(_linked(part) for part in (directory, *directory.parents)):
             raise ValueError("source or target is not an ordinary directory")
@@ -286,7 +284,10 @@ def stage_application(source, target):
     source, target = source.resolve(), target.resolve()
     if source == target or source in target.parents or target in source.parents:
         raise ValueError("source and target directories overlap")
+    return source, target
 
+
+def _application_files(source):
     files = {name: digest for name, digest in delivery_hashes(source).items() if name not in INSTALL_ROOT_FILES}
     if "server.py" not in files or "buildinfo.py" not in files:
         raise ValueError("source application is incomplete")
@@ -295,6 +296,13 @@ def stage_application(source, target):
     if any(_inside(source, name) is None for name in files):
         raise ValueError("unsafe delivery path")
 
+    return files
+
+
+def stage_application(source, target):
+    """Populate an exclusive app.new from the verified delivery inventory."""
+    source, target = _application_directories(source, target)
+    files = _application_files(source)
     stage = target / APP_STAGE
     stage.mkdir()  # A previous attempt or a foreign file cannot be reused or overwritten.
     for name in files:
@@ -308,6 +316,64 @@ def stage_application(source, target):
     if delivery_hashes(stage) != files:
         raise ValueError("staged payload differs from source")
     return payload_hash(files)
+
+
+def begin_application_switch(source, target, data_dir):
+    """Switch verified app directories while leaving launch blocked for final installation checks."""
+    source, target = _application_directories(source, target)
+    data_dir = _verify_data_dir(target, data_dir)
+    current, staged, previous = (target / name for name in ("app", APP_STAGE, APP_PREVIOUS))
+    if _linked(staged) or not staged.is_dir() or previous.exists() or _linked(previous):
+        raise ValueError("invalid or already used application staging directories")
+    operation = target / INSTALL_OPERATION
+    if operation.exists() or _linked(operation):
+        raise FileExistsError(operation)
+    files = _application_files(source)
+    if delivery_hashes(staged) != files:
+        raise ValueError("staged payload differs from source")
+
+    manifest = _manifest(target)
+    has_current = current.exists() or _linked(current)
+    if has_current:
+        if manifest is None or manifest.get("layout") != INSTALL_LAYOUT:
+            raise ValueError("occupied target has no supported installation manifest")
+        if Path(manifest["data_dir"]) != data_dir:
+            raise ValueError("data directory differs from the installation manifest")
+        if _installed_hashes(target, manifest["files"]) != manifest["files"]:
+            raise ValueError("installed delivery has changed")
+    elif set(target.iterdir()) != {staged}:
+        raise ValueError("occupied target is not a clean installation")
+    previous_manifest = file_hash(target / MANIFEST) if has_current else None
+    record = {
+        "schema": 1,
+        "action": "switch-app",
+        "target_dir": str(target),
+        "data_dir": str(data_dir),
+        "previous_manifest_sha256": previous_manifest,
+        "application_sha256": payload_hash(files),
+    }
+    # Exclusive durable marker precedes both renames. A partial write also blocks launch.
+    with operation.open("x", encoding="utf-8") as journal:
+        json.dump(record, journal)
+        journal.flush()
+        os.fsync(journal.fileno())
+    if has_current:
+        if previous.exists() or _linked(previous):
+            raise FileExistsError(previous)
+        current.rename(previous)
+    try:
+        if current.exists() or _linked(current):
+            raise FileExistsError(current)
+        staged.rename(current)
+    except OSError:
+        if has_current and not current.exists() and not _linked(current) and not _linked(previous):
+            old_files = {name: digest for name, digest in manifest["files"].items()
+                         if name not in INSTALL_ROOT_FILES}
+            if (previous.is_dir() and file_hash(target / MANIFEST) == previous_manifest
+                    and delivery_hashes(previous, root=old_files) == old_files):
+                previous.rename(current)
+        raise
+    return record["application_sha256"]
 
 
 def write_manifest(source, target, *, data_dir=None):
@@ -558,6 +624,8 @@ def main():
     p.add_argument("--source", required=True)
     p.add_argument("--target")
     p.add_argument("--data-dir", help="write the manifest for an app layout with this data directory")
+    p.add_argument("--begin-app-switch", action="store_true",
+                   help="switch a verified app.new while leaving launch blocked")
     p.add_argument("--stage-app", action="store_true",
                    help="build and verify a new app.new under --target")
     p.add_argument("--list-root", action="store_true",
@@ -573,6 +641,14 @@ def main():
                    help="the same, from a file (install.ps1 uses this: a console with code page 65001 "
                         "puts a BOM at the start of piped input)")
     a = p.parse_args()
+    if a.begin_app_switch:
+        if not a.target or not a.data_dir or a.stage_app or a.list_root or a.stale_report or a.prune:
+            p.error("--begin-app-switch requires --target and --data-dir without other operations")
+        try:
+            print(begin_application_switch(a.source, a.target, a.data_dir))
+        except (OSError, ValueError):
+            p.exit(1, "Build identity: could not switch app.new.\n")
+        return
     if a.stage_app:
         if not a.target or a.data_dir or a.list_root or a.stale_report or a.prune:
             p.error("--stage-app requires --target without other operations")

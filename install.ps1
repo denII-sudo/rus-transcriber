@@ -379,7 +379,7 @@ if (-not $Uninstall) {
         $current = $path
         while ($current) {
             if (Test-Path -LiteralPath (Join-Path $current ".git")) {
-                Fail "Путь $path находится в рабочей копии Git ($current). Укажите папку вне рабочей копии."
+                Fail "Путь $path находится в $current. Это рабочая копия разработки Git (найден .git). Укажите папку вне рабочей копии."
             }
             $parent = Split-Path $current -Parent
             if ($parent -eq $current) { break }
