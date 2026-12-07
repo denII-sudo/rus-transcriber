@@ -18,7 +18,7 @@ Check "installer parses" (-not $errs)
 $wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Get-RuntimeIdentity", "Read-VerifiedRuntimeIdentity", "Save-RuntimeInstallReport", "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
             "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv",
-            "Get-ReservedRuntimePath", "Save-PreviousRuntimePair", "Restore-PreviousRuntimePair")
+            "Get-ReservedRuntimePath", "Save-PreviousRuntimePair", "Restore-PreviousRuntimePair", "Remove-InterruptedEnvironment")
 $moduleFile = Join-Path (Split-Path $Script -Parent) "install-runtime.psm1"
 $moduleAst = [Management.Automation.Language.Parser]::ParseFile($moduleFile, [ref]$tokens, [ref]$errs)
 Check "runtime module parses" (-not $errs)
@@ -334,6 +334,25 @@ Check "pair: rollback restores both old components and inventory to exact origin
 $interrupted = @(Get-ChildItem -LiteralPath $pair -Directory -Filter "environment.interrupted-*")
 Check "pair: interrupted new files are preserved" (
     $interrupted.Count -eq 1 -and [IO.File]::ReadAllText((Join-Path $interrupted[0].FullName "runtime\version.txt")) -eq "B")
+
+# T349-7: остатки прерванного запуска той же операции убираются и строятся заново
+$left = Join-Path $base "interrupted"
+foreach ($case in @("clean-partial", "clean-ok", "update-partial")) {
+    if (Test-Path -LiteralPath $left) { [IO.Directory]::Delete($left, $true) }
+    $leftRuntime = Join-Path $left "runtime"
+    $leftVenv = Join-Path $left ".venv"
+    New-Item -ItemType Directory -Path (Join-Path $left "runtime.new\Lib"), (Join-Path $leftVenv "Scripts"), $leftRuntime | Out-Null
+    [IO.File]::WriteAllText((Join-Path $left "runtime.new\Lib\part.py"), "partial")
+    [IO.File]::WriteAllText((Join-Path $leftVenv "Scripts\python.exe"), "launcher")
+    if ($case -eq "clean-ok") {
+        [IO.File]::WriteAllText((Join-Path $leftVenv "pyvenv.cfg"), "home = $leftRuntime`nversion = $($RealSpec.PythonVersion)`n")
+    }
+    Remove-InterruptedEnvironment $left ($case -ne "update-partial") $RealSpec
+    Check "interrupted ${case}: runtime.new of the open operation is removed" (-not (Test-Path -LiteralPath (Join-Path $left "runtime.new")))
+    Check "interrupted ${case}: .venv is removed only when half-built on a clean installation" (
+        (Test-Path -LiteralPath (Join-Path $leftVenv "Scripts\python.exe")) -eq ($case -ne "clean-partial"))
+    Check "interrupted ${case}: runtime stays" (Test-Path -LiteralPath $leftRuntime)
+}
 
 $results | Format-Table -AutoSize | Out-String -Width 200
 if ($global:Diag) { $global:Diag }

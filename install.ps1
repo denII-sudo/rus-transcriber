@@ -721,33 +721,6 @@ if (-not $AcceptanceCopyOnly) {
         Import-Module (Join-Path $Source "install-runtime.psm1") -ErrorAction Stop
         $RuntimeSpec = Read-RuntimeSpec (Join-Path $Source "runtime-versions.json")
         Assert-NoInstallLinks $DataDir
-        if ($layoutRecord.reserved_runtime -and -not $layoutRecord.environment_ready -and
-            (Test-Path -LiteralPath $passportPath -PathType Leaf) -and
-            (Get-InstallFileHash $passportPath) -ceq $layoutRecord.previous_manifest_sha256) {
-            $resumeLock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
-                [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
-            try {
-                Restore-PreviousRuntimePair $Target $layoutRecord.reserved_runtime
-                $layoutRecord.PSObject.Properties.Remove("environment_inventory_sha256")
-                Write-InstallOperation $operationPath $layoutRecord -Replace
-            } finally { $resumeLock.Dispose() }
-        }
-        try { $venvState = Get-InstallEnvironment $Target $RuntimeSpec }
-        catch {
-            if (-not $isUpdate) { throw }
-            $originalSpec = Join-Path $Target "runtime-versions.json"
-            Assert-NoInstallLinks $originalSpec
-            if ((Get-InstallFileHash $originalSpec) -eq (Get-InstallFileHash (Join-Path $Source "runtime-versions.json"))) { throw }
-            $oldPassport = Get-Content -LiteralPath $passportPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-            if ((Get-InstallFileHash $originalSpec) -cne $oldPassport.files."runtime-versions.json") { throw }
-            $oldSpec = Read-RuntimeSpec $originalSpec
-            $venvState = Get-InstallEnvironment $Target $oldSpec
-            if ($venvState -ne "ok") { throw "Нельзя подтвердить установленную пару среды." }
-            $runtimeChange = $true
-            $reservedRuntime = if ($layoutRecord.reserved_runtime) { $layoutRecord.reserved_runtime } else {
-                "environment.previous-" + [Guid]::NewGuid().ToString("N")
-            }
-        }
     } catch { Fail $_.Exception.Message }
     $srcVer = Get-ServerVersion $Source
     if ($Source -eq $Target) { $from = "запуск из папки программы" }
@@ -803,6 +776,41 @@ if (-not $AcceptanceCopyOnly) {
         $ans = Read-Host "Нажмите Enter, когда закроете, или введите q, чтобы выйти без изменений"
         if ($ans -match '^(q|й)') { Write-Host "Обновление отменено, ничего не изменено."; exit 0 }
     }
+    # Повтор прерванной операции меняет среду только после проверки процессов: работающая программа держит её файлы.
+    # runtime.new строится только под записью операции, а на чистой установке и вся .venv: их остатки — свои,
+    # убираются и строятся заново. Пара среды, отложенная при смене версий, возвращается до новой проверки.
+    try {
+        if ($layoutRecord.action -cin @("prepare-app", "switch-app")) {
+            $resumeLock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            try {
+                if ($layoutRecord.reserved_runtime -and -not $layoutRecord.environment_ready -and
+                    (Test-Path -LiteralPath $passportPath -PathType Leaf) -and
+                    (Get-InstallFileHash $passportPath) -ceq $layoutRecord.previous_manifest_sha256) {
+                    Restore-PreviousRuntimePair $Target $layoutRecord.reserved_runtime
+                    $layoutRecord.PSObject.Properties.Remove("environment_inventory_sha256")
+                    Write-InstallOperation $operationPath $layoutRecord -Replace
+                }
+                Remove-InterruptedEnvironment $Target ($null -eq $layoutRecord.previous_manifest_sha256) $RuntimeSpec
+            } finally { $resumeLock.Dispose() }
+        }
+        try { $venvState = Get-InstallEnvironment $Target $RuntimeSpec }
+        catch {
+            if (-not $isUpdate) { throw }
+            $originalSpec = Join-Path $Target "runtime-versions.json"
+            Assert-NoInstallLinks $originalSpec
+            if ((Get-InstallFileHash $originalSpec) -eq (Get-InstallFileHash (Join-Path $Source "runtime-versions.json"))) { throw }
+            $oldPassport = Get-Content -LiteralPath $passportPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ((Get-InstallFileHash $originalSpec) -cne $oldPassport.files."runtime-versions.json") { throw }
+            $oldSpec = Read-RuntimeSpec $originalSpec
+            $venvState = Get-InstallEnvironment $Target $oldSpec
+            if ($venvState -ne "ok") { throw "Нельзя подтвердить установленную пару среды." }
+            $runtimeChange = $true
+            $reservedRuntime = if ($layoutRecord.reserved_runtime) { $layoutRecord.reserved_runtime } else {
+                "environment.previous-" + [Guid]::NewGuid().ToString("N")
+            }
+        }
+    } catch { Fail $_.Exception.Message }
 }
 
 $insideProfile =$Target.StartsWith($env:USERPROFILE + "\", [StringComparison]::OrdinalIgnoreCase)
@@ -889,7 +897,7 @@ try {
             [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
     } catch { Fail "Другая операция установки использует папку $Target." }
 if (-not (Test-Path -LiteralPath $operationPath)) {
-    foreach ($leftover in @("app.new", "app.old")) {
+    foreach ($leftover in @("app.new", "app.old", "runtime.new")) {
         if (Test-Path -LiteralPath (Join-Path $Target $leftover)) {
             Fail "В папке программы есть $leftover, но нет записи начатой установки. Её происхождение неизвестно: установка остановлена, файлы не тронуты."
         }
