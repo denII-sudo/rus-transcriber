@@ -28,8 +28,8 @@ function Source([string]$name) {
     [IO.File]::WriteAllText((Join-Path $root "server.py"), 'VERSION = "2099.1.1.1"')
     return $root
 }
-function Install([string]$source, [string]$target = $program) {
-    $stdout = & (Join-Path $source "install.ps1") -Target $target -DataDir $data -SkipClaudeConfig -AcceptanceCopyOnly
+function Install([string]$source, [string]$target = $program, [switch]$KeepStale) {
+    $stdout = & (Join-Path $source "install.ps1") -Target $target -DataDir $data -SkipClaudeConfig -AcceptanceCopyOnly -KeepStaleFiles:$KeepStale
     return @{ code = $LASTEXITCODE; output = $stdout -join "`n" }
 }
 
@@ -68,6 +68,56 @@ try {
         $result = Install $v2
         Require ($result.code -eq 1) "Changed delivered file was overwritten"
         Require ([IO.File]::ReadAllText($localChange) -eq "# user edited") "Changed delivered file was lost"
+        Require (-not (Test-Path -LiteralPath (Join-Path $program "install-operation.json"))) "A refused update left a journal"
+
+        # Устаревшие файлы во вложенных папках, правленый устаревший файл, смена только регистра имени
+        function Put([string]$root, [string]$relative, [string]$text) {
+            $path = Join-Path $root $relative
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            [IO.File]::WriteAllText($path, $text)
+        }
+        $v3 = Source "v3"
+        foreach ($relative in @("tools/sub/nested_old.py", "tools/keep.py", "tools/Foo.py", "edited_old.py")) { Put $v3 $relative "# v3" }
+        $v4 = Source "v4"
+        foreach ($relative in @("tools/keep.py", "tools/foo.py")) { Put $v4 $relative "# v3" }
+        Put $v4 "server.py" 'VERSION = "2099.1.1.4"'
+        $result = Install $v3
+        Require ($result.code -eq 0) $result.output
+        Require ([IO.File]::ReadAllText($localChange) -eq "# user edited") "An edited file that left the delivery was not kept"
+        [IO.File]::WriteAllText((Join-Path $app "edited_old.py"), "# edited by the user")
+        $result = Install $v4
+        Require ($result.code -eq 0) $result.output
+        Require (-not (Test-Path -LiteralPath (Join-Path $app "tools/sub"))) "Nested stale file or its emptied folder remains"
+        Require ([IO.File]::ReadAllText((Join-Path $app "edited_old.py")) -eq "# edited by the user") "Edited stale file was lost"
+        Require (@(Get-ChildItem -LiteralPath (Join-Path $app "tools") -Name) -ccontains "foo.py") "Case-only rename was not applied"
+        Require ([IO.File]::ReadAllText($note) -eq "preserved note") "User note changed after several updates"
+        Require (-not (Test-Path -LiteralPath (Join-Path $program "app.old"))) "app.old remains after an update"
+        "M nested stale files, edited stale file and case-only rename"
+
+        # -KeepStaleFiles оставляет устаревшие файлы прежней поставки
+        $v5 = Source "v5"
+        Put $v5 "tools/foo.py" "# v3"
+        Put $v5 "server.py" 'VERSION = "2099.1.1.5"'
+        $result = Install $v5 -KeepStale
+        Require ($result.code -eq 0) $result.output
+        Require ([IO.File]::ReadAllText((Join-Path $app "tools/keep.py")) -eq "# v3") "-KeepStaleFiles removed a stale file"
+        "N -KeepStaleFiles keeps stale files"
+
+        # Ссылка внутри app: отказ до изменений, файл за ссылкой и сама ссылка не тронуты
+        $outside = Join-Path $base "outside"
+        Put $outside "victim.py" "# outside"
+        $link = Join-Path $app "jn"
+        New-Item -ItemType Junction -Path $link -Target $outside | Out-Null
+        $v6 = Source "v6"
+        Put $v6 "server.py" 'VERSION = "2099.1.1.6"'
+        $result = Install $v6
+        Require ($result.code -eq 1) "A link inside app was accepted"
+        Require ([IO.File]::ReadAllText((Join-Path $outside "victim.py")) -eq "# outside") "File behind the link changed"
+        Require ((Get-Item -LiteralPath $link -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) "The link itself changed"
+        Require (-not (Test-Path -LiteralPath (Join-Path $program "app.new"))) "A stage was created next to a linked app"
+        [IO.Directory]::Delete($link, $false)
+        Require ([IO.File]::ReadAllText($sentinel) -eq "preserve") "User data changed"
+        "O a link inside app is refused before any change"
     }
     "FAILED: 0"
     $resolved = (Resolve-Path -LiteralPath $base).Path

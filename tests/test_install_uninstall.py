@@ -1,13 +1,22 @@
 """Удаление и защиты install.ps1 на синтетических папках (нужен PowerShell: powershell.exe или pwsh)."""
+import hashlib
+import json
 import os
-import shutil
-import subprocess
-import unittest
+import platform
 from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
 
 import buildinfo
+import install_layout
 
 ROOT = Path(__file__).resolve().parent.parent
+INSTALL_ROOT = buildinfo.installation_root(ROOT)
+UNINSTALL_MODULES = ("buildinfo.py", "install_layout.py", "install_database.py", "storage.py", "install_client.py")
 
 
 def _shell():
@@ -18,17 +27,124 @@ def _shell():
     return None
 
 
+def _pinned_runtime():
+    """The private runtime the tests run on, when it is the pinned one (installed copy, owner's sandbox).
+
+    Removal checks the private Python and its SQLite against runtime-versions.json, so a successful removal can
+    only be exercised with that exact runtime; CI's Python is another build."""
+    if os.name != "nt":
+        return None
+    spec = json.loads((INSTALL_ROOT / "runtime-versions.json").read_text(encoding="utf-8"))
+    versions = {item["name"]: item["version"] for item in spec["components"]}
+    base = Path(sys.base_prefix)
+    if (platform.python_version() == versions["python"] and sqlite3.sqlite_version == versions["sqlite"]
+            and (base / "runtime-info.json").is_file() and (base / "python.exe").is_file()):
+        return base
+    return None
+
+
 @unittest.skipUnless(_shell(), "PowerShell не найден")
 class InstallUninstallTests(unittest.TestCase):
     def test_uninstall_scenarios_and_git_guards(self):
         result = subprocess.run(
             [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             str(ROOT / "tests" / "install_uninstall_harness.ps1"), "-Script", str(buildinfo.installation_root(ROOT) / "install.ps1")],
+             str(ROOT / "tests" / "install_uninstall_harness.ps1"), "-Script", str(INSTALL_ROOT / "install.ps1")],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=600)
         tail = (result.stdout + result.stderr)[-4000:]
         self.assertEqual(result.returncode, 0, tail)
         self.assertIn("FAILED: 0", result.stdout, tail)
+
+
+@unittest.skipUnless(os.name == "nt" and shutil.which("powershell") and _pinned_runtime(),
+                     "нужны Windows PowerShell и закреплённая частная среда (есть в установленной копии; в CI её нет)")
+class VerifiedRemovalTests(unittest.TestCase):
+    """Успешное удаление подтверждённой установки новой раскладки настоящим install.ps1 -Uninstall."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="uninstall-ok-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        source, self.target, self.data = root / "source", root / "program", root / "data"
+        source.mkdir()
+        self.target.mkdir()
+        for name in buildinfo.INSTALL_ROOT_FILES:
+            shutil.copyfile(INSTALL_ROOT / name, source / name)
+        for name in UNINSTALL_MODULES:
+            shutil.copyfile(ROOT / name, source / name)
+        (source / "server.py").write_text('VERSION = "2099.1.1.1"\n', encoding="utf-8")
+        shutil.copytree(_pinned_runtime(), self.target / "runtime",
+                        ignore=shutil.ignore_patterns("__pycache__", "site-packages"))
+        for relative in (".venv/Lib/site-packages/mod.py", "cache/pip/wheel.bin"):
+            (self.target / relative).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / relative).write_text("synthetic environment", encoding="utf-8")
+        buildinfo.stage_application(source, self.target)
+        install_layout.publish_installation(source, self.target, self.data)
+        self.recording = self.data / "audio.wav"
+        self.recording.write_bytes(b"synthetic audio")
+        self.user_file = self.target / "app" / "notes.txt"
+        self.user_file.write_text("user", encoding="utf-8")
+        self.changed = self.target / "app" / "server.py"
+        self.changed.write_text("# edited by the user\n", encoding="utf-8")
+        (self.target / "runtime" / "Lib" / "user.txt").write_text("user", encoding="utf-8")
+
+    def data_hashes(self):
+        return {path.relative_to(self.data).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in sorted(self.data.rglob("*")) if path.is_file()}
+
+    def program_tree(self):
+        return sorted(path.relative_to(self.target).as_posix() for path in self.target.rglob("*") if path.is_file())
+
+    def uninstall(self, script=None, *extra):
+        script = script or INSTALL_ROOT / "install.ps1"
+        target = () if script.parent == self.target else ("-Target", str(self.target), "-DataDir", str(self.data))
+        env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+        return subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Uninstall",
+             *target, "-SkipClaudeConfig", *extra],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=300, env=env)
+
+    def test_refusals_change_nothing_then_an_interrupted_removal_is_completed(self):
+        data, tree = self.data_hashes(), self.program_tree()
+        result = self.uninstall()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("-Yes", result.stdout + result.stderr)
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(self.target)])
+        try:
+            result = self.uninstall(None, "-Yes")
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        (self.target / ".git").mkdir()
+        result = self.uninstall(None, "-Yes")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        (self.target / ".git").rmdir()
+        self.assertEqual((self.program_tree(), self.data_hashes()), (tree, data))
+
+        # A file held open stops the removal midway; the record lets the next run (from the program folder) finish.
+        held = (self.target / "app" / "storage.py").open("rb")
+        try:
+            result = self.uninstall(None, "-Yes")
+        finally:
+            held.close()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue((self.target / buildinfo.INSTALL_OPERATION).is_file())
+        result = self.uninstall(self.target / "install.ps1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        self.assertEqual(self.data_hashes(), data)
+        self.assertEqual(self.recording.read_bytes(), b"synthetic audio")
+        self.assertEqual(self.user_file.read_text(encoding="utf-8"), "user")
+        self.assertEqual(self.changed.read_text(encoding="utf-8"), "# edited by the user\n")
+        left = self.program_tree()
+        for gone in (buildinfo.MANIFEST, buildinfo.INSTALL_OPERATION, install_layout.ENVIRONMENT_INVENTORY,
+                     "install.ps1", "app/buildinfo.py", "runtime/python.exe", ".venv/Lib/site-packages/mod.py",
+                     "cache/pip/wheel.bin"):
+            self.assertNotIn(gone, left)
+        self.assertEqual(sorted(left), ["app/notes.txt", "app/server.py", "runtime/Lib/user.txt",
+                                        "runtime/runtime-info.json"])
 
 
 if __name__ == "__main__":

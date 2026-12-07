@@ -17,6 +17,24 @@ try {
     [IO.File]::WriteAllText((Join-Path $target "build-info.json"), "{")
     $null = & $Script -Uninstall -Yes -Target $target -DataDir $data -SkipClaudeConfig
     if ($LASTEXITCODE -ne 1 -or -not (Test-Path -LiteralPath $code)) { throw "Damaged passport was accepted" }
+    # Установка прежнего вида (паспорт без layout): ни обновление, ни удаление её не меняют, сообщение называет переход
+    $passport = '{"schema": 1, "target_dir": "' + $target.Replace("\", "\\") + '", "data_dir": "' + $data.Replace("\", "\\") + '"}'
+    [IO.File]::WriteAllText((Join-Path $target "build-info.json"), $passport)
+    foreach ($mode in @(@{ Uninstall = $true; Yes = $true }, @{})) {
+        $output = & $Script @mode -Target $target -DataDir $data -SkipClaudeConfig 6>&1
+        if ($LASTEXITCODE -ne 1 -or ($output -join " ") -notmatch "прежнего вида" -or ($output -join " ") -notmatch "новую пустую папку") {
+            throw "Old layout was not refused with an explanation: $($output -join ' ')"
+        }
+        if ([IO.File]::ReadAllText($code) -ne "unknown installation" -or [IO.File]::ReadAllText($recording) -ne "test bytes" -or
+            @(Get-ChildItem -LiteralPath $target -Force).Count -ne 2) { throw "Old layout changed" }
+    }
+    # Установка в папку внутри рабочей копии Git отказывает до любых шагов
+    $gitTarget = Join-Path $base "work\program"
+    New-Item -ItemType Directory -Path (Join-Path $base "work\.git"), $gitTarget | Out-Null
+    $output = & $Script -Target $gitTarget -DataDir (Join-Path $base "work-data") -SkipClaudeConfig 6>&1
+    if ($LASTEXITCODE -ne 1 -or ($output -join " ") -notmatch "рабочая копия" -or @(Get-ChildItem -LiteralPath $gitTarget -Force).Count) {
+        throw "Install into a Git working copy was not refused"
+    }
     "FAILED: 0"
     $resolved = (Resolve-Path -LiteralPath $base).Path
     if ($resolved -eq $base -and (Split-Path -Parent $resolved) -eq ([IO.Path]::GetTempPath()).TrimEnd("\") -and
