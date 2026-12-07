@@ -30,15 +30,18 @@ Check "helpers found" ($defs.Count -eq $wanted.Count)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
 
 # команда повтора после сбоя ffmpeg: папки программы и данных сохраняются, токена нет
-$Target = "C:\Program Files\rt prog"; $DataDir = "D:\rt data"; $Token = "hf_secret"; $SkipClaudeConfig = $true
-$hint = Invoke-RerunHint
+$Target = "C:\Program Files\rt prog"; $DataDir = "D:\rt data"
+$bound = [ordered]@{ Token = "hf_secret"; SkipClaudeConfig = [switch]$true; SkipSelfCheck = [switch]$true
+                     Yes = [switch]$false; ExtraFiles = "Keep" }
+$hint = Invoke-RerunHint $bound
 Check "rerun: keeps target" ($hint.Contains('-Target "C:\Program Files\rt prog"'))
 Check "rerun: keeps data dir" ($hint.Contains('-DataDir "D:\rt data"'))
-Check "rerun: keeps skip claude config" ($hint.Contains("-SkipClaudeConfig"))
+Check "rerun: keeps given switches" ($hint.Contains(" -SkipClaudeConfig") -and $hint.Contains(" -SkipSelfCheck"))
+Check "rerun: keeps given values" ($hint.Contains(' -ExtraFiles "Keep"'))
 Check "rerun: no token" (-not $hint.Contains("hf_secret") -and -not $hint.Contains("-Token"))
-$SkipClaudeConfig = $false
-Check "rerun: no skip flag when not given" (-not (Invoke-RerunHint).Contains("-SkipClaudeConfig"))
-Remove-Variable Target, DataDir, Token, SkipClaudeConfig
+Check "rerun: switch given as false is dropped" (-not $hint.Contains("-Yes"))
+Check "rerun: nothing extra when not given" (-not (Invoke-RerunHint @{}).Contains("-Skip"))
+Remove-Variable Target, DataDir, bound
 
 # onnxruntime: переставлять только при необходимости
 $p = Get-OnnxPlan @{ "onnxruntime-openvino" = "1.24.1" } "1.24.1"

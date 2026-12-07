@@ -585,13 +585,13 @@ class ProgramCommandTests(unittest.TestCase):
     def test_command_form_follows_the_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.assertEqual("python rt.py", buildinfo.program_command("rt.py", root))
+            self.assertEqual(f'python "{root / "rt.py"}"', buildinfo.program_command("rt.py", root))
             (root / "app").mkdir()
             (root / "app" / "paths.py").write_text("", encoding="utf-8")
             self.assertEqual(root / "app", buildinfo.application_dir(root))
-            command = buildinfo.program_command("rt.py", root)               # частный Python установки и app\rt.py
-            self.assertTrue(command.endswith("python.exe .\\app\\rt.py"), command)
-            self.assertIn("venv", command)
+            command = buildinfo.program_command("rt.py", root)       # частный Python установки и app\rt.py, абсолютно
+            self.assertTrue(command.startswith(f'& "{root / ".venv"}'), command)
+            self.assertTrue(command.endswith(f'python.exe" "{root / "app" / "rt.py"}"'), command)
 
 
 class StaleFilesTests(unittest.TestCase):

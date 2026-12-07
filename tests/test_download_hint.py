@@ -52,14 +52,30 @@ class DownloadHintTests(unittest.TestCase):
         self.assertIn("gigaam.load_model('emo'", script)
         self.assertIn("gigaam.load_model('v3_e2e_rnnt'", script)
 
-    def test_installed_layout_names_commands_and_document_inside_app(self):
+    def test_hints_give_absolute_paths_by_layout(self):
+        # подсказку читают вне терминала и копируют в PowerShell из любой папки: пути абсолютные
         with TemporaryDirectory() as tmp:
-            self.assertEqual(download_hint.DOC, download_hint.doc_path(tmp))       # клон: прежний путь
-            self.assertNotIn("app", download_hint.hint_command(tmp))
-            _installed_layout(Path(tmp))
-            self.assertEqual("app\\docs\\model-download-certificate.md", download_hint.doc_path(tmp))
-            self.assertEqual(".\\.venv\\Scripts\\python.exe .\\app\\download_hint.py",
-                             download_hint.hint_command(tmp))
+            root = Path(tmp).resolve()
+            self.assertEqual(os.fspath(root / download_hint.DOC), download_hint.doc_path(root))   # клон
+            self.assertEqual(f'python "{root / "download_hint.py"}"', download_hint.hint_command(root))
+            _installed_layout(root)
+            self.assertEqual(os.fspath(root / "app" / download_hint.DOC), download_hint.doc_path(root))
+            py = root / ".venv" / "Scripts" / "python.exe"
+            self.assertEqual(f'& "{py}" "{root / "app" / "download_hint.py"}"', download_hint.hint_command(root))
+
+    def test_certificate_checks_in_document_need_no_program_code(self):
+        # T359-1: при сбое pip на первой установке app ещё нет; проверка сертификата не должна её требовать
+        doc = (Path(download_hint.__file__).resolve().parent / download_hint.DOC).read_text(encoding="utf-8")
+        section = doc.split("## 1.", 1)[1].split("## 2.", 1)[0]
+        checks = [line for line in section.splitlines() if line.startswith(".\\.venv")]
+        self.assertEqual(3, len(checks), section)
+        for line in checks:
+            self.assertNotIn("paths", line)
+            self.assertNotIn("app", line)
+        preamble = checks[0].split('"', 2)[1].split("import ssl", 1)[0]          # подключение truststore, без сети
+        r = subprocess.run([sys.executable, "-c", preamble + "print('ok')"], capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual("ok", r.stdout.strip(), r.stderr)
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "команды PowerShell для Windows")
     def test_generated_model_check_runs_from_installation_with_space_in_path(self):
@@ -79,6 +95,8 @@ class DownloadHintTests(unittest.TestCase):
             py = str(root / ".venv" / "Scripts" / "python.exe")
             loads = [line.replace(py, sys.executable) for line in script.splitlines() if line.startswith("& ")]
             self.assertEqual(2, len(loads), script)
+            (root / "app" / "download_hint.py").write_text("print('hint OK')\n", encoding="utf-8")
+            loads.append(download_hint.hint_command(root).replace(py, sys.executable))     # из чужой папки
             check = Path(tmp) / "check.ps1"
             check.write_text("\n".join(loads) + "\n", encoding="utf-8-sig")
             # не из клона: иначе настоящий paths.py нашёлся бы через текущую папку или PYTHONPATH
@@ -88,6 +106,7 @@ class DownloadHintTests(unittest.TestCase):
                                errors="replace", stdin=subprocess.DEVNULL, timeout=120)
         self.assertIn("emo OK", r.stdout, r.stdout + r.stderr)
         self.assertIn("rnnt OK", r.stdout, r.stdout + r.stderr)
+        self.assertIn("hint OK", r.stdout, r.stdout + r.stderr)
 
     def test_reads_model_hashes_from_installed_gigaam_source(self):
         with TemporaryDirectory() as tmp:

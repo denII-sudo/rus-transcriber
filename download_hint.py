@@ -102,13 +102,12 @@ def _application(base) -> Path:
 
 
 def doc_path(root=None) -> str:
-    """Путь к инструкции от папки программы: с app\\ только в установленной раскладке."""
-    base = _root(root)
-    return "app\\" + DOC.replace("/", "\\") if _application(base) != Path(base) else DOC
+    """Абсолютный путь к инструкции: в установленной раскладке — внутри app."""
+    return os.fspath(_application(_root(root)) / DOC)
 
 
 def hint_command(root=None) -> str:
-    """Команда печати подсказки, выполняемая из папки программы."""
+    """Команда печати подсказки, с абсолютными путями."""
     from buildinfo import program_command
 
     return program_command("download_hint.py", root)

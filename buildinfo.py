@@ -207,12 +207,13 @@ def application_dir(root):
 
 
 def program_command(script, root=None):
-    """Команда запуска модуля программы для человека из папки программы: в установленной копии — её частный
-    Python и модуль в app, в клоне — python из папки клона."""
+    """Команда PowerShell запуска модуля программы для человека, с абсолютными путями: выполняется из любой папки.
+    В установленной копии — её частный Python и модуль в app, в клоне — python окружения разработчика."""
     base = installation_root(Path(root) if root is not None else Path(__file__).resolve().parent)
-    if application_dir(base) != base:
-        return f".\\.venv\\Scripts\\python.exe .\\app\\{script}"
-    return f"python {script}"
+    app = application_dir(base)
+    if app == base:
+        return f'python "{app / script}"'
+    return f'& "{base / ".venv" / "Scripts" / "python.exe"}" "{app / script}"'
 
 
 def installed_file_hashes(root, files):

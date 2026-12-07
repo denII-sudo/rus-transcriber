@@ -276,7 +276,7 @@ class QuickCheckTests(unittest.TestCase):
 
     def test_damaged_text_names_the_restore_command(self):
         """J: на экране только создание резерва — текст ведёт к команде восстановления."""
-        self.assertIn("rt.py db-restore", dbguard.DAMAGED_TEXT)
+        self.assertIn(dbguard.buildinfo.program_command("rt.py") + " db-restore", dbguard.DAMAGED_TEXT)
         self.assertNotIn("экран «Резерв состояния»", dbguard.DAMAGED_TEXT)
         # S264-3 (решение владельца 29.11.2026, «Честный текст»): кнопка резерва здесь не работает — сказано прямо
         self.assertIn("«Создать резерв»", dbguard.DAMAGED_TEXT)

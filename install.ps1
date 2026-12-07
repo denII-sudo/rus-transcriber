@@ -59,6 +59,7 @@ param(
     [switch]$KeepStaleFiles,
     [string]$ExtraFiles = "Show"
 )
+$LaunchParameters = $PSBoundParameters     # для команды повтора: параметры запуска как их задал человек
 $ErrorActionPreference = "Continue"
 # Windows PowerShell 5.1: без этого ConvertTo-Json пишет массивы как {"value":[...],"Count":n}
 Remove-TypeData System.Array -ErrorAction SilentlyContinue
@@ -210,10 +211,16 @@ function Update-SessionPath {
     }
     $env:PATH = $current
 }
-function Invoke-RerunHint {
-    # флаги сохраняются: без -DataDir чистая установка при повторе откажет; токен не выводится
+function Invoke-RerunHint($bound = $LaunchParameters) {
+    # повтор с параметрами запуска; -Target и -DataDir — уже выбранные папки (без -DataDir чистая установка
+    # при повторе откажет); токен не выводится
     $line = "  powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Target `"$Target`" -DataDir `"$DataDir`""
-    if ($SkipClaudeConfig) { $line += " -SkipClaudeConfig" }
+    foreach ($name in $bound.Keys) {
+        if (@("Target", "DataDir", "Token") -contains $name) { continue }
+        $value = $bound[$name]
+        if ($value -is [switch]) { if ($value) { $line += " -$name" } }
+        else { $line += " -$name `"$value`"" }
+    }
     return $line
 }
 
