@@ -17,8 +17,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens,
 Check "installer parses" (-not $errs)
 $wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Get-RuntimeIdentity", "Read-VerifiedRuntimeIdentity", "Save-RuntimeInstallReport", "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
-            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv", "Test-OnlyOurServer",
-            "Remove-StrayClaudeConfig")
+            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv")
 $moduleFile = Join-Path (Split-Path $Script -Parent) "install-runtime.psm1"
 $moduleAst = [Management.Automation.Language.Parser]::ParseFile($moduleFile, [ref]$tokens, [ref]$errs)
 Check "runtime module parses" (-not $errs)
@@ -308,65 +307,6 @@ $built3 = $true; try { Build-PrivateRuntime (Join-Path $base "rt3.new") $dl3 $sp
 Check "cache: the runtime build refuses and leaves the foreign file and no half-built folder" (-not $built3 -and (Get-FileHash $mine -Algorithm SHA512).Hash -eq $mineHash -and -not (Test-Path (Join-Path $base "rt3.new")))
 $existingDest = Join-Path $dl3 "taken.bin"; [IO.File]::WriteAllBytes($existingDest, [byte[]](1, 2))
 Check "cache: the downloader itself never overwrites an existing file" ((Throws { Get-WebFile $uri $existingDest }) -and (Get-Item $existingDest).Length -eq 2 -and -not (Get-ChildItem $dl3 -Filter "taken.bin.part-*"))
-
-# T303-110: прежний «лишний» файл настроек убирается только с записью этой программы; чужие серверы и ключи, нечитаемые файлы
-# и копии с чужими записями остаются. Вызывается настоящая функция из install.ps1.
-function New-StrayCase([string]$Folder, [string]$Main, [hashtable]$Copies) {
-    New-Item -ItemType Directory $Folder -Force | Out-Null
-    $f = Join-Path $Folder "claude_desktop_config.json"
-    [IO.File]::WriteAllText($f, $Main)
-    foreach ($k in $Copies.Keys) { [IO.File]::WriteAllText("$f.bak-$k", $Copies[$k]) }
-    return $f
-}
-$ours = '{"mcpServers":{"rus-transcriber":{"command":"x"}}}'
-$other = '{"mcpServers":{"rus-transcriber":{"command":"x"},"notes":{"command":"y"}}}'
-$f1 = New-StrayCase (Join-Path $base "stray1") $ours @{ a = $ours; b = $other; c = "не JSON"; d = '{"mcpServers":{}}'; e = '{"mcpServers":null}'; f = '{"mcpServers":{"rus-transcriber":{}, "x":{}}}' }
-Remove-StrayClaudeConfig $f1 "rus-transcriber"
-Check "stray: a file with only this program's entry is removed" (-not (Test-Path $f1))
-Check "stray: its copies with only this program's entry are removed" (-not (Test-Path "$f1.bak-a"))
-Check "stray: copies with other servers, empty or null mcpServers, or unreadable ones stay" ((Test-Path "$f1.bak-b") -and (Test-Path "$f1.bak-c") -and (Test-Path "$f1.bak-d") -and (Test-Path "$f1.bak-e") -and (Test-Path "$f1.bak-f"))
-$f5 = New-StrayCase (Join-Path $base "stray5") '{"mcpServers":{}}' @{ a = $ours }
-Remove-StrayClaudeConfig $f5 "rus-transcriber"
-$f6 = New-StrayCase (Join-Path $base "stray6") '{"mcpServers":null}' @{ a = $ours }
-Remove-StrayClaudeConfig $f6 "rus-transcriber"
-Check "stray: a file with empty or null mcpServers stays with its copies (no entry of this program)" ((Test-Path $f5) -and (Test-Path "$f5.bak-a") -and (Test-Path $f6) -and (Test-Path "$f6.bak-a"))
-$f7 = New-StrayCase (Join-Path $base "stray7") '{"mcpServers":{"Rus-Transcriber":{"command":"x"}}}' @{}
-Remove-StrayClaudeConfig $f7 "rus-transcriber"
-Check "stray: an entry of another name (even another letter case) is not this program's" (Test-Path $f7)
-$f2 = New-StrayCase (Join-Path $base "stray2") $other @{ a = $ours }
-Remove-StrayClaudeConfig $f2 "rus-transcriber"
-Check "stray: a file with another server stays with its copies" ((Test-Path $f2) -and (Test-Path "$f2.bak-a") -and ([IO.File]::ReadAllText($f2) -eq $other))
-$f3 = New-StrayCase (Join-Path $base "stray3") '{"mcpServers":{"rus-transcriber":{"command":"x"}},"theme":"dark"}' @{ a = $ours }
-Remove-StrayClaudeConfig $f3 "rus-transcriber"
-Check "stray: a file with another top-level key stays with its copies" ((Test-Path $f3) -and (Test-Path "$f3.bak-a"))
-$f4 = New-StrayCase (Join-Path $base "stray4") "{ сломанный" @{ a = $ours }
-Remove-StrayClaudeConfig $f4 "rus-transcriber"
-Check "stray: an unreadable file stays with its copies" ((Test-Path $f4) -and (Test-Path "$f4.bak-a"))
-Remove-StrayClaudeConfig (Join-Path $base "stray-none\claude_desktop_config.json") "rus-transcriber"
-Check "stray: no file, nothing happens" $true
-
-# T303-112: настоящий фрагмент шага 3 из install.ps1 (подготовка runtime, затем уборка файла настроек): отказ из-за чужого
-# файла загрузок с другим хэшем не удаляет файл настроек и копии, успешная подготовка удаляет только запись этой программы.
-$installText = [IO.File]::ReadAllText($Script, [Text.Encoding]::UTF8)
-$bs = $installText.IndexOf('    Write-Host "  runtime: $runtimeDir'); $be = $installText.IndexOf('Step "4/11"')
-Check "step 3 block found" ($bs -gt 0 -and $be -gt $bs)
-$step3 = "if (`$true) {`n" + $installText.Substring($bs, $be - $bs)
-function Invoke-Step3([hashtable]$Spec, [string]$Local, [string]$Program, [string]$Downloads) {
-    $savedLocal = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $Local
-    function Fail($m) { throw "FAIL: $m" }
-    $AcceptanceCopyOnly = $false; $Name = "rus-transcriber"; $RuntimeSpec = $Spec; $runtimeBuilt = $false
-    $runtimeDir = Join-Path $Program "runtime"; $runtimeDownloads = $Downloads
-    try { Invoke-Expression $step3; return "ok" } catch { return $_.Exception.Message } finally { $env:LOCALAPPDATA = $savedLocal }
-}
-$local1 = Join-Path $base "local1"; $cfg1 = New-StrayCase (Join-Path $local1 "Claude-Data") $ours @{ a = $ours; b = $other }
-$dl4 = Join-Path $base "dl4"; New-Item -ItemType Directory $dl4 | Out-Null
-$foreignPkg = Join-Path $dl4 "python.$($spec.PythonVersion).nupkg"; [IO.File]::WriteAllBytes($foreignPkg, [byte[]](4, 4, 4))
-$out1 = Invoke-Step3 $spec $local1 (Join-Path $base "prog1") $dl4
-Check "step 3: a foreign archive with another hash stops the installer" ($out1 -match "^FAIL:" -and $out1 -match "не заменяет")
-Check "step 3: after that refusal the settings file and all its copies are still there" ((Test-Path $cfg1) -and (Test-Path "$cfg1.bak-a") -and (Test-Path "$cfg1.bak-b") -and ((Get-Item $foreignPkg).Length -eq 3))
-$out2 = Invoke-Step3 $spec $local1 (Join-Path $base "prog2") (Join-Path $base "dl5")
-Check "step 3: with a good archive the runtime is built" ($out2 -eq "ok" -and (Test-Path (Join-Path $base "prog2\runtime\python.exe")))
-Check "step 3: then the file with only this program's entry and its same copy go, a copy with another server stays" (-not (Test-Path $cfg1) -and -not (Test-Path "$cfg1.bak-a") -and (Test-Path "$cfg1.bak-b"))
 
 $results | Format-Table -AutoSize | Out-String -Width 200
 if ($global:Diag) { $global:Diag }

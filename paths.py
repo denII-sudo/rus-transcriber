@@ -31,34 +31,17 @@ CACHE = PROGRAM_DIR / "cache"
 DATA_SCHEMA = 1
 
 
-def _data_dir():
-    env = os.environ.get("RUS_TRANSCRIBER_DATA", "").strip()
-    if env:
-        base = Path(env).expanduser()
-    elif PROGRAM_DIR != HERE:
-        base = buildinfo.installed_data_dir(HERE)
-    elif os.name == "nt":
-        base = Path.home() / "AppData" / "Roaming" / "rus-transcriber-data"
-    else:
-        base = Path.home() / ".local" / "share" / "rus-transcriber-data"
-    base = base.resolve()
-    if base == PROGRAM_DIR or PROGRAM_DIR in base.parents or (PROGRAM_DIR != HERE and base in PROGRAM_DIR.parents):
-        raise RuntimeError(f"Папка данных {base} пересекается с папкой программы {PROGRAM_DIR}: задайте RUS_TRANSCRIBER_DATA "
-                           "снаружи (при обновлении программы вложенные данные потерялись бы)")
-    return base
-
-
 # Задана ли папка данных явно — запоминается ОДИН раз при загрузке модуля. Позже переменную могут снять или
 # подменить (тесты, дочерний процесс), но решение «это не стандартное место» уже принято (случай 09.11.2026:
 # прежний перенос старой раскладки принял настоящую папку данных за «прежнее место» и перенёс её).
 EXPLICIT = bool(os.environ.get("RUS_TRANSCRIBER_DATA", "").strip())
-DATA_DIR = _data_dir()
+DATA_DIR = buildinfo.application_data_directory(HERE).resolve()
 GROUPS = DATA_DIR / "groups"
 JOBS = DATA_DIR / "jobs"
 BENCH = DATA_DIR / "bench"
 CONFIG_FILE = DATA_DIR / "config.json"
 STATE_DB = DATA_DIR / "state.sqlite3"  # создаётся только явной операцией: initialize_recording_store,
-                                       # rt.py db-init или шаг «База записей» install.ps1 (новая установка)
+                                       # или шаг «База записей» install.ps1 (новая установка)
 HYPOTHESES = DATA_DIR / "hypotheses"   # гипотезы моделей (hypstore); создаётся только при первой записи
 for _d in (GROUPS, JOBS, BENCH):
     try:

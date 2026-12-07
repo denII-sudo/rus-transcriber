@@ -63,7 +63,7 @@ class P6InstallUpdateTests(unittest.TestCase):
     def assert_refused(self, result, *paths):
         self.assertNotEqual(result.returncode, 0, result.stdout.decode("utf-8", "replace"))
         for path in paths:
-            self.assertFalse((path / "server.py").exists(), path)
+            self.assertFalse((path / "app" / "server.py").exists(), path)
 
     def run_copy_only_installer(self, *, enable_sandbox=True, target=None, data=None):
         executable = shutil.which("powershell.exe") or shutil.which("powershell")
@@ -103,22 +103,30 @@ class P6InstallUpdateTests(unittest.TestCase):
         self.assertEqual(installed.returncode, 0, installed.stdout.decode("utf-8", "replace")
                          + installed.stderr.decode("utf-8", "replace"))
 
-        self.assertTrue(REQUIRED_RUNTIME <= {p.name for p in self.target.iterdir()})
-        # step 4 really copied every top-level program file buildinfo lists, byte for byte
-        self.assertEqual(set(buildinfo.root_files(self.target)), package_files)
+        app = self.target / "app"
+        controls = set(buildinfo.INSTALL_ROOT_FILES)
+        self.assertTrue(REQUIRED_RUNTIME <= {p.name for p in app.iterdir()})
+        self.assertEqual(set(buildinfo.root_files(app)), package_files - controls)
         for name in package_files:
-            self.assertEqual((self.target / name).read_bytes(), (PROJECT / name).read_bytes(), name)
-        self.assertEqual(
-            (self.target / "answer_phrases.tsv").read_bytes(),
-            (PROJECT / "answer_phrases.tsv").read_bytes(),
-        )
+            installed = self.target if name in controls else app
+            self.assertEqual((installed / name).read_bytes(), (PROJECT / name).read_bytes(), name)
+        self.assertEqual((app / "answer_phrases.tsv").read_bytes(),
+                         (PROJECT / "answer_phrases.tsv").read_bytes())
         self.assertFalse((self.target / ".venv").exists())
         self.assertFalse((self.target / "cache").exists())
         self.assertEqual(hashlib.sha256(db_path.read_bytes()).hexdigest(), before)
         self.assertEqual(marker.read_text(encoding="utf-8"), "preserve")
-        installed_workflow = self.target / "workflow.py"
+        installed_workflow = app / "workflow.py"
         expected_workflow = (PROJECT / "workflow.py").read_bytes()
         installed_workflow.write_bytes(b"# stale sandbox copy\n")
+        refused_change = self.run_copy_only_installer()
+        self.assertNotEqual(refused_change.returncode, 0)
+        self.assertEqual(installed_workflow.read_bytes(), b"# stale sandbox copy\n")
+        # Clear only the stage that this synthetic test just created before refusal.
+        stage = self.target / "app.new"
+        if stage.exists():
+            shutil.rmtree(stage)
+        installed_workflow.write_bytes(expected_workflow)
         upgraded = self.run_copy_only_installer()
         self.assertEqual(upgraded.returncode, 0, upgraded.stdout.decode("utf-8", "replace")
                          + upgraded.stderr.decode("utf-8", "replace"))

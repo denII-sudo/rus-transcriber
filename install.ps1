@@ -9,8 +9,7 @@
       (нужно, если в имени пользователя Windows есть кириллица или мало места на C:)
 
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -DataDir D:\rus-transcriber-data
-      папка личных данных (голосовые профили, словари групп, настройки, задачи): по умолчанию
-      %APPDATA%\rus-transcriber-data; путь записывается в настройки сервера (RUS_TRANSCRIBER_DATA)
+      отдельная новая или пустая папка личных данных. При обновлении берётся путь из паспорта установки.
 
   Python: программа работает только на Python 3.13 с SQLite 3.54.1. Установщик сам кладёт их в
   <папка программы>\runtime (NuGet-пакет python и sqlite3.dll с sqlite.org, хэши закреплены в runtime-versions.json);
@@ -19,7 +18,7 @@
 
   Обновление уже стоящей программы — тот же запуск из папки новой версии. Перед изменениями
   установщик показывает версии и коммит источника, проверяет, что программа не занята, и
-  обновляет библиотеки в существующей .venv на частном Python; в конце запускает самопроверку.
+  переключает проверенную app и запускает самопроверку.
       -KeepSavedToken        не спрашивать токен Hugging Face: оставить сохранённый в настройках
                              (без терминала вопрос не задаётся и так)
       -AllowRunningServer    обновлять, пока работает только сервер программы (его запустило
@@ -27,26 +26,7 @@
       -AllowUnreviewedSource ставить из клона с незакоммиченными изменениями или из коммита,
                              которого нет в origin/main и на котором нет тега
       -SkipSelfCheck         не запускать самопроверку в конце
-      -KeepStaleFiles        не удалять устаревшие файлы прежней сборки (по умолчанию они удаляются
-                             сами, список печатается до копирования): оставить и только показать.
-                             Оставленные (и не удалённые из-за ошибки: файл только для чтения, сбой
-                             копирования) остаются в build-info.json новой сборки, поэтому при
-                             следующем обновлении их предложат удалить снова
-      -ExtraFiles <режим>    что делать с файлами в tools/tests/examples, которых нет в комплекте и
-                             которых прежняя сборка не ставила (возможно, ваши): Show — показать и
-                             оставить (умолчание без терминала), Delete — удалить, Keep — оставить
-                             без списка. В терминале без параметра установщик спрашивает; удалить —
-                             только ответ y, yes, д или да, всё остальное, в том числе пустой
-                             ответ, — «оставить». Файлы, которые ставила прежняя сборка (список в
-                             build-info.json), не изменились и пропали из комплекта, удаляются
-                             сами и перечисляются; изменённые вами и файлы корня вне списка не
-                             удаляются никогда — только показываются. Без прежнего build-info.json
-                             устаревшие файлы определить нельзя и автоматически ничего не удаляется
-                             (удаляет только явный -ExtraFiles Delete или ответ «да»).
-      Код выхода 2 — установка выполнена, но что-то не удалось: ошибка копирования файла, удаление
-      устаревшего файла (например, только для чтения) или самопроверка. Исключение — если не
-      перезаписался уже установленный файл (например, занятый другой программой): сборка не проходит
-      проверку состава, код выхода 1, а не 2; после закрытия программы повтор даёт 0.
+      Код выхода 2 — программа опубликована, но не завершено подключение или самопроверка.
 
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -AcceptanceCopyOnly -Target <sandbox>\program
       -DataDir <sandbox>\data -SkipClaudeConfig
@@ -57,13 +37,10 @@
 
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
       сначала проверяет, что программа не работает, и показывает, что будет удалено;
-      затем спрашивает: удалить программу и убрать её из настроек приложения ИИ-агента
-      (по умолчанию да), удалить служебные данные (по умолчанию НЕТ), удалить резервные
-      копии настроек с токеном (по умолчанию НЕТ). Аудиозаписи, стенограммы, конспекты и
-      база state.sqlite3 не удаляются никогда.
-      Без вопросов (для ИИ-агента): -Yes и -RemoveData или -KeepData, по желанию -RemoveConfigBackups
+      затем спрашивает подтверждение. Папка данных и похожие на пользовательские файлы сохраняются.
+      Без вопросов (для ИИ-агента): -Yes. Папка данных и резервные копии сохраняются.
 
-При обновлении установщик не меняет папку данных, базу записей и сохранённый токен. База новой установки подготавливается отдельно командой rt.py db-init.
+При обновлении установщик не меняет папку данных, базу записей и сохранённый токен. Установщик готовит пустую базу новой установки. rt.py db-init проверяет существующую базу.
 #>
 param(
     [string]$Target = "",
@@ -73,15 +50,10 @@ param(
     [switch]$AcceptanceCopyOnly,
     [switch]$Uninstall,
     [switch]$Yes,
-    [switch]$RemoveData,
-    [switch]$KeepData,
-    [switch]$RemoveConfigBackups,
     [switch]$KeepSavedToken,
     [switch]$AllowRunningServer,
     [switch]$AllowUnreviewedSource,
-    [switch]$SkipSelfCheck,
-    [string]$ExtraFiles = "",
-    [switch]$KeepStaleFiles
+    [switch]$SkipSelfCheck
 )
 $ErrorActionPreference = "Continue"
 # Windows PowerShell 5.1: без этого ConvertTo-Json пишет массивы как {"value":[...],"Count":n}
@@ -97,11 +69,17 @@ function Fail($msg) {
 function Check($what) { if ($LASTEXITCODE -ne 0) { Fail "Ошибка на шаге: $what (код $LASTEXITCODE)" } }
 function Check-Pip($what) {
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "Если выше есть CERTIFICATE_VERIFY_FAILED / certificate has expired, см. инструкцию: $(Join-Path $Target 'docs\model-download-certificate.md')" -ForegroundColor Yellow
+        Write-Host "Если выше есть CERTIFICATE_VERIFY_FAILED / certificate has expired, см. инструкцию: $(Join-Path $AppDir 'docs\model-download-certificate.md')" -ForegroundColor Yellow
         Fail "Ошибка установки пакета: $what (код $LASTEXITCODE)"
     }
 }
 function Step($n, $msg) { Write-Host "`n[$n] $msg" -ForegroundColor Cyan }
+function Get-InstallFileHash([string]$path) {
+    $stream = [IO.File]::OpenRead($path)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($hash.ComputeHash($stream))).Replace("-", "").ToLowerInvariant() }
+    finally { $hash.Dispose(); $stream.Dispose() }
+}
 function HasNonAscii($s) { return $s -match '[^\x00-\x7F]' }
 function WriteUtf8NoBom($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
 
@@ -115,9 +93,6 @@ if ($AcceptanceCopyOnly) {
     }
 }
 if ($Token -and $KeepSavedToken) { Fail "Укажите что-то одно: -Token или -KeepSavedToken." }
-if ($ExtraFiles -and @("Show", "Delete", "Keep") -notcontains $ExtraFiles) {
-    Fail "-ExtraFiles принимает Show (показать), Delete (удалить) или Keep (оставить); получено: $ExtraFiles"
-}
 # без терминала (ИИ-агент, перенаправленный ввод) вопросы Read-Host не задаются
 $nonInteractive = [Console]::IsInputRedirected
 
@@ -182,26 +157,6 @@ function Get-OnnxPlan($versions, [string]$wanted) {
 }
 # Как поступить с токеном Hugging Face: given (передан -Token), saved (оставить сохранённый),
 # none (пропустить), ask (спросить человека).
-function Get-TokenMode([string]$token, [bool]$keepSaved, [string]$saved, [bool]$noTerminal) {
-    if ($token) { return "given" }
-    if ($keepSaved -or $noTerminal) { if ($saved) { return "saved" } else { return "none" } }
-    return "ask"
-}
-# Что делать с файлами в tools/tests/examples, которых нет в комплекте и которых не ставила прежняя
-# сборка: Show (показать и оставить), Delete, Keep (оставить без списка) или Ask (спросить в терминале).
-# Умолчание без терминала — Show: ничего не удаляется, пока человек не скажет иначе.
-function Get-ExtraFilesMode([string]$mode, [bool]$noTerminal) {
-    if ($mode) { return @("Show", "Delete", "Keep") | Where-Object { $_ -ieq $mode } | Select-Object -First 1 }
-    if ($noTerminal) { return "Show" }
-    return "Ask"
-}
-# Ответ на вопрос «Удалить эти файлы?»: удалить только по явному «y», «yes», «д» или «да» (целым словом);
-# пустой ответ и любое другое слово («дальше», «yellow», «n») — оставить.
-function Get-ExtraFilesAnswer([string]$answer) {
-    if ($answer -match '^\s*(y|yes|д|да)\s*$') { return "Delete" }
-    return "Keep"
-}
-# Печатает имена файлов отступом, не больше 20 строк.
 function Show-FileList([string[]]$names, [switch]$All) {
     $shown = @($names)
     if (-not $All) { $shown = @($names | Select-Object -First 20) }
@@ -210,58 +165,8 @@ function Show-FileList([string[]]$names, [switch]$All) {
 }
 # Копирование с учётом ошибок: после любой неудачи удалять файлы нельзя (смесь версий не должна ещё и терять файлы).
 $script:CopyFailed = $false
-function Copy-Checked([string]$Path, [string]$Destination, [switch]$Literal, [switch]$Recurse) {
-    try {
-        if ($Literal) { Copy-Item -LiteralPath $Path -Destination $Destination -Force -ErrorAction Stop }
-        elseif ($Recurse) { Copy-Item -Path $Path -Destination $Destination -Recurse -Force -ErrorAction Stop }
-        else { Copy-Item -Path $Path -Destination $Destination -Force -ErrorAction Stop }
-    } catch {
-        $script:CopyFailed = $true
-        $script:InstallProblems += "не удалось скопировать $Path"
-        Write-Host "  не удалось скопировать $Path : $($_.Exception.Message)" -ForegroundColor Red
-    }
-}
-# Что не удалось в ходе установки (ошибка копирования, удаление устаревшего): установка продолжается,
-# но завершается кодом 2 и перечисляет эти пункты в конце.
 $script:InstallProblems = @()
-# Копирует папку по файлам: ошибка одного файла не останавливает остальные (иначе копирование на
-# первой ошибке оставляло бы часть папки), но запоминается (Copy-Checked) и ведёт к коду выхода 2.
-function Copy-Tree([string]$From, [string]$To) {
-    New-Item -ItemType Directory -Path $To -Force | Out-Null
-    $prefix = $From.TrimEnd("\") + "\"
-    foreach ($d in @(Get-ChildItem -LiteralPath $From -Recurse -Directory -Force -ErrorAction SilentlyContinue)) {
-        New-Item -ItemType Directory -Path (Join-Path $To $d.FullName.Substring($prefix.Length)) -Force | Out-Null
-    }
-    foreach ($f in @(Get-ChildItem -LiteralPath $From -Recurse -File -Force -ErrorAction SilentlyContinue)) {
-        Copy-Checked $f.FullName (Join-Path $To $f.FullName.Substring($prefix.Length)) -Literal
-    }
-}
-# Windows не меняет написание имени существующего файла при копировании поверх: если в новой версии файл
-# называется иначе только регистром (Foo.py -> foo.py), в установленной копии остаётся старое имя, и сборка
-# выглядит изменённой. Имя сравнивается по точному написанию (-cne), а не через Test-Path.
-function Sync-NameCase([string]$FromDir, [string]$ToDir, [string[]]$Only = @()) {
-    if (-not (Test-Path -LiteralPath $ToDir -PathType Container)) { return }
-    $have = @(Get-ChildItem -LiteralPath $ToDir -Force -ErrorAction SilentlyContinue)
-    foreach ($s in @(Get-ChildItem -LiteralPath $FromDir -Force -ErrorAction SilentlyContinue)) {
-        if ($Only.Count -and $Only -cnotcontains $s.Name) { continue }
-        $hit = $have | Where-Object { $_.Name -ieq $s.Name -and $_.Name -cne $s.Name } | Select-Object -First 1
-        $name = $s.Name
-        if ($hit -and -not ($hit.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            $tmp = $hit.Name + ".rename-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
-            try {
-                Rename-Item -LiteralPath $hit.FullName -NewName $tmp -ErrorAction Stop
-                Rename-Item -LiteralPath (Join-Path $ToDir $tmp) -NewName $s.Name -ErrorAction Stop
-                Write-Host "  имя приведено к написанию новой версии: $($hit.Name) -> $($s.Name)" -ForegroundColor DarkGray
-            } catch {
-                $script:InstallProblems += "не удалось сменить регистр имени $($hit.Name)"
-                Write-Host "  не удалось сменить регистр имени $($hit.Name) -> $($s.Name): $($_.Exception.Message)" -ForegroundColor Red
-                if (Test-Path -LiteralPath (Join-Path $ToDir $tmp)) { Rename-Item -LiteralPath (Join-Path $ToDir $tmp) -NewName $hit.Name -ErrorAction SilentlyContinue }
-                $name = $hit.Name
-            }
-        }
-        if ($s.PSIsContainer -and -not ($s.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Sync-NameCase $s.FullName (Join-Path $ToDir $name) }
-    }
-}
+
 function Update-SessionPath {
     $current = $env:PATH
     $existing = @($current -split ";" | Where-Object { $_ })
@@ -285,7 +190,7 @@ function Invoke-RerunHint {
 function Find-ClaudeConfig {
     # Claude Desktop из Microsoft Store (с версии ~3.1623) читает настройки из
     #   %LOCALAPPDATA%\Claude-Data\claude_<id>\claude_desktop_config.json
-    # Обычная установка — из %APPDATA%\Claude\claude_desktop_config.json. Пишем во все существующие места.
+    # Обычная установка — из %APPDATA%\Claude\claude_desktop_config.json. За одну операцию выбирается один файл.
     $result = @()
     $dataRoot = Join-Path $env:LOCALAPPDATA "Claude-Data"
     $msix = Get-ChildItem $dataRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^claude_[a-z0-9]+$' }
@@ -295,72 +200,62 @@ function Find-ClaudeConfig {
     return @($result | Select-Object -Unique)
 }
 
-# Прошлая версия установщика могла по ошибке создать файл в корне Claude-Data. Файл (и его резервные копии
-# *.bak-*) удаляется, только если в нём один ключ mcpServers и в нём ровно одна запись — этой программы; пустой или
-# null-объект, другие серверы и другие ключи, нечитаемый файл и копии с чужим содержимым не трогаются (в выводе
-# сказано, что оставлено). Вызывается в шаге 3 после подготовки runtime: отказ раньше не удаляет ничего.
-function Test-OnlyOurServer([string]$Path, [string]$ServerName) {
-    try {
-        $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-        $keys = @($j.PSObject.Properties.Name)
-        if ($keys.Count -ne 1 -or $keys[0] -ne "mcpServers" -or -not $j.mcpServers) { return $false }
-        $servers = @($j.mcpServers.PSObject.Properties | ForEach-Object { $_.Name })
-        return ($servers.Count -eq 1 -and $servers[0] -ceq $ServerName)
-    } catch { return $false }
-}
-function Remove-StrayClaudeConfig([string]$Stray, [string]$ServerName) {
-    if (-not (Test-Path -LiteralPath $Stray -PathType Leaf)) { return }
-    $folder = Split-Path $Stray -Parent
-    $copies = @(Get-ChildItem -LiteralPath $folder -File -Filter ((Split-Path $Stray -Leaf) + ".bak-*") -ErrorAction SilentlyContinue)
-    if (-not (Test-OnlyOurServer $Stray $ServerName)) {
-        Write-Host "  файл настроек $Stray оставлен: в нём не только запись $ServerName (или он не читается); его резервные копии тоже оставлены" -ForegroundColor DarkGray
+function Select-ClaudeConfig {
+    $choices = @(Find-ClaudeConfig)
+    if ($choices.Count -eq 1) { return $choices[0] }
+    if ($nonInteractive) {
+        Write-Host "Подключение Claude пропущено: найдено несколько файлов настроек."
         return
     }
-    Remove-Item -LiteralPath $Stray -Force
-    Write-Host "  удалён лишний файл настроек $Stray (в нём была только запись $ServerName)" -ForegroundColor DarkGray
-    foreach ($copy in $copies) {
-        if (Test-OnlyOurServer $copy.FullName $ServerName) { Remove-Item -LiteralPath $copy.FullName -Force -ErrorAction SilentlyContinue }
-        else { Write-Host "  резервная копия $($copy.FullName) оставлена: в ней не только запись $ServerName" -ForegroundColor DarkGray }
+    for ($i = 0; $i -lt $choices.Count; $i++) {
+        Write-Host ("  {0}. {1}" -f ($i + 1), $choices[$i])
+    }
+    $selection = 0
+    $answer = Read-Host "Выберите один файл настроек Claude или нажмите Enter, чтобы пропустить"
+    if ([int]::TryParse($answer, [ref]$selection) -and $selection -ge 1 -and $selection -le $choices.Count) {
+        return $choices[$selection - 1]
     }
 }
-
-function Edit-ClaudeConfig($path, [scriptblock]$change) {
-    $dir = Split-Path $path
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $cfg = [pscustomobject]@{}
-    if (Test-Path $path) {
-        $raw = Get-Content $path -Raw -Encoding UTF8
-        if ($raw -and $raw.Trim()) {
-            try { $cfg = $raw | ConvertFrom-Json } catch { Fail "Не читается $path (ошибка в JSON). Исправьте файл или запустите с -SkipClaudeConfig." }
-        }
-        $backup = "$path.bak-" + (Get-Date -Format "yyyyMMdd-HHmmss")
-        Copy-Item $path $backup
-        Write-Host "  резервная копия настроек: $backup" -ForegroundColor DarkGray
-    }
-    if (-not ($cfg.PSObject.Properties.Name -contains "mcpServers")) {
-        $cfg | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([pscustomobject]@{})
-    }
-    & $change $cfg.mcpServers
-    WriteUtf8NoBom $path ($cfg | ConvertTo-Json -Depth 32)
-}
-
 # ---------- поиск существующей установки ----------
 if (-not $Target) {
-    $Target = Join-Path $env:LOCALAPPDATA $Name
-    foreach ($cp in (Find-ClaudeConfig)) {
-        if (Test-Path $cp) {
-            try {
-                $c = Get-Content $cp -Raw -Encoding UTF8 | ConvertFrom-Json
-                $srv = $c.mcpServers.$Name
-                if ($srv -and $srv.args) { $Target = Split-Path ([string]$srv.args[0]) }
-                if ($srv -and $srv.env -and $srv.env.RUS_TRANSCRIBER_DATA -and -not $DataDir) { $DataDir = [string]$srv.env.RUS_TRANSCRIBER_DATA }
-            } catch { }
-        }
-    }
+    if ($Uninstall -and (Test-Path -LiteralPath (Join-Path $Source "build-info.json"))) { $Target = $Source }
+    else { $Target = Join-Path $env:LOCALAPPDATA $Name }
 }
 $Target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target).TrimEnd("\")
-# папка данных: параметр -DataDir -> уже записанная в настройках приложения ИИ-агента -> %APPDATA%\rus-transcriber-data
-if (-not $DataDir) { $DataDir = Join-Path $env:APPDATA "$Name-data" }
+$AppDir = Join-Path $Target "app"
+$passportPath = Join-Path $Target "build-info.json"
+$operationPath = Join-Path $Target "install-operation.json"
+$layoutRecord = $null
+foreach ($candidate in @($operationPath, $passportPath)) {
+    if (-not (Test-Path -LiteralPath $candidate)) { continue }
+    try {
+        $item = Get-Item -LiteralPath $candidate -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 2000000) {
+            throw "Файл метаданных непригоден: $candidate."
+        }
+        $record = Get-Content -LiteralPath $candidate -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($record.schema -ne 1 -or $record.target_dir -ine $Target -or
+            ($candidate -eq $operationPath -and $record.action -cnotin @("prepare-app", "switch-app", "uninstall")) -or
+            ($candidate -eq $passportPath -and $record.layout -ne 1) -or
+            -not $record.data_dir -or -not [IO.Path]::IsPathRooted([string]$record.data_dir)) {
+            throw "Файл метаданных не соответствует папке программы: $candidate."
+        }
+        $layoutRecord = $record
+        break
+    } catch { Fail $_.Exception.Message }
+}
+if ($layoutRecord) {
+    if ($DataDir) {
+        $resolvedData = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir).TrimEnd("\")
+        if ($resolvedData -ine [string]$layoutRecord.data_dir) {
+            Fail "Папка данных $resolvedData расходится с привязкой установки $($layoutRecord.data_dir)."
+        }
+    }
+    $DataDir = [string]$layoutRecord.data_dir
+} elseif (-not $DataDir) {
+    if (-not $Uninstall) { Fail "Для чистой установки укажите отдельную новую или пустую папку через -DataDir." }
+    $DataDir = Join-Path $env:APPDATA "$Name-data"
+}
 $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir).TrimEnd("\")
 function Test-Inside([string]$path, [string]$root) {
     return $path.StartsWith($root.TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase)
@@ -451,240 +346,77 @@ if ($AcceptanceCopyOnly) {
 
 # ================================ УДАЛЕНИЕ ================================
 if ($Uninstall) {
-    # --- запуск из папки программы: продолжить из временной копии, чтобы не удалять работающий скрипт ---
-    if ($PSCommandPath -and $PSCommandPath.StartsWith($Target + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-        $copy = Join-Path $env:TEMP ("$Name-uninstall-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".ps1")
-        Copy-Item $PSCommandPath $copy -Force
-        $argsList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $copy, "-Uninstall",
-                      "-Target", $Target, "-DataDir", $DataDir)
-        if ($Yes) { $argsList += "-Yes" }
-        if ($RemoveData) { $argsList += "-RemoveData" }
-        if ($KeepData) { $argsList += "-KeepData" }
-        if ($RemoveConfigBackups) { $argsList += "-RemoveConfigBackups" }
-        $shell = (Get-Process -Id $PID).Path
-        & $shell @argsList
-        exit $LASTEXITCODE
-    }
-    if ($RemoveData -and $KeepData) { Fail "Укажите что-то одно: -RemoveData или -KeepData." }
-    # Папка программы с .git — это рабочая копия разработки: удаление стёрло бы незакоммиченную работу.
-    if (Test-Path -LiteralPath (Join-Path $Target ".git")) {
-        Fail ("В папке программы есть .git: $Target — это рабочая копия разработки, а не только установка.`n" +
-              "Удаление не начато, ничего не изменено. Сначала перенесите разработку в отдельный клон " +
-              "и убедитесь, что вся работа закоммичена и отправлена; затем уберите .git из папки программы.")
-    }
-    # Аудиозаписи, стенограммы, конспекты и базы с ними не удаляются никогда, даже внутри папок программы и данных.
-    $AudioExt = @(".mp3", ".wav", ".m4a", ".ogg", ".oga", ".opus", ".flac", ".aac", ".wma", ".webm",
-                  ".mp4", ".m4v", ".mkv", ".mov", ".avi", ".amr", ".3gp")
-    function Test-UserItem($item, [string[]]$extraNames) {
-        $n = $item.Name.ToLowerInvariant()
-        if ($item.PSIsContainer) {
-            if ($n.EndsWith(".rus-transcriber") -or $n.EndsWith(".review")) { return $true }
-        } else {
-            if ($AudioExt -contains $item.Extension.ToLowerInvariant()) { return $true }
-            foreach ($suffix in @(".transcript.md", ".transcript.json", ".conspect.md", ".conspect.json",
-                                  ".sqlite3", ".sqlite3-wal", ".sqlite3-shm")) {
-                if ($n.EndsWith($suffix)) { return $true }
+    if (-not $layoutRecord) { Fail "В $Target нет паспорта установки. Удаление не начато." }
+    $runtime = Join-Path $Target "runtime\python.exe"
+    $uninstallSource = if (Test-Path -LiteralPath (Join-Path $Source "install_database.py") -PathType Leaf) { $Source } else { $AppDir }
+    $tool = Join-Path $uninstallSource "install_database.py"
+    try {
+        $moduleRoot = if ($uninstallSource -eq $AppDir) { $Target } else { $Source }
+        Import-Module (Join-Path $moduleRoot "install-runtime.psm1") -ErrorAction Stop
+        $spec = Read-RuntimeSpec (Join-Path $Target "runtime-versions.json")
+        Assert-NoInstallLinks $Target
+        Assert-NoInstallLinks $DataDir
+        if (-not (Test-RuntimeOk (Join-Path $Target "runtime") $spec $runtime)) {
+            throw "Частный Python установки не прошёл проверку."
+        }
+        if (@(Get-ProgramProcesses $Target).Count) { throw "Закройте программу перед удалением." }
+    } catch { Fail $_.Exception.Message }
+    $lock = $null
+    try {
+        $lock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+        $reportText = & $runtime -B $tool --target $Target --data-dir $DataDir --uninstall-report
+        if ($LASTEXITCODE -ne 0) { Fail "Удаление не начато: проверка состава установки не пройдена." }
+        $report = $reportText | ConvertFrom-Json -ErrorAction Stop
+        Write-Host "Папка программы: $Target"
+        Write-Host "Папка данных сохраняется: $DataDir"
+        Write-Host "Будут удалены только перечисленные файлы поставки:"
+        Show-FileList @($report.files) -All
+        if (-not $Yes) {
+            if ($nonInteractive) { Fail "Для подтверждённого удаления без терминала укажите -Yes." }
+            $answer = Read-Host "Удалить перечисленные файлы? [y/N]"
+            if ($answer -notmatch '^(y|yes|д|да)$') { Write-Host "Удаление отменено."; exit 0 }
+        }
+        if (-not $SkipClaudeConfig) {
+            $claude = Select-ClaudeConfig
+            if ($claude -and -not (Get-Process -Name "Claude" -ErrorAction SilentlyContinue)) {
+                $null = & $runtime -B (Join-Path $uninstallSource "install_client.py") --config $claude --target $Target --data-dir $DataDir --remove
+                if ($LASTEXITCODE -ne 0) { Fail "Не удалось отключить Claude. Файлы программы оставлены." }
             }
         }
-        foreach ($pattern in $extraNames) { if ($n -like $pattern) { return $true } }
-        return $false
-    }
-    # Ищет файлы пользователя под $root, не заходя в ссылки (junction/symlink) и в $skipTop (окружение, кэши).
-    function Find-UserItems($root, [string[]]$skipTop, [string[]]$extraTop) {
-        $found = New-Object System.Collections.ArrayList
-        $stack = New-Object System.Collections.Stack
-        $stack.Push($root)
-        while ($stack.Count) {
-            $dir = $stack.Pop()
-            foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
-                $top = ($dir -eq $root)
-                if ($top -and ($skipTop -contains $item.Name)) {
-                    if ($item.Name -eq "cache" -and $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                        foreach ($name in @("program-backup", "pip-freeze")) {
-                            $old = Get-Item -LiteralPath (Join-Path $item.FullName $name) -Force -ErrorAction SilentlyContinue
-                            if ($old) { [void]$found.Add($old.FullName) }
-                        }
-                    }
-                    continue
-                }
-                $extra = @(); if ($top) { $extra = $extraTop }
-                if (Test-UserItem $item $extra) { [void]$found.Add($item.FullName); continue }
-                if ($item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    $stack.Push($item.FullName)
-                }
-            }
+        $resultText = & $runtime -B $tool --target $Target --data-dir $DataDir --uninstall-apply
+        if ($LASTEXITCODE -ne 0) { Fail "Удаление прервано. Проверьте сообщение и повторите удаление." }
+        $result = $resultText | ConvertFrom-Json -ErrorAction Stop
+        if ($result.remaining.Count) {
+            Write-Host "Сохранённые остатки в папке программы:"
+            Show-FileList @($result.remaining) -All
         }
-        return ,$found
-    }
-    # Удаляет дерево, не переходя по ссылкам: ссылка удаляется сама, её цель не трогается.
-    function Remove-Tree($path) {
-        $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        if (-not $item) { return }
-        if (-not $item.PSIsContainer) {
-            $item.Attributes = $item.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
-            [IO.File]::Delete($item.FullName); return
-        }
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($item.FullName); return }
-        try { [IO.Directory]::Delete($item.FullName, $true); return } catch { }
-        foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force)) { Remove-Tree $child.FullName }
-        [IO.Directory]::Delete($item.FullName)
-    }
-    # Удаляет содержимое $root, кроме найденных файлов пользователя; возвращает список сохранённого.
-    function Remove-ExceptUser($root, [string[]]$skipTop, [string[]]$extraTop) {
-        $keep = Find-UserItems $root $skipTop $extraTop
-        $failed = New-Object System.Collections.ArrayList
-        function Sweep($dir) {
-            foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
-                $p = $item.FullName
-                if ($keep -contains $p) { continue }
-                $holdsUser = $false
-                foreach ($k in $keep) { if ($k.StartsWith($p + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { $holdsUser = $true; break } }
-                if ($holdsUser) { Sweep $p; continue }
-                try { Remove-Tree $p } catch { [void]$failed.Add($p) }
-            }
-            if ($dir -ne $root -and -not @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
-                try { [IO.Directory]::Delete($dir) } catch { }
-            }
-        }
-        Sweep $root
-        if (-not $keep.Count -and -not $failed.Count) { try { [IO.Directory]::Delete($root) } catch { } }
-        return @{ kept = $keep; failed = $failed }
-    }
-    function Ask-YesNo($question, [bool]$defaultYes) {
-        $hint = "(y/N)"; if ($defaultYes) { $hint = "(Y/n)" }
-        $ans = Read-Host "$question $hint"
-        if (-not $ans) { return $defaultYes }
-        return ($ans -match '^(y|д)')
-    }
-
-    $programFound = Test-Path (Join-Path $Target "server.py")
-    $configs = @(Find-ClaudeConfig | Where-Object { Test-Path $_ })
-    $withEntry = @(); $badConfigs = @()
-    foreach ($cp in $configs) {
-        try {
-            $c = Get-Content $cp -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($c.mcpServers -and ($c.mcpServers.PSObject.Properties.Name -contains $Name)) { $withEntry += $cp }
-        } catch { $badConfigs += $cp }
-    }
-    if ($badConfigs) {
-        Fail ("Не читается файл настроек ИИ-агента (ошибка в JSON): $($badConfigs -join ', ')`n" +
-              "Исправьте его или восстановите из резервной копии рядом (*.bak-*). Ничего не изменено.")
-    }
-    $backupsBefore = @($configs | ForEach-Object { Get-ChildItem "$_.bak-*" -ErrorAction SilentlyContinue })
-
-    Write-Host "Удаление $Name" -ForegroundColor Yellow
-    # --- 1. программа не должна работать: иначе файлы заняты и удаление пройдёт наполовину ---
-    while ($programFound) {
-        $running = Get-ProgramProcesses $Target
-        if (-not $running) { break }
-        Write-Host "Программа сейчас работает (её запустило приложение ИИ-агента или идёт обработка записи):" -ForegroundColor Yellow
-        $running | ForEach-Object { Write-Host ("  {0} (PID {1})" -f $_.Name, $_.ProcessId) }
-        Write-Host "Полностью закройте приложение ИИ-агента (например, Claude Desktop: значок в трее → Quit) и дождитесь окончания обработки."
-        if ($nonInteractive) { Fail "Удаление не начато: программа работает. Ничего не изменено." }
-        $ans = Read-Host "Нажмите Enter, когда закроете, или введите q, чтобы выйти без изменений"
-        if ($ans -match '^(q|й)') { Write-Host "Удаление отменено, ничего не изменено."; exit 0 }
-    }
-
-    # --- 2. что будет сделано ---
-    Write-Host ""
-    Write-Host "Что будет удалено (с вашего подтверждения):" -ForegroundColor Cyan
-    if ($programFound) {
-        Write-Host "  • программа: $Target — код, окружение, модели и кэши (кроме старых резервов)"
-        foreach ($cp in $withEntry) { Write-Host "  • запись программы (и токен Hugging Face) в настройках ИИ-агента: $cp" }
-    } else {
-        Write-Host "  • программа в $Target не найдена — удалять нечего"
-    }
-    if (Test-Path $DataDir) {
-        Write-Host "  • служебные данные программы (спрошу отдельно): $DataDir"
-        Write-Host "    голосовые профили и словари групп, настройки и результаты теста скорости, журналы задач"
-    }
-    if ($backupsBefore) {
-        Write-Host "  • резервные копии настроек ИИ-агента, сделанные установщиком (спрошу отдельно): $($backupsBefore.Count) шт.; в них есть токен Hugging Face"
-    }
-    Write-Host "Что не удаляется никогда:" -ForegroundColor Cyan
-    Write-Host "  • ваши аудиозаписи, стенограммы и конспекты в папках программы и данных; .venv и кэш моделей считаются служебными"
-    Write-Host "  • база state.sqlite3 в папке данных (в ней хранятся стенограммы и конспекты), резервные копии и архивы выгрузки"
-    Write-Host "  • частный Python (runtime), незавершённая сборка runtime.new и старые папки резервов внутри папки программы"
-    Write-Host "  • системные Python и ffmpeg (ими могут пользоваться другие программы)"
-    Write-Host ""
-
-    $removed = @(); $kept = @(); $failed = @()
-    # --- 3. программа (по Enter — да) ---
-    if ($programFound) {
-        if ($Yes) { $doProgram = $true }
-        elseif ($nonInteractive) { Fail "Нужно подтверждение. Для удаления без вопросов: -Yes, данные: -RemoveData или -KeepData. Ничего не изменено." }
-        else { $doProgram = Ask-YesNo "Удалить программу и убрать её из настроек ИИ-агента?" $true }
-        if ($doProgram) {
-            foreach ($cp in $withEntry) {
-                Edit-ClaudeConfig $cp { param($s) $s.PSObject.Properties.Remove($Name) }
-                $removed += "запись в настройках ИИ-агента: $cp"
-            }
-            $r = Remove-ExceptUser $Target @(".venv", "cache") @(
-                "runtime", "runtime.new", "runtime.bak-*", ".venv.bak-*", ".venv.failed-*", "backup*", "_backup*")
-            $kept += $r.kept; $failed += $r.failed
-            $removed += "программа: $Target"
-        } else { Write-Host "  программа оставлена" }
-    }
-    # --- 4. служебные данные (по Enter — нет) ---
-    if (Test-Path $DataDir) {
-        if ($RemoveData) { $doData = $true }
-        elseif ($KeepData -or $nonInteractive) { $doData = $false }
-        else {
-            Write-Host "Служебные данные программы: $DataDir" -ForegroundColor Yellow
-            Write-Host "  голосовые профили участников, словари групп, настройки, журналы задач. Аудиозаписи, стенограммы,"
-            Write-Host "  конспекты, база state.sqlite3, резервные копии и архивы выгрузки останутся на месте."
-            $doData = Ask-YesNo "Удалить служебные данные? Это нельзя отменить." $false
-        }
-        if ($doData) {
-            $r = Remove-ExceptUser $DataDir @() @("exports", "_backup*", "_deleted")
-            $kept += $r.kept; $failed += $r.failed
-            $removed += "служебные данные: $DataDir"
-        } else { Write-Host "  служебные данные оставлены: $DataDir" }
-    }
-    # --- 5. резервные копии настроек ИИ-агента с токеном (по Enter — нет) ---
-    $backups = @($configs | ForEach-Object { Get-ChildItem "$_.bak-*" -ErrorAction SilentlyContinue })
-    if ($backups) {
-        if ($RemoveConfigBackups) { $doBackups = $true }
-        elseif ($nonInteractive) { $doBackups = $false }
-        else {
-            Write-Host "Резервные копии настроек ИИ-агента ($($backups.Count) шт.) содержат токен Hugging Face и прежние настройки:" -ForegroundColor Yellow
-            $backups | Select-Object -First 5 | ForEach-Object { Write-Host "  $($_.FullName)" }
-            $doBackups = Ask-YesNo "Удалить эти резервные копии?" $false
-        }
-        if ($doBackups) {
-            foreach ($b in $backups) {
-                try { Remove-Item -LiteralPath $b.FullName -Force -ErrorAction Stop; $removed += "резервная копия настроек: $($b.FullName)" }
-                catch { $failed += $b.FullName }
-            }
-        } else { Write-Host "  резервные копии настроек оставлены" }
-    }
-
-    # --- 6. итог ---
-    Write-Host ""
-    Write-Host "Итог удаления" -ForegroundColor Cyan
-    if ($removed) { $removed | ForEach-Object { Write-Host "  удалено: $_" } } else { Write-Host "  ничего не удалено" }
-    if ($kept) {
-        Write-Host "  сохранены ваши файлы ($($kept.Count)), папки вокруг них оставлены:" -ForegroundColor Green
-        $kept | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" }
-        if ($kept.Count -gt 20) { Write-Host "    … и ещё $($kept.Count - 20)" }
-    }
-    if ($failed) {
-        Write-Host "  не удалось удалить ($($failed.Count)) — файлы заняты или нет прав; удалите вручную после перезагрузки:" -ForegroundColor Red
-        $failed | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" }
-    }
-    Write-Host "  не затрагивались: аудиозаписи и результаты рядом с ними, системный Python, ffmpeg"
-    if ($removed -match "настройках ИИ-агента") { Write-Host "Перезапустите приложение ИИ-агента (например, Claude Desktop)." }
-    $tempPrefix = Join-Path $env:TEMP "$Name-uninstall-"
-    if ($PSCommandPath -and $PSCommandPath.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-    }
-    if ($failed) { exit 1 }
-    exit 0
+        exit 0
+    } catch { Fail $_.Exception.Message }
+    finally { if ($lock) { $lock.Dispose() } }
 }
+
 # ================================ УСТАНОВКА ================================
 Write-Host "Установка $Name в: $Target" -ForegroundColor Green
 # ---------- перед изменениями: что ставится и не занята ли программа ----------
-$isUpdate = Test-Path -LiteralPath (Join-Path $Target "server.py")
+$isUpdate = (Test-Path -LiteralPath $passportPath -PathType Leaf)
+if ($layoutRecord -and $layoutRecord.action -eq "uninstall") {
+    Fail "Сначала завершите начатое удаление этой установки."
+}
+if ($layoutRecord -and $layoutRecord.action -eq "prepare-app" -and
+    ($layoutRecord.source_dir -ine $Source -or $layoutRecord.copy_only -ne [bool]$AcceptanceCopyOnly)) {
+    Fail "Продолжите из прежней проверенной поставки в том же режиме."
+}
+if (-not $layoutRecord) {
+    if ((Test-Path -LiteralPath $Target) -and (
+        -not (Test-Path -LiteralPath $Target -PathType Container) -or @(Get-ChildItem -LiteralPath $Target -Force -ErrorAction Stop).Count)) {
+        Fail "Целевая папка занята, а подтверждённой установки в ней нет: $Target. Укажите пустую папку через -Target."
+    }
+    if (-not $AcceptanceCopyOnly -and (Test-Path -LiteralPath $DataDir) -and (
+        -not (Test-Path -LiteralPath $DataDir -PathType Container) -or @(Get-ChildItem -LiteralPath $DataDir -Force -ErrorAction Stop).Count)) {
+        Fail "Папка данных занята: $DataDir. Укажите пустую папку через -DataDir."
+    }
+}
 $runtimeDir = Join-Path $Target "runtime"
 $runtimePy = Join-Path $runtimeDir "python.exe"
 $venvDir = Join-Path $Target ".venv"
@@ -699,7 +431,7 @@ if (-not $AcceptanceCopyOnly) {
     } catch { Fail $_.Exception.Message }
     $srcVer = Get-ServerVersion $Source
     if ($Source -eq $Target) { $from = "запуск из папки программы" }
-    elseif ($isUpdate) { $from = "сейчас установлена " + $(if ($oldVer = Get-ServerVersion $Target) { $oldVer } else { "версия неизвестна" }) }
+    elseif ($isUpdate) { $from = "сейчас установлена " + $(if ($oldVer = Get-ServerVersion $AppDir) { $oldVer } else { "версия неизвестна" }) }
     else { $from = "новая установка" }
     Write-Host "  версия программы: $srcVer ($from)"
     $src = Get-SourceState $Source
@@ -776,6 +508,11 @@ $free = (Get-PSDrive ($drive.Substring(0,1))).Free / 1GB
 Write-Host ("  свободно на {0} {1:N1} ГБ (нужно около 8)" -f $drive, $free)
 if ($free -lt 8) { Fail "Мало места. Освободите диск или укажите -Target на другом диске." }
 
+if ($isUpdate -and -not (Test-Path -LiteralPath $operationPath)) {
+    if ($venvState -ne "ok") { Fail "Окружение существующей установки не прошло проверку." }
+    $null = & $runtimePy -B (Join-Path $Source "install_database.py") --target $Target --data-dir $DataDir --check-update
+    if ($LASTEXITCODE -ne 0) { Fail "Обновление не начато: проверка установленной копии не пройдена." }
+}
 Step "2/11" "Проверка ffmpeg (Python ставится в шаге 3 в папку программы, системный не нужен)"
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     Write-Host "  ffmpeg не найден, ставлю через winget..." -ForegroundColor Yellow
@@ -799,8 +536,35 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 } else { Write-Host "  ffmpeg найден" }
 }
 
+if ($AcceptanceCopyOnly -and $isUpdate -and -not (Test-Path -LiteralPath $operationPath)) {
+    $testPython = (Get-Command python -ErrorAction Stop).Source
+    $null = & $testPython -B (Join-Path $Source "install_database.py") --target $Target --data-dir $DataDir --check-update --copy-only
+    if ($LASTEXITCODE -ne 0) { Fail "Копия для приёмки не прошла проверку перед обновлением." }
+}
+
 Step "3/11" "Папка программы, права доступа и частный Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion)"
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
+$installLock = $null
+try {
+    $lockPath = Join-Path $Target ".install.lock"
+    try {
+        $installLock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+            [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    } catch { Fail "Другая операция установки использует папку $Target." }
+if (-not (Test-Path -LiteralPath $operationPath)) {
+    $oldManifestSha = $null
+    if ($isUpdate) { $oldManifestSha = Get-InstallFileHash $passportPath }
+    $preparing = @{
+        schema = 1; action = "prepare-app"; target_dir = $Target; data_dir = $DataDir
+        source_dir = $Source; copy_only = [bool]$AcceptanceCopyOnly; previous_manifest_sha256 = $oldManifestSha
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($preparing | ConvertTo-Json -Compress))
+    try {
+        $journalStream = [IO.File]::Open($operationPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        try { $journalStream.Write($bytes, 0, $bytes.Length); $journalStream.Flush($true) }
+        finally { $journalStream.Dispose() }
+    } catch { Fail "Не удалось записать начало операции установки." }
+}
 if (-not $insideProfile) {
     # вне профиля Windows по умолчанию дала бы право изменения всем пользователям — закрываем
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -823,172 +587,31 @@ if ($AcceptanceCopyOnly) {
         Write-Host "  уже стоит и проверен (версии и хэш sqlite3.dll совпадают)" -ForegroundColor Green
     }
 }
-if (-not $AcceptanceCopyOnly) { Remove-StrayClaudeConfig (Join-Path $env:LOCALAPPDATA "Claude-Data\claude_desktop_config.json") $Name }
-
-Step "4/11" "Копирование файлов программы"
-# buildinfo.py работает только на стандартной библиотеке: берётся Python из runtime (в режиме приёмки runtime нет — python из PATH).
-$manifestPython = $null
-if (Test-Path -LiteralPath $runtimePy) { $manifestPython = $runtimePy }
-if (-not $manifestPython) { $manifestPython = (Get-Command python -ErrorAction Stop).Source }
-if ($Source -ne $Target) {
-    # Файлы программы в корне — по маске (*.py, *.html, *.tsv, плюс README.md и install.ps1):
-    # правило одно, в buildinfo.py, новый модуль вписывать сюда не нужно. Имена только ASCII,
-    # поэтому разбор вывода не зависит от кодировки консоли. Ссылка с таким именем — отказ до копирования.
-    $rootFiles = @(& $manifestPython -B (Join-Path $Source "buildinfo.py") --source $Source --target $Target --list-root |
-        ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
-    if ($LASTEXITCODE -ne 0 -or -not $rootFiles.Count -or
-        @($rootFiles | Where-Object { $_ -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' }).Count) {
-        Fail "Не удалось составить список файлов программы в $Source (ссылка вместо файла или файлов нет). Файлы программы не скопированы."
-    }
-    # Что обновление могло бы убрать, — до любых изменений. Список составляет buildinfo.py по прежнему
-    # build-info.json: «устаревшие» — файлы, которые ставила прежняя сборка, их нет в новой и они не
-    # менялись (хэш совпадает); остальные лишние файлы только показываются. Удаляется ровно показанный
-    # здесь список (его же получает buildinfo.py при удалении). Сбой составления списка — установка не начата.
-    $stale = $null
-    $staleText = @(& $manifestPython -B (Join-Path $Source "buildinfo.py") --source $Source --target $Target --stale-report)
-    if ($LASTEXITCODE -eq 0 -and $staleText.Count) {
-        try { $stale = ($staleText -join "`n") | ConvertFrom-Json } catch { $stale = $null }
-    }
-    if (-not $stale) {
-        Fail "Не удалось составить список файлов установленной копии (buildinfo.py --stale-report). Установка не начата, ничего не изменено."
-    }
-    # Ссылка (junction/symlink) в tools/tests/examples/docs: копирование писало бы сквозь неё в чужую папку.
-    # Прежний установщик стирал такие папки целиком; теперь они не стираются, поэтому отказ до копирования.
-    $linkList = @($stale.links)
-    if ($linkList.Count) {
-        Write-Host "  в папке программы есть ссылки (junction/symlink) или файлы-заглушки облачных папок (например, OneDrive: «только в облаке») в местах, куда пишет обновление ($($linkList.Count)):" -ForegroundColor Red
-        Show-FileList $linkList -All
-        Fail ("Установка не начата, ничего не изменено. Копирование писало бы сквозь ссылки в другие папки. " +
-              "Уберите ссылки (удаляйте саму ссылку, не её содержимое) или замените их обычными папками; файлы-заглушки облачной папки (OneDrive) сделайте доступными на этом компьютере или держите папку программы вне облачной папки; затем запустите снова.")
-    }
-    $pruneStale = $false; $pruneExtra = $false
-    if ($stale) {
-        $goneList = @($stale.stale); $changedList = @($stale.modified)
-        $unknownList = @($stale.unknown); $rootList = @($stale.root_unknown)
-        if ($goneList.Count) {
-            if ($KeepStaleFiles) {
-                Write-Host "  устаревшие файлы прежней сборки ($($goneList.Count)): были в её build-info.json, в новой версии их нет, после установки не менялись — оставлены (-KeepStaleFiles):" -ForegroundColor Yellow
-                Show-FileList $goneList -All
-            } else {
-                Write-Host "  устаревшие файлы прежней сборки ($($goneList.Count)): они были в её build-info.json, в новой версии их нет, после установки не менялись — будут удалены (чтобы оставить: -KeepStaleFiles):" -ForegroundColor Yellow
-                Show-FileList $goneList -All
-                $pruneStale = $true
-            }
-        } elseif (-not $stale.manifest) {
-            Write-Host "  прежнего build-info.json нет (или он не читается): какие файлы ставила прежняя сборка, неизвестно — устаревшие файлы автоматически не удаляются (лишние в tools/tests/examples удаляет только -ExtraFiles Delete или ответ «да»)" -ForegroundColor DarkGray
-        }
-        if ($changedList.Count) {
-            Write-Host "  файлы прежней сборки, которых нет в новой версии, но вы их изменили — оставлены ($($changedList.Count)):" -ForegroundColor Yellow
-            Show-FileList $changedList
-        }
-        if ($rootList.Count) {
-            Write-Host "  в корне папки программы есть файлы, которых нет в новой версии и которых прежняя сборка не ставила — оставлены, установщик их не удаляет ($($rootList.Count)):" -ForegroundColor Yellow
-            Show-FileList $rootList
-        }
-        if ($unknownList.Count) {
-            $extraMode = Get-ExtraFilesMode $ExtraFiles $nonInteractive
-            if ($extraMode -ne "Keep") {
-                Write-Host "  в папках tools/tests/examples есть файлы, которых нет в комплекте программы и которых прежняя сборка не ставила ($($unknownList.Count)):" -ForegroundColor Yellow
-                Show-FileList $unknownList -All
-                Write-Host "  возможно, это ваши файлы; если это старые тесты, они попадут в самопроверку (self_check)" -ForegroundColor Yellow
-            }
-            if ($extraMode -eq "Ask") {
-                $ans = Read-Host "  Удалить эти файлы? y или да — удалить, Enter или n — оставить (y/N)"
-                $extraMode = Get-ExtraFilesAnswer $ans
-            }
-            if ($extraMode -eq "Delete") { $pruneExtra = $true; Write-Host "  будут удалены (-ExtraFiles Delete или ответ y)" -ForegroundColor Yellow }
-            elseif ($extraMode -eq "Keep") { Write-Host "  файлов в tools/tests/examples, которых нет в комплекте, оставлено: $($unknownList.Count) (-ExtraFiles Keep или ответ n)" -ForegroundColor DarkGray }
-            else { Write-Host "  файлы оставлены; чтобы удалить: -ExtraFiles Delete" -ForegroundColor DarkGray }
-        }
-    }
-    Sync-NameCase $Source $Target -Only $rootFiles
-    foreach ($f in $rootFiles) {
-        Copy-Checked (Join-Path $Source $f) (Join-Path $Target $f) -Literal
-    }
-    $docsTarget = Join-Path $Target "docs"
-    New-Item -ItemType Directory -Path $docsTarget -Force | Out-Null
-    Copy-Checked (Join-Path $Source "docs\model-download-certificate.md") (Join-Path $docsTarget "model-download-certificate.md")
-    Copy-Checked (Join-Path $Source "docs\2026-11-17-p3-workflow-handoff.md") (Join-Path $docsTarget "2026-11-17-p3-workflow-handoff.md")
-    Copy-Checked (Join-Path $Source "docs\2026-11-17-p4-opencode-openai-handoff.md") (Join-Path $docsTarget "2026-11-17-p4-opencode-openai-handoff.md")
-    Copy-Checked (Join-Path $Source "docs\2026-11-17-p5-screen-handoff.md") (Join-Path $docsTarget "2026-11-17-p5-screen-handoff.md")
-    Copy-Checked (Join-Path $Source "docs\guide-install.md") (Join-Path $docsTarget "guide-install.md")
-    Copy-Checked (Join-Path $Source "docs\guide-usage.md") (Join-Path $docsTarget "guide-usage.md")
-    Copy-Checked (Join-Path $Source "docs\guide-processing.md") (Join-Path $docsTarget "guide-processing.md")
-    Copy-Checked (Join-Path $Source "docs\guide-cards.md") (Join-Path $docsTarget "guide-cards.md")
-    Copy-Checked (Join-Path $Source "docs\guide-voices.md") (Join-Path $docsTarget "guide-voices.md")
-    Copy-Checked (Join-Path $Source "docs\guide-data.md") (Join-Path $docsTarget "guide-data.md")
-    Copy-Checked (Join-Path $Source "docs\guide-settings.md") (Join-Path $docsTarget "guide-settings.md")
-    Copy-Checked (Join-Path $Source "docs\guide-tests.md") (Join-Path $docsTarget "guide-tests.md")
-    Copy-Checked (Join-Path $Source "docs\guide-mcp-clients.md") (Join-Path $docsTarget "guide-mcp-clients.md")
-    # tools — проверка качества и check_repo.py; tests — для самопроверки (self_check);
-    # examples — вымышленный пример группы. Это копии комплекта программы: файлы комплекта
-    # перезаписываются поверх. Папки целиком установщик не удаляет: лишнее убирается только
-    # по списку (см. выше) и только файлами, без перехода по ссылкам.
-    foreach ($sub in @("tools", "tests", "examples")) {
-        $sd = Join-Path $Source $sub
-        if (-not (Test-Path $sd)) { continue }
-        $dd = Join-Path $Target $sub
-        New-Item -ItemType Directory -Path $dd -Force | Out-Null
-        Sync-NameCase $sd $dd
-        Copy-Tree $sd $dd
-    }
-    # Удаление по показанному списку: buildinfo.py получает его на входе, пересчитывает кандидатов и удаляет
-    # только пересечение (имя, появившееся после копирования, не удаляется), проверяет каждое имя, удаляет
-    # только обычные файлы внутри папки программы и не заходит в ссылки (junction/symlink).
-    # После любой ошибки копирования ничего не удаляется. Список передаётся файлом без BOM: через конвейер
-    # Windows PowerShell 5.1 в консоли с кодовой страницей 65001 дописывает BOM в начало ввода программы.
-    $shownFile = Join-Path ([IO.Path]::GetTempPath()) ("rus-transcriber-shown-" + [guid]::NewGuid().ToString("N") + ".json")
-    if ($pruneStale -or $pruneExtra) { WriteUtf8NoBom $shownFile ($staleText -join "`n") }
-    foreach ($kind in @(@{ run = $pruneStale; arg = "stale"; what = "устаревших файлов прежней сборки" },
-                        @{ run = $pruneExtra; arg = "unknown"; what = "лишних файлов в tools/tests/examples" })) {
-        if (-not $kind.run) { continue }
-        if ($script:CopyFailed) {
-            Write-Host "  удаление $($kind.what) не выполнено: копирование прошло с ошибками (см. выше)" -ForegroundColor Yellow
-            $script:InstallProblems += "удаление $($kind.what) не выполнено из-за ошибок копирования"
-            continue
-        }
-        $pruneText = @(& $manifestPython -B (Join-Path $Source "buildinfo.py") --source $Source --target $Target --prune $kind.arg --shown-file $shownFile)
-        $pruned = $null
-        if ($LASTEXITCODE -eq 0 -and $pruneText.Count) { try { $pruned = ($pruneText -join "`n") | ConvertFrom-Json } catch { $pruned = $null } }
-        if (-not $pruned) {
-            Write-Host "  не удалось удалить список $($kind.what): ничего не удалено" -ForegroundColor Red
-            $script:InstallProblems += "не удалось удалить список $($kind.what)"
-            continue
-        }
-        Write-Host "  удалено $($kind.what): $(@($pruned.removed).Count)" -ForegroundColor Green
-        if (@($pruned.failed).Count) {
-            Write-Host "  не удалось удалить ($(@($pruned.failed).Count); файл только для чтения, занят или стал ссылкой) — остаются в build-info.json, при следующем обновлении их предложат удалить снова:" -ForegroundColor Yellow
-            Show-FileList @($pruned.failed) -All
-            $script:InstallProblems += "не удалось удалить $(@($pruned.failed).Count) $($kind.what)"
-        }
-        if (@($pruned.skipped).Count) {
-            Write-Host "  после копирования появились кандидаты, которых человеку не показывали — оставлены ($(@($pruned.skipped).Count)):" -ForegroundColor Yellow
-            Show-FileList @($pruned.skipped) -All
-        }
-        if (@($pruned.gone).Count) {
-            Write-Host "  показанные файлы больше не кандидаты (стали частью комплекта или исчезли) — не тронуты ($(@($pruned.gone).Count)):" -ForegroundColor Yellow
-            Show-FileList @($pruned.gone) -All
-        }
-    }
-    if (Test-Path -LiteralPath $shownFile) { Remove-Item -LiteralPath $shownFile -Force -ErrorAction SilentlyContinue }
-    # данные (профили, словари, настройки, задачи) лежат в папке данных, установщик их не копирует и не трогает
-} else { Write-Host "  запуск из папки программы, копировать нечего" }
-# Generate provenance from the checked source, not from a nonexistent .git in the installation.
-$buildSummary = & $manifestPython -B (Join-Path $Target "buildinfo.py") --source $Source --target $Target
-if ($LASTEXITCODE -ne 0) { Fail "Не удалось проверить состав установленной сборки" }
-Write-Host "  сборка: $buildSummary"
-Set-Location $Target
+Step "4/11" "Подготовка проверенной копии app.new"
+$manifestPython = if ($AcceptanceCopyOnly) { (Get-Command python -ErrorAction Stop).Source } else { $runtimePy }
+$buildTool = Join-Path $Source "buildinfo.py"
+if (-not (Test-Path -LiteralPath (Join-Path $Target "app.new")) -and
+    (-not $layoutRecord -or $layoutRecord.action -ne "switch-app")) {
+    $null = & $manifestPython -B $buildTool --source $Source --target $Target --stage-app
+    if ($LASTEXITCODE -ne 0) { Fail "Не удалось подготовить копию app.new. Действующая копия не заменена." }
+}
+$publishTool = Join-Path $Source "install_database.py"
+$publishArgs = @("--source", $Source, "--target", $Target, "--data-dir", $DataDir)
+if ($AcceptanceCopyOnly) {
+    $buildSummary = & $manifestPython -B $publishTool @publishArgs --copy-only
+    if ($LASTEXITCODE -ne 0) { Fail "Не удалось опубликовать копию для приёмки." }
+    Write-Host "  сборка: $buildSummary"
+    exit 0
+}
 
 # все кэши — внутри папки программы
 $env:PIP_CACHE_DIR = Join-Path $Target "cache\pip"
 $env:HF_HOME       = Join-Path $Target "cache\huggingface"
 $env:TORCH_HOME    = Join-Path $Target "cache\torch"
 
-if ($AcceptanceCopyOnly) {
-    Write-Host "  режим приёмки: venv, зависимости и HF-проверки пропущены"
-} else {
 Step "5/11" "Виртуальное окружение"
 $py = Join-Path $Target ".venv\Scripts\python.exe"
+if (-not $isUpdate -or $venvState -ne "ok") {
 # версии установленных пакетов (по имени дистрибутива; пустая строка — не установлен)
 function Get-PkgVersions([string[]]$names) {
     $code = "import importlib.metadata as m,sys;d={(x.metadata['Name'] or '').lower().replace('_','-'):x.version for x in m.distributions()};[print(n+'='+d.get(n,'')) for n in sys.argv[1:]]"
@@ -1040,6 +663,7 @@ if ($ov -ne "2025.4.1") {
 # после смены версии OpenVINO сохранённые модели Whisper пересоберутся при первом запуске (это нормально)
 # словарь русского языка: свободные ответы в карточках — отличать опечатку от настоящего слова
 & $py -m pip install pymorphy3 pymorphy3-dicts-ru; Check-Pip "pymorphy3"
+}
 # Окружение должно работать именно на runtime программы: тот же Python и та же SQLite, что закреплены
 $venvFacts = Get-RuntimeFacts $py $RuntimeSpec.SqliteDllPath
 if (-not ($venvFacts -and $venvFacts.base -ieq $runtimeDir -and $venvFacts.python -eq $RuntimeSpec.PythonVersion -and $venvFacts.sqlite -eq $RuntimeSpec.SqliteVersion -and [bool]$venvFacts.dll_ok)) {
@@ -1060,113 +684,42 @@ if ($nonIntel) {
     Write-Host "  Задействовать видеокарту можно через DirectML (пакет onnxruntime-directml) — замена пакета по согласованию: bench.py --only dml-gpu,whisper-dml" -ForegroundColor DarkGray
 }
 
-Step "8/11" "База записей"
-Write-Host "  установщик не меняет папку данных. Для подготовки базы новой установки запустите отдельно:"
-Write-Host ("  `$env:RUS_TRANSCRIBER_DATA='{0}'; & '{1}' '{2}\rt.py' db-init" -f
-    $DataDir.Replace("'", "''"), $py.Replace("'", "''"), $Target.Replace("'", "''"))
-Step "9/11" "Токен Hugging Face"
-if ($isUpdate -or $venvState -eq "ok") {
-    Write-Host "  при обновлении сохранённый токен и настройки приложения остаются на месте"
-    $SkipClaudeConfig = $true
-} elseif (-not $SkipClaudeConfig) {
-$savedToken = ""
-foreach ($cp in (Find-ClaudeConfig)) {
-    if (Test-Path $cp) {
-        try {
-            $saved = (Get-Content $cp -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers.$Name
-            if ($saved -and $saved.env -and $saved.env.HF_TOKEN -and
-                $saved.env.HF_TOKEN -ne "ВСТАВЬТЕ_СЮДА_hf_ТОКЕН") { $savedToken = [string]$saved.env.HF_TOKEN }
-        } catch { }
-    }
-}
-$tokenMode = Get-TokenMode $Token ([bool]$KeepSavedToken) $savedToken $nonInteractive
-if ($tokenMode -eq "ask") {
-    $hint = if ($savedToken) { "Enter — оставить сохранённый токен" } else { "Enter — пропустить" }
-    $sec = Read-Host "Вставьте токен Hugging Face (hf_..., тип Read). $hint" -AsSecureString
-    if ($sec) { $Token = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)) }
-}
-$Token = ([string]$Token).Trim()
-if ($Token) {
-    $h = @{ Authorization = "Bearer $Token" }
-    try {
-        $who = Invoke-RestMethod "https://huggingface.co/api/whoami-v2" -Headers $h -TimeoutSec 20
-        Write-Host "  токен рабочий, пользователь: $($who.name)"
-        try {
-            Invoke-WebRequest "https://huggingface.co/pyannote/speaker-diarization-community-1/resolve/main/config.yaml" `
-                -Headers $h -Method Head -UseBasicParsing -TimeoutSec 20 | Out-Null
-            Write-Host "  доступ к pyannote community-1 есть"
-        } catch {
-            Write-Host ("  нет доступа к модели pyannote: откройте https://huggingface.co/pyannote/speaker-diarization-community-1`n" +
-                        "  и примите условия (кнопка вверху страницы), потом всё заработает без переустановки") -ForegroundColor Yellow
+Step "8/11" "Публикация программы и базы записей"
+$buildSummary = & $manifestPython -B $publishTool @publishArgs
+if ($LASTEXITCODE -ne 0) { Fail "Публикация прервана. Состояние операции сохранено в папке программы." }
+Write-Host "  сборка: $buildSummary"
+Set-Location $AppDir
+Step "9/11" "Выбор настроек Claude Desktop"
+$claudePath = if (-not $SkipClaudeConfig) { Select-ClaudeConfig }
+Step "10/11" "Подключение к Claude Desktop"
+if ($claudePath) {
+    if ($nonInteractive -and (Get-Process -Name "Claude" -ErrorAction SilentlyContinue)) {
+        Write-Host "Программа установлена. Подключение пропущено: закройте Claude Desktop и повторите настройку." -ForegroundColor Yellow
+    } else {
+        while (Get-Process -Name "Claude" -ErrorAction SilentlyContinue) {
+            $null = Read-Host "Закройте Claude Desktop полностью и нажмите Enter"
+            Start-Sleep -Seconds 2
         }
-    } catch { Write-Host "  токен не принят Hugging Face — проверьте, что скопировали его целиком" -ForegroundColor Yellow }
-} elseif ($savedToken) {
-    Write-Host "  пропущено: останется сохранённый токен из настроек приложения ИИ-агента" -ForegroundColor DarkGray
-} else {
-    Write-Host "  пропущено: допишите HF_TOKEN в настройки приложения ИИ-агента позже (см. docs/guide-install.md, шаг 2)" -ForegroundColor Yellow
-}
-}
-}
-
-Step "10/11" "Подключение к приложению ИИ-агента (например, Claude Desktop)"
-if ($nonInteractive -and -not $SkipClaudeConfig -and (Get-Process -Name "Claude" -ErrorAction SilentlyContinue)) {
-    # без терминала некому закрыть приложение и нажать Enter: раньше здесь был бесконечный цикл
-    Write-Host ("  пропущено: приложение ИИ-агента запущено, а терминала нет. Если запись нужна — закройте приложение " +
-                "и запустите установщик ещё раз в терминале (или с -SkipClaudeConfig, если запись уже есть)") -ForegroundColor Yellow
-    $SkipClaudeConfig = $true
-} elseif ($SkipClaudeConfig) {
-    Write-Host "  пропущено (-SkipClaudeConfig)"
-}
-if (-not $SkipClaudeConfig) {
-    # Приложение при выходе сохраняет настройки поверх файла и затирает нашу запись,
-    # поэтому писать можно только при полностью закрытом приложении.
-    while (Get-Process -Name "Claude" -ErrorAction SilentlyContinue) {
-        Write-Host "  Приложение ИИ-агента (например, Claude Desktop) запущено. Закройте его полностью: правой кнопкой по значку в трее → Quit (Выход)." -ForegroundColor Yellow
-        $null = Read-Host "  Когда закроете, нажмите Enter"
-        Start-Sleep -Seconds 2
-    }
-    $server = Join-Path $Target "server.py"
-    $entry = [pscustomobject]@{ command = [string]$py; args = @([string]$server); env = [pscustomobject]@{ HF_TOKEN = $(if ($Token) { $Token } else { "ВСТАВЬТЕ_СЮДА_hf_ТОКЕН" }); RUS_TRANSCRIBER_DATA = [string]$DataDir } }
-    foreach ($cp in (Find-ClaudeConfig)) {
-        Edit-ClaudeConfig $cp {
-            param($s)
-            $old = $s.$Name
-            $new = $entry | Select-Object command, args, env
-            $new.env = $entry.env | Select-Object HF_TOKEN, RUS_TRANSCRIBER_DATA
-            if ($old -and $old.env -and $old.env.HF_TOKEN -and $old.env.HF_TOKEN -ne "ВСТАВЬТЕ_СЮДА_hf_ТОКЕН") {
-                $new.env.HF_TOKEN = $old.env.HF_TOKEN
+        $oldInstallToken = $env:RUS_TRANSCRIBER_INSTALL_TOKEN
+        try {
+            $env:RUS_TRANSCRIBER_INSTALL_TOKEN = if ($KeepSavedToken) { $null } else { ([string]$Token).Trim() }
+            $result = & $manifestPython -B (Join-Path $AppDir "install_client.py") --config $claudePath --target $Target --data-dir $DataDir
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Программа установлена. Подключение Claude нужно повторить: $claudePath." -ForegroundColor Yellow
+                $script:InstallProblems += "не удалось обновить настройки Claude"
+            } elseif ($result -eq "changed") {
+                Write-Host "Подключение Claude записано: $claudePath"
             }
-            $s | Add-Member -NotePropertyName $Name -NotePropertyValue $new -Force
-        }
-        $chk = $null
-        try { $chk = (Get-Content $cp -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers.$Name } catch { }
-        if ($chk -and ([string]$chk.args[0]) -eq $server) { Write-Host "  записано и проверено: $cp" -ForegroundColor Green }
-        else { Fail "Запись в $cp не сохранилась. Пришлите этот файл (без токена) для разбора." }
+        } finally { $env:RUS_TRANSCRIBER_INSTALL_TOKEN = $oldInstallToken }
     }
-    Write-Host "  Теперь запустите приложение ИИ-агента (например, Claude Desktop)." -ForegroundColor Yellow
-}
-
-if ($AcceptanceCopyOnly) {
-    Write-Host "Копирование runtime-файлов для приёмки завершено; зависимости и настройки не менялись."
-    if ($script:InstallProblems.Count) {
-        Write-Host "Но не всё удалось (код выхода 2):" -ForegroundColor Yellow
-        $script:InstallProblems | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
-        exit 2
-    }
-    exit 0
-}
-
-# старые кэши от первой версии в профиле можно удалить
-$old = @("$env:USERPROFILE\.cache\gigaam", "$env:USERPROFILE\.cache\huggingface") | Where-Object { Test-Path $_ }
-if ($old) {
-    Write-Host "`nНайдены кэши прошлой установки (их можно удалить, если они не нужны другим программам):" -ForegroundColor DarkGray
-    $old | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
+} elseif ($SkipClaudeConfig) {
+    Write-Host "Подключение Claude пропущено (-SkipClaudeConfig)."
 }
 
 Step "11/11" "Самопроверка (тесты в отдельной временной папке, проверка файлов, морфология)"
 $selfCheckOk = $true
 if ($SkipSelfCheck) {
-    Write-Host "  пропущено (-SkipSelfCheck); запустить позже: & '$py' '$Target\selfcheck.py'"
+    Write-Host "  пропущено (-SkipSelfCheck); запустить позже: & '$py' '$AppDir\selfcheck.py'"
 } else {
     # selfcheck.py сам изолирует папку данных и TEMP для тестов; настоящие данные не трогаются
     # «12 мин» — TESTS_TIMEOUT в selfcheck.py (сверяет tests/test_selfcheck.py)
@@ -1176,7 +729,7 @@ if ($SkipSelfCheck) {
     try {
         [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
         $env:PYTHONUTF8 = "1"; $env:PYTHONIOENCODING = "utf-8"
-        $raw = (& $py -B (Join-Path $Target "selfcheck.py") 2>$null) -join "`n"
+        $raw = (& $py -B (Join-Path $AppDir "selfcheck.py") 2>$null) -join "`n"
     } finally {
         [Console]::OutputEncoding = $prevEnc; $env:PYTHONUTF8 = $prevUtf8; $env:PYTHONIOENCODING = $prevIo
     }
@@ -1184,13 +737,13 @@ if ($SkipSelfCheck) {
     try { $sc = $raw | ConvertFrom-Json } catch { }
     if (-not $sc) {
         $selfCheckOk = $false
-        Write-Host "  самопроверка не дала результата; запустите вручную: & '$py' '$Target\selfcheck.py'" -ForegroundColor Yellow
+        Write-Host "  самопроверка не дала результата; запустите вручную: & '$py' '$AppDir\selfcheck.py'" -ForegroundColor Yellow
     } else {
         $selfCheckOk = [bool]$sc.ok
         $t = $sc.tests
         if ($t -and $t.error) {
             # тесты не запустились или не уложились в предел: чисел нет, причина — текстом
-            Write-Host "  самопроверка: $($t.error); запустите вручную: & '$py' '$Target\selfcheck.py'" -ForegroundColor Yellow
+            Write-Host "  самопроверка: $($t.error); запустите вручную: & '$py' '$AppDir\selfcheck.py'" -ForegroundColor Yellow
         } else {
             $line = "  {0}: тестов {1}, падений {2}, ошибок {3}, пропусков {4}" -f $sc.summary, $t.ran, $t.failures, $t.errors, $t.skipped
             # Ожидаемые падения (@unittest.expectedFailure) — известные ограничения, не падения; показываются отдельно
@@ -1227,9 +780,9 @@ try {
 } catch { Write-Host "  не удалось дописать runtime-info.json: $($_.Exception.Message)" -ForegroundColor DarkGray }
 
 Write-Host "`nГотово. Программа, модели и кэши: $Target" -ForegroundColor Green
-Write-Host "Личные данные: $DataDir (установщик их не меняет)" -ForegroundColor Green
+Write-Host "Папка данных: $DataDir" -ForegroundColor Green
 Write-Host "Дальше — тест скорости. Попросите ИИ-агента (например, Claude Desktop): «запусти тест скорости на C:\...\запись.mp3»,"
-Write-Host "или вручную:  `$env:HF_TOKEN='hf_...'; & '$py' '$Target\bench.py' 'C:\путь\к\записи.mp3'"
+Write-Host "или вручную:  `$env:HF_TOKEN='hf_...'; & '$py' '$AppDir\bench.py' 'C:\путь\к\записи.mp3'"
 if ($isUpdate) { Write-Host "После обновления перезапустите приложение ИИ-агента (например, Claude Desktop), чтобы сервер подхватил новые файлы." -ForegroundColor Yellow }
 if (-not $selfCheckOk) {
     Write-Host "Установка завершена, но самопроверка нашла проблемы (см. шаг 11). Код выхода 2." -ForegroundColor Yellow
@@ -1240,3 +793,7 @@ if ($script:InstallProblems.Count) {
 }
 if (-not $selfCheckOk) { exit 2 }
 if ($script:InstallProblems.Count) { exit 2 }
+} catch { Fail $_.Exception.Message }
+finally {
+    if ($installLock) { $installLock.Dispose() }
+}

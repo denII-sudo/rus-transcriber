@@ -176,18 +176,11 @@ class InstallerOrderTests(unittest.TestCase):
         fail = self.text[self.at('function Fail'):self.at('function Check')]
         self.assertIn('exit 1', fail)
 
-    def test_stray_claude_config_is_removed_only_after_the_runtime_is_ready(self):
-        """T303-110/112: файл настроек в корне Claude-Data трогается после отказов и после подготовки runtime."""
-        call = "Remove-StrayClaudeConfig (Join-Path $env:LOCALAPPDATA"
-        self.assertEqual(self.text.count(call), 1)
-        self.assertEqual(self.text.count("Claude-Data\claude_desktop_config.json"), 1)     # только этот вызов
-        at = self.text.index(call)
-        self.assertGreater(at, self.text.index("$venvState = Get-InstallEnvironment $Target $RuntimeSpec"))
-        prepared = self.at('catch { Fail "Не удалось подготовить частный Python', self.at('Step "3/11"'))
-        self.assertGreater(at, prepared)
-        self.assertLess(at, self.at('Step "4/11"'))
-        self.assertIn("if (-not $AcceptanceCopyOnly) { " + call, self.text)
-        self.assertNotIn("Remove-Item $stray", self.text)
+    def test_install_does_not_remove_stray_config_or_full_backups(self):
+        self.assertNotIn("Remove-StrayClaudeConfig", self.text)
+        self.assertNotIn("Claude-Data\\claude_desktop_config.json", self.text)
+        publish = self.at('Step "8/11"')
+        self.assertLess(publish, self.at('Select-ClaudeConfig', self.at('Step "9/11"')))
 
     def test_runtime_is_ready_before_copying_and_venv_is_ready_before_pip(self):
         build = self.at('Initialize-PrivateRuntime $runtimeDir $runtimeDownloads $RuntimeSpec', self.at('Step "3/11"'))

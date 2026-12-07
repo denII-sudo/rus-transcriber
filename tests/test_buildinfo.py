@@ -344,24 +344,13 @@ class BuildTests(unittest.TestCase):
         (self.target / "tools/check.py").write_text("changed", encoding="utf-8")
         self.assertEqual(buildinfo.identity(self.target)["source_state"], "dirty")
 
-    def test_installer_takes_root_list_from_buildinfo(self):
+    def test_installer_stages_delivery_with_buildinfo_and_checks_exit(self):
         text = (REPO / "install.ps1").read_text(encoding="utf-8-sig")
         step = text[text.index('Step "4/11"'):text.index('Step "5/11"')]
-        self.assertNotRegex(step, r'@\(\s*"[A-Za-z0-9_]+\.py"', "hard-coded root file list is back")
-        listing = step.index('(Join-Path $Source "buildinfo.py") --source $Source --target $Target --list-root')
-        self.assertLess(step.index("$manifestPython = $runtimePy"), listing)
-        checked = step[listing:step.index("foreach ($f in $rootFiles)")]
-        self.assertIn("$LASTEXITCODE -ne 0", checked)
-        self.assertIn("-not $rootFiles.Count", checked)
-        self.assertIn("'^" + buildinfo.ROOT_NAME.pattern + "$'", checked)
-        self.assertIn("Fail ", checked)
-        docs = {name.replace("\\", "/") for name in
-                re.findall(r'docs\\[A-Za-z0-9_.\\-]+\.md', text)}
-        self.assertEqual(docs, set(buildinfo.DOC_FILES))
-        support = re.search(r'foreach \(\$sub in @\((.*?)\)\)', text, re.S)
-        self.assertIsNotNone(support)
-        self.assertEqual(tuple(re.findall(r'"([^"]+)"', support.group(1))),
-                         buildinfo.SUPPORT_DIRS)
+        self.assertIn('Join-Path $Source "buildinfo.py"', step)
+        self.assertIn('--source $Source --target $Target --stage-app', step)
+        self.assertIn('$LASTEXITCODE -ne 0', step)
+        self.assertNotIn('--prune', step)
 
     def test_repository_root_ships_tracked_program_files(self):
         if not (REPO / ".git").exists() or not shutil.which("git"):

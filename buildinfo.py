@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 
 MANIFEST = "build-info.json"
 INSTALL_OPERATION = "install-operation.json"
@@ -92,7 +93,7 @@ def root_files(here):
     return tuple(sorted(names))
 
 
-def delivery_hashes(here, root=None):
+def delivery_hashes(here, root=None, *, include=None):
     """Only the agreed installation payload; never traverse worktrees or data.
 
     root limits top-level program files to these names: an installation keeps root
@@ -120,7 +121,7 @@ def delivery_hashes(here, root=None):
             dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not d.startswith("."))
             names.extend((parent / n).relative_to(here).as_posix()
                          for n in files if not n.endswith((".pyc", ".pyo")) and not n.startswith("."))
-    return {n: file_hash(here / n) for n in sorted(names)}
+    return {n: file_hash(here / n) for n in sorted(names) if include is None or n in include}
 
 
 def payload_hash(files):
@@ -189,7 +190,7 @@ def _installed_hashes(root, files):
     app = root / "app"
     if _linked(app) or not app.is_dir():
         raise ValueError("invalid application directory")
-    result = delivery_hashes(app, root=set(files) - set(INSTALL_ROOT_FILES))
+    result = delivery_hashes(app, include=files)
     for name in INSTALL_ROOT_FILES:
         if name in files and _regular_file(root / name):
             result[name] = file_hash(root / name)
@@ -217,6 +218,24 @@ def installed_data_dir(application):
     if data is None or data.get("layout") != INSTALL_LAYOUT:
         raise RuntimeError(f"Паспорт установки недоступен или не соответствует папке программы: {root}.")
     return Path(data["data_dir"])
+
+
+def application_data_directory(application):
+    application = Path(application)
+    program = installation_root(application)
+    explicit = os.environ.get("RUS_TRANSCRIBER_DATA", "").strip()
+    if explicit:
+        data = Path(explicit).expanduser()
+    elif program != application:
+        data = installed_data_dir(application)
+    elif os.name == "nt":
+        data = Path.home() / "AppData" / "Roaming" / "rus-transcriber-data"
+    else:
+        data = Path.home() / ".local" / "share" / "rus-transcriber-data"
+    resolved = data.resolve()
+    if resolved == program or program in resolved.parents or (program != application and resolved in program.parents):
+        raise RuntimeError(f"Папка данных {resolved} пересекается с папкой программы {program}.")
+    return data.absolute()
 
 
 def verify_application_start(application):
@@ -318,7 +337,65 @@ def stage_application(source, target):
     return payload_hash(files)
 
 
-def begin_application_switch(source, target, data_dir):
+def _preserve_application_files(current, staged, old_files, new_files):
+    old_names = {name.casefold() for name in old_files}
+    new_names = {name.casefold() for name in new_files}
+
+    def read_error(error):
+        raise error
+
+    for folder, directories, files in os.walk(current, followlinks=False, onerror=read_error):
+        parent = Path(folder)
+        for name in (*directories, *files):
+            if _linked(parent / name):
+                raise ValueError(f"В папке приложения есть ссылка: {parent / name}")
+        destination = staged / parent.relative_to(current)
+        if destination != staged:
+            destination.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            src = parent / name
+            relative = src.relative_to(current).as_posix().casefold()
+            if relative in old_names:
+                continue
+            if relative in new_names:
+                raise ValueError(f"Файл пользователя совпадает с файлом новой поставки: {src}")
+            if not _regular_file(src):
+                raise ValueError(f"Путь к файлу пользователя недоступен: {src}")
+            dest = destination / name
+            if _regular_file(dest) and file_hash(dest) == file_hash(src):
+                continue
+            with src.open("rb") as stream, dest.open("xb") as out:
+                shutil.copyfileobj(stream, out)
+            if file_hash(dest) != file_hash(src):
+                raise ValueError(f"Файл пользователя изменился при копировании: {src}")
+
+
+def write_operation_record(path, record, *, replace=False):
+    if not replace:
+        with path.open("x", encoding="utf-8") as journal:
+            json.dump(record, journal)
+            journal.flush()
+            os.fsync(journal.fileno())
+        return
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as journal:
+        temp = Path(journal.name)
+        try:
+            json.dump(record, journal)
+            journal.flush()
+            os.fsync(journal.fileno())
+        except BaseException:
+            journal.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        if not _regular_file(path):
+            raise ValueError("the installation journal is not a regular file")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def begin_application_switch(source, target, data_dir, *, bootstrap=False, preparation=None):
     """Switch verified app directories while leaving launch blocked for final installation checks."""
     source, target = _application_directories(source, target)
     data_dir = _verify_data_dir(target, data_dir)
@@ -326,10 +403,13 @@ def begin_application_switch(source, target, data_dir):
     if _linked(staged) or not staged.is_dir() or previous.exists() or _linked(previous):
         raise ValueError("invalid or already used application staging directories")
     operation = target / INSTALL_OPERATION
-    if operation.exists() or _linked(operation):
-        raise FileExistsError(operation)
+    if preparation is None:
+        if operation.exists() or _linked(operation):
+            raise FileExistsError(operation)
+    elif not _regular_file(operation) or json.loads(operation.read_text(encoding="utf-8")) != preparation:
+        raise ValueError("the preparation journal changed")
     files = _application_files(source)
-    if delivery_hashes(staged) != files:
+    if delivery_hashes(staged, include=files) != files:
         raise ValueError("staged payload differs from source")
 
     manifest = _manifest(target)
@@ -341,8 +421,14 @@ def begin_application_switch(source, target, data_dir):
             raise ValueError("data directory differs from the installation manifest")
         if _installed_hashes(target, manifest["files"]) != manifest["files"]:
             raise ValueError("installed delivery has changed")
-    elif set(target.iterdir()) != {staged}:
-        raise ValueError("occupied target is not a clean installation")
+        _preserve_application_files(current, staged, manifest["files"], files)
+    else:
+        bootstrap_dirs = {"runtime", ".venv", "cache"} if bootstrap else set()
+        for item in target.iterdir():
+            if item == staged or (bootstrap and item.name == ".install.lock") or (preparation and item == operation):
+                continue
+            if item.name not in bootstrap_dirs or not item.is_dir() or _linked(item):
+                raise ValueError("occupied target is not a clean installation")
     previous_manifest = file_hash(target / MANIFEST) if has_current else None
     record = {
         "schema": 1,
@@ -352,28 +438,54 @@ def begin_application_switch(source, target, data_dir):
         "previous_manifest_sha256": previous_manifest,
         "application_sha256": payload_hash(files),
     }
-    # Exclusive durable marker precedes both renames. A partial write also blocks launch.
-    with operation.open("x", encoding="utf-8") as journal:
-        json.dump(record, journal)
-        journal.flush()
-        os.fsync(journal.fileno())
-    if has_current:
-        if previous.exists() or _linked(previous):
-            raise FileExistsError(previous)
-        current.rename(previous)
+    if preparation is not None and preparation["previous_manifest_sha256"] != previous_manifest:
+        raise ValueError("previous manifest changed during preparation")
+    write_operation_record(operation, record, replace=preparation is not None)
+    resume_application_switch(target, record, files)
+    return record["application_sha256"]
+
+
+def resume_application_switch(target, record, files):
+    current, staged, previous = (target / name for name in ("app", APP_STAGE, APP_PREVIOUS))
+    if any(_linked(path) for path in (current, staged, previous)):
+        raise ValueError("linked application directory")
+    if not staged.exists():
+        if not current.is_dir() or delivery_hashes(current, include=files) != files:
+            raise ValueError("published application differs from the installation record")
+        return
+    if not staged.is_dir() or delivery_hashes(staged, include=files) != files:
+        raise ValueError("staged payload differs from the installation record")
+
+    previous_hash = record["previous_manifest_sha256"]
+    old_files = {}
+    if previous_hash is not None:
+        manifest = _manifest(target)
+        if not manifest or manifest.get("layout") != INSTALL_LAYOUT or file_hash(target / MANIFEST) != previous_hash:
+            raise ValueError("previous manifest differs from the installation record")
+        old_files = {name: digest for name, digest in manifest["files"].items()
+                     if name not in INSTALL_ROOT_FILES}
+        location = previous if previous.exists() else current
+        if not location.is_dir() or delivery_hashes(location, include=old_files) != old_files:
+            raise ValueError("previous application differs from its manifest")
+        if location == current:
+            if previous.exists() or _linked(previous):
+                raise FileExistsError(previous)
+            current.rename(previous)
+    elif previous.exists():
+        raise FileExistsError(previous)
+
     try:
         if current.exists() or _linked(current):
             raise FileExistsError(current)
         staged.rename(current)
     except OSError:
-        if has_current and not current.exists() and not _linked(current) and not _linked(previous):
-            old_files = {name: digest for name, digest in manifest["files"].items()
-                         if name not in INSTALL_ROOT_FILES}
-            if (previous.is_dir() and file_hash(target / MANIFEST) == previous_manifest
-                    and delivery_hashes(previous, root=old_files) == old_files):
-                previous.rename(current)
+        if (previous_hash is not None and not current.exists() and not _linked(current)
+                and previous.is_dir() and not _linked(previous)
+                and file_hash(target / MANIFEST) == previous_hash
+                and delivery_hashes(previous, include=old_files) == old_files):
+            previous.rename(current)
         raise
-    return record["application_sha256"]
+
 
 
 def write_manifest(source, target, *, data_dir=None):
