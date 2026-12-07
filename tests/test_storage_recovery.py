@@ -608,6 +608,72 @@ finally:
             restored.close()
         self.assertEqual(source.read_bytes(), b"synthetic audio")
 
+    def test_restore_in_place_keeps_written_revisions_without_false_conflicts(self):
+        # S356-1: восстановление в прежнее место (F356-2) у записи и свёртки с двумя ревизиями. На диске уже последняя
+        # ревизия; записанные ревизии не встают в очередь снова, поэтому ложного конфликта нет.
+        import core
+        import core_conflicts
+        import recordings
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        self.store.commit_change_with_document(
+            self.rid, {"source_revision": 1, "review_revision": 1}, uid(), self.ctx,
+            transcript=dict(self.transcript, file=source.name, title="два"), review=self.review,
+            root_id=document_root, generated_at="2026-12-07T00:01:00Z")
+        documents.materialize_pending(self.store, document_root, layout["root"])
+        conspect_id = uid()
+        for revision, text in ((None, "первая"), (1, "вторая")):
+            payload = {"text": text}
+            self.store.save_conspect(
+                self.rid, conspect_id, "Краткий", 2, revision, payload,
+                json.dumps(payload, ensure_ascii=False).encode("utf-8"), text.encode("utf-8"),
+                "Краткий.conspect.json", "Краткий.conspect.md", document_root, uid(), self.ctx)
+        recordings.materialize_conspects(self.store, self.rid)
+        before = {path.name: path.read_bytes() for path in layout["root"].rglob("*") if path.is_file()}
+        self.assertEqual(before["Краткий.conspect.md"], "вторая".encode("utf-8"))
+        backup = self.base / "two-revisions.sqlite3"
+        self.store.backup(backup)
+        place_id = next(row["root_id"] for row in core.inspect_backup(backup)["roots"] if row["kind"] == "audio")
+        other = self.base / "documents-restored"
+        other.mkdir()
+        result = core_conflicts.restore_from_backup(
+            backup, self.base / "same.sqlite3", {place_id: str(place_path), self.root_id: str(other)},
+            self.ctx["author_ref"]["user_id"], replace=False)
+        self.assertEqual(result["not_written"], [])
+        restored = storage.open_store(self.base / "same.sqlite3")
+        try:
+            self.assertEqual(recordings.materialize_conspects(restored, self.rid), [])
+            for table in ("document_outbox", "conspect_outbox"):
+                self.assertEqual(restored.db.execute(f"SELECT DISTINCT state FROM {table}").fetchall()[0][0],
+                                 "synced", table)
+            self.assertEqual(restored.db.execute("SELECT COUNT(*) FROM document_conflicts").fetchone()[0], 0)
+            self.assertEqual(restored.db.execute("SELECT COUNT(*) FROM conspect_conflicts").fetchone()[0], 0)
+        finally:
+            restored.close()
+        self.assertEqual({path.name: path.read_bytes() for path in layout["root"].rglob("*") if path.is_file()},
+                         before)
+        # Конфликт, возникший при самом восстановлении (файл правили вне программы), мастер называет в итоге.
+        edited = layout["root"] / layout["paths"]["md"]
+        edited.write_bytes(b"external edit")
+        result = core_conflicts.restore_from_backup(
+            backup, self.base / "edited.sqlite3", {place_id: str(place_path), self.root_id: str(other)},
+            self.ctx["author_ref"]["user_id"], replace=False)
+        self.assertEqual([(row["document_revision"], row["state"]) for row in result["not_written"]],
+                         [(2, "conflict")])
+        self.assertTrue(any(line.endswith("изменён вне программы — решите на экране конфликтов (rt.py screen)")
+                            for line in result["warning"]), result["warning"])
+        self.assertEqual(edited.read_bytes(), b"external edit")
+
     def test_backup_restore_requires_new_roots_and_installation(self):
         self.create()
         documents.materialize_pending(self.store, self.root_id, self.root)

@@ -1029,9 +1029,10 @@ def _damaged_copies_warning(copies):
 
 
 def _not_written_warning(rows):
-    """Предупреждение о ревизиях, которые восстановление могло записать, но не записало (очередь pending).
+    """Предупреждение о ревизиях, которые восстановление могло записать, но не записало: ждут в очереди или встали
+    на файле, изменённом вне программы.
 
-    Конфликты и сбои, пришедшие из резерва, сюда не входят: они видны на экране конфликтов, как и раньше.
+    Конфликты, пришедшие из резерва, сюда не входят: они видны на экране конфликтов, как и раньше.
     Первая строка без путей и имён: её получает и агент."""
     if not rows:
         return []
@@ -1039,9 +1040,16 @@ def _not_written_warning(rows):
     return [f"Восстановлено, но не все файлы записей сформированы: записей — {count}, ревизий — {len(rows)}. "
             "Если файл занят другой программой или защищён от записи, закройте его или снимите защиту; затем "
             "запустите sync_recording_documents для записи или повторите действие с ней — файлы допишутся.",
-            *(f"- запись {row['recording_id']}, ревизия {row['document_revision']}: " +
-              ("файл занят другой программой или защищён от записи" if row["error_code"] == "busy"
-               else "ждёт предыдущую ревизию этой записи") for row in rows)]
+            *(f"- запись {row['recording_id']}, ревизия {row['document_revision']}: " + _not_written_reason(row)
+              for row in rows)]
+
+
+def _not_written_reason(row):
+    if row.get("state") == "conflict":
+        return "файл записи изменён вне программы — решите на экране конфликтов (rt.py screen)"
+    if row["error_code"] == "busy":
+        return "файл занят другой программой или защищён от записи"
+    return "ждёт предыдущую ревизию этой записи"
 
 
 def backup_destination_warning(destination):
@@ -1535,6 +1543,8 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
             state["roots"] = list(document_roots.values())        # отсюда документы могут оказаться в новых корнях
             try:
                 materialized = []
+                carried = {tuple(row) for row in store.db.execute(          # конфликты из резерва — экран конфликтов
+                    "SELECT recording_id, document_revision FROM document_outbox WHERE state='conflict'")}
                 for root_id, path in document_roots.items():
                     root = Path(path)
                     if not os.path.lexists(root):
@@ -1543,8 +1553,9 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
                     materialized.extend(documents.materialize_pending(store, root_id, documents.checked_root(root)))
                 # PR 5б-2: занятый или защищённый от записи файл не обрывает восстановление — называем, что осталось
                 not_written = [dict(row) for row in store.db.execute(
-                    "SELECT recording_id, document_revision, error_code FROM document_outbox "
-                    "WHERE state = 'pending' ORDER BY recording_id, document_revision")]
+                    "SELECT recording_id, document_revision, state, error_code FROM document_outbox "
+                    "WHERE state IN ('pending', 'conflict') ORDER BY recording_id, document_revision")
+                    if (row["recording_id"], row["document_revision"]) not in carried]
                 # T356-10: аудио не копируется — назвать, у скольких записей его нет по новым путям
                 audio = [row[0] for row in store.db.execute(
                     "SELECT location FROM recordings WHERE audio_root_id IS NOT NULL")]

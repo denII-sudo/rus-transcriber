@@ -1447,10 +1447,11 @@ class Store:
             raise ValueError("restored roots overlap")
         # Место аудио на тот же путь — обычная работа (аудио уже там): его папка документов сопоставляется сама себе.
         # Отказ — только вложению разных путей.
+        same = {row["root_id"] for row in existing
+                if row["audio_place_id"] is not None and paths[row["root_id"]] == row["path"]}
         for root_id, new in paths.items():
             for row in existing:
-                same = row["root_id"] == root_id and row["audio_place_id"] is not None and new == row["path"]
-                if not same and overlaps(new, row["path"]):
+                if not (row["root_id"] == root_id and root_id in same) and overlaps(new, row["path"]):
                     raise ValueError(
                         f"новая папка «{spelling[root_id]}» и прежняя «{row['path_spelling']}» совпадают или вложены "
                         "одна в другую. Для места аудио можно указать ту же папку, где аудио лежит сейчас; "
@@ -1466,6 +1467,16 @@ class Store:
             for root_id, path in paths.items():
                 self.db.execute("UPDATE allowed_roots SET path=?, path_spelling=?, requires_remap=0 WHERE root_id=?",
                                 (path, spelling[root_id], root_id))
+                if root_id in same:
+                    # S356-1: файлы записанных ревизий уже на месте, их подтверждения верны; в очередь — только
+                    # недописанное, иначе старая ревизия встретит на диске последнюю и даст ложный конфликт
+                    for table in ("document_outbox", "conspect_outbox"):
+                        self.db.execute(f"UPDATE {table} SET state='pending', error_code=NULL "
+                                        "WHERE root_id=? AND state NOT IN ('conflict', 'synced')", (root_id,))
+                    continue
+                for table in ("document_outbox", "conspect_outbox"):
+                    self.db.execute(f"UPDATE {table} SET state='pending', error_code=NULL "
+                                    "WHERE root_id=? AND state!='conflict'", (root_id,))
                 for location in self.db.execute("SELECT relative_path FROM file_locations WHERE root_id=?",
                                                 (root_id,)).fetchall():
                     canonical = os.path.normcase(os.path.abspath(os.path.join(path, location["relative_path"])))
@@ -1480,8 +1491,6 @@ class Store:
                         "UPDATE conspect_file_locations SET canonical_path=?, confirmed_revision=NULL, "
                         "confirmed_hash=NULL, generation=0 WHERE root_id=? AND relative_path=?",
                         (canonical, root_id, location["relative_path"]))
-            self.db.execute("UPDATE document_outbox SET state='pending', error_code=NULL WHERE state!='conflict'")
-            self.db.execute("UPDATE conspect_outbox SET state='pending', error_code=NULL WHERE state!='conflict'")
             for row in locations:
                 if row["kind"] != "audio":
                     continue
