@@ -21,17 +21,14 @@ def _destination(store, chosen):
         raise storage.Conflict("Сначала сопоставьте папки восстановленной базы.")
     if not chosen:
         folder = documents.checked_root(paths.DATA_DIR) / FALLBACK
-        root_id, relative = None, FALLBACK
     else:
-        folder = documents.checked_root(chosen)
-        rows = store.db.execute("SELECT root_id, path_spelling FROM allowed_roots WHERE requires_remap=0")
-        for root_id, spelling in rows:
-            root = Path(spelling)
-            if folder.is_relative_to(root):
-                relative = folder.relative_to(documents.checked_root(root)).as_posix()
-                break
-        else:
-            raise ValueError("Выберите существующую папку внутри зарегистрированного корня документов.")
+        # Любая существующая папка, выбранная человеком (решение владельца 07.12.2026): корнем документов
+        # не регистрируется; запись — только после его подтверждения.
+        try:
+            folder = documents.checked_root(chosen)
+        except (OSError, ValueError) as exc:
+            raise ValueError("Выберите существующую папку на локальном несъёмном диске: не сетевую, "
+                             "не съёмную и без ссылок (junction, symlink) в пути.") from exc
     for parent in (folder, *folder.parents):
         if (parent == paths.HERE or os.path.lexists(parent / ".git")
                 or parent.name.lower() in {".git", "db-backups", "rus-transcriber-db-backups", "voice-backups"}
@@ -44,8 +41,12 @@ def _destination(store, chosen):
     if any(Path(row[0]).is_relative_to(folder) for row in store.db.execute("SELECT path FROM audio_places")):
         raise ValueError("Папка выгрузки содержит зарегистрированное место аудио.")
     if os.path.lexists(folder):
-        folder = documents.checked_root(folder)
-    return {"folder": str(folder), "root_id": root_id, "relative": relative}
+        try:
+            folder = documents.checked_root(folder)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Папка «{folder}» — ссылка (junction, symlink) или не папка: "
+                             "выгрузка в неё недоступна.") from exc
+    return {"folder": str(folder), "fallback": not chosen}
 
 
 def _copy_plan(store, saved, chosen, reason=None):
@@ -101,7 +102,7 @@ def publish(plan):
     """Вызывать после подтверждения человека. Повтор дописывает ту же пару."""
     with closing(recordings.open_store(readonly=True)) as store:
         saved = store.get_conspect(plan["conspect_id"], plan["revision"])
-        fallback = plan["root_id"] is None
+        fallback = plan["fallback"]
         current = _copy_plan(store, saved, None if fallback else plan["folder"], plan["reason"])
         if plan != current:
             raise storage.Conflict("Свёртка или папка изменились после подтверждения. Повторите выбор.")

@@ -574,11 +574,34 @@ class ExplicitConspectExport(ConspectExportErrorBase):
         data_dir = patch.object(paths, "DATA_DIR", Path(data.name).resolve())
         data_dir.start()
         self.addCleanup(data_dir.stop)
+
+    def roots(self):
         store, _ = recordings.open_for_document(self.jp)
         try:
-            store.register_root(self.chosen)
+            return sorted(row[0] for row in store.db.execute("SELECT path FROM allowed_roots"))
         finally:
             store.close()
+
+    def unavailable(self):
+        """Штатная папка свёртки недоступна: подготовка предлагает запасную папку данных."""
+        return patch.object(recordings, "materialize_conspects", side_effect=PermissionError(13, "нет доступа"))
+
+    def make_link(self, link, target):
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        self.addCleanup(self.drop_link, link)
+
+    @staticmethod
+    def drop_link(link):
+        if not os.path.lexists(link):
+            return
+        if os.name == "nt":
+            os.rmdir(link)       # снимает junction, не трогая папку назначения
+        else:
+            link.unlink()
 
     def check_bytes(self, result):
         self.assertEqual(result["revision"], self.revision["revision"])
@@ -650,7 +673,7 @@ class ExplicitConspectExport(ConspectExportErrorBase):
         self.assertEqual(list(self.chosen.iterdir()), [other])
         self.assertEqual(other.read_bytes(), b"foreign")
 
-    def test_cli_writes_to_registered_subfolder_after_terminal_confirmation(self):
+    def test_cli_writes_to_chosen_subfolder_after_terminal_confirmation(self):
         nested = self.chosen / "Отдельные свёртки"
         nested.mkdir()
         args = ["conspect-export", self.rid, "--name", NAME, "--dest", str(nested)]
@@ -671,12 +694,53 @@ class ExplicitConspectExport(ConspectExportErrorBase):
         self.assertEqual(self.saved(), self.revision)
         self.assertEqual(self.outbox(), [(1, "synced")])
 
-    def test_unregistered_and_git_folders_are_refused(self):
-        with self.assertRaisesRegex(ValueError, "зарегистрированного корня"):
-            conspect_export.prepare(self.conspect_id, str(self.chosen.parent))
+    def test_any_local_folder_is_accepted_and_not_registered(self):
+        # Решение владельца 07.12.2026 (D356-1): любая существующая папка на локальном несъёмном диске,
+        # выбранная человеком; корнем документов она не становится.
+        before = self.roots()
+        self.assertFalse(any(Path(root) == self.chosen for root in before))
+        self.check_bytes(conspect_export.publish(conspect_export.prepare(self.conspect_id, str(self.chosen))))
+        self.assertEqual(self.roots(), before)
+
+    def test_missing_foreign_disk_service_and_git_folders_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "существующую папку на локальном несъёмном диске"):
+            conspect_export.prepare(self.conspect_id, str(self.chosen / "нет такой"))
+        local = storage.check_local_path
+
+        def removable(path, **kwargs):     # выбранная папка — на съёмном или сетевом диске
+            if Path(path).is_relative_to(self.chosen):
+                raise ValueError("only local fixed drives are supported")
+            return local(path, **kwargs)
+
+        with patch.object(storage, "check_local_path", side_effect=removable):
+            with self.assertRaisesRegex(ValueError, "не сетевую, не съёмную"):
+                conspect_export.prepare(self.conspect_id, str(self.chosen))
+        service = paths.DATA_DIR / "jobs"
+        service.mkdir()
+        with self.assertRaisesRegex(ValueError, "служебных каталогов"):
+            conspect_export.prepare(self.conspect_id, str(service))
         (self.chosen / ".git").mkdir()
         with self.assertRaisesRegex(ValueError, "рабочей копии"):
             conspect_export.prepare(self.conspect_id, str(self.chosen))
+        self.assertEqual(list(self.chosen.iterdir()), [self.chosen / ".git"])
+
+    def test_junction_instead_of_fallback_or_chosen_folder_is_refused(self):
+        outside = self.chosen / "снаружи"
+        outside.mkdir()
+        link = paths.DATA_DIR / conspect_export.FALLBACK
+        self.make_link(link, outside)
+        with self.unavailable(), self.assertRaisesRegex(ValueError, "ссылка"):
+            conspect_export.prepare(self.conspect_id)
+        with self.assertRaisesRegex(ValueError, "без ссылок"):
+            conspect_export.prepare(self.conspect_id, str(link))
+        self.drop_link(link)
+        with self.unavailable():
+            plan = conspect_export.prepare(self.conspect_id)
+        self.assertTrue(plan["fallback"])
+        self.make_link(link, outside)       # подмена между подтверждением и записью
+        with self.assertRaisesRegex(ValueError, "ссылка"):
+            conspect_export.publish(plan)
+        self.assertEqual(list(outside.iterdir()), [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -294,7 +294,8 @@ def build():
     ce = sub.add_parser("conspect-export", help="Выгрузить сохранённую свёртку")
     ce.add_argument("ident", help="ID свёртки или ID записи, если задано --name")
     ce.add_argument("--name")
-    ce.add_argument("--dest")
+    ce.add_argument("--dest", help="другая существующая папка на локальном несъёмном диске "
+                    "(запись после подтверждения человека)")
     ce.add_argument("--revision", type=int)
     cp = sub.add_parser("conspect-candidates"); cp.add_argument("job"); cp.add_argument("text_file")
     cs = sub.add_parser("conspect-select"); cs.add_argument("job"); cs.add_argument("text_file"); cs.add_argument("selection_file"); cs.add_argument("--name", default="конспект")
