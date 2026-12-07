@@ -159,6 +159,51 @@ class BuildTests(unittest.TestCase):
         self.assertFalse((self.target / "app").exists())
         self.assertFalse((self.target / buildinfo.MANIFEST).exists())
 
+    def interrupted_stage(self):
+        """app.new after a preparation interrupted mid-copy: one file truncated, one missing (T349-1)."""
+        (self.source / "buildinfo.py").write_text("# build identity", encoding="utf-8")
+        files = buildinfo.application_file_hashes(self.source)
+        buildinfo.stage_application(self.source, self.target)
+        stage = self.target / "app.new"
+        (stage / "server.py").write_bytes(b"VERS")
+        (stage / "tools/check.py").unlink()
+        (self.target / buildinfo.INSTALL_OPERATION).write_text(
+            json.dumps({"schema": 1, "action": "prepare-app"}), encoding="utf-8")
+        return stage, files
+
+    def test_interrupted_stage_is_completed_on_resume(self):
+        stage, files = self.interrupted_stage()
+        result = subprocess.run(
+            [sys.executable, "-B", str(REPO / "buildinfo.py"), "--source", str(self.source),
+             "--target", str(self.target), "--stage-app", "--resume"],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), buildinfo.payload_hash(files))
+        self.assertEqual(buildinfo.delivery_hashes(stage), files)
+
+    def test_interrupted_stage_is_not_reused_without_resume_or_preparation_record(self):
+        stage, _ = self.interrupted_stage()
+        with self.assertRaises(FileExistsError):
+            buildinfo.stage_application(self.source, self.target)
+        (self.target / buildinfo.INSTALL_OPERATION).write_text(
+            json.dumps({"schema": 1, "action": "switch-app"}), encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            buildinfo.stage_application(self.source, self.target, resume=True)
+        (self.target / buildinfo.INSTALL_OPERATION).unlink()
+        with self.assertRaises(FileExistsError):
+            buildinfo.stage_application(self.source, self.target, resume=True)
+        self.assertEqual((stage / "server.py").read_bytes(), b"VERS")
+
+    def test_resume_stops_on_a_file_outside_the_delivery(self):
+        stage, _ = self.interrupted_stage()
+        note = stage / "tools/note.txt"
+        note.write_text("keep", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "outside the delivery"):
+            buildinfo.stage_application(self.source, self.target, resume=True)
+        self.assertEqual(note.read_text(encoding="utf-8"), "keep")
+        self.assertEqual((stage / "server.py").read_bytes(), b"VERS")
+
     def prepare_switch(self, *, update=False):
         target = self.target.with_name("publication")
         target.mkdir()
@@ -348,7 +393,10 @@ class BuildTests(unittest.TestCase):
         text = (buildinfo.installation_root(REPO) / "install.ps1").read_text(encoding="utf-8-sig")
         step = text[text.index('Step "4/11"'):text.index('Step "5/11"')]
         self.assertIn('Join-Path $Source "buildinfo.py"', step)
-        self.assertIn('--source $Source --target $Target --stage-app', step)
+        self.assertIn('"--source", $Source, "--target", $Target, "--stage-app"', step)
+        # --resume only for a preparation record left by an earlier run (T349-1)
+        self.assertIn('if ($layoutRecord.action -eq "prepare-app") { $stageArgs += "--resume" }', step)
+        self.assertIn('& $manifestPython -B $buildTool @stageArgs', step)
         self.assertIn('$LASTEXITCODE -ne 0', step)
         self.assertNotIn('--prune', step)
 

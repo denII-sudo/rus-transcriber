@@ -834,6 +834,11 @@ try {
             [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
     } catch { Fail "Другая операция установки использует папку $Target." }
 if (-not (Test-Path -LiteralPath $operationPath)) {
+    foreach ($leftover in @("app.new", "app.old")) {
+        if (Test-Path -LiteralPath (Join-Path $Target $leftover)) {
+            Fail "В папке программы есть $leftover, но нет записи начатой установки. Её происхождение неизвестно: установка остановлена, файлы не тронуты."
+        }
+    }
     $oldManifestSha = $null
     if ($isUpdate) { $oldManifestSha = Get-InstallFileHash $passportPath }
     $preparing = @{
@@ -881,9 +886,12 @@ if ($AcceptanceCopyOnly) {
 Step "4/11" "Подготовка проверенной копии app.new"
 $manifestPython = if ($AcceptanceCopyOnly) { (Get-Command python -ErrorAction Stop).Source } else { $runtimePy }
 $buildTool = Join-Path $Source "buildinfo.py"
-if (-not (Test-Path -LiteralPath (Join-Path $Target "app.new")) -and
-    (-not $layoutRecord -or $layoutRecord.action -ne "switch-app")) {
-    $null = & $manifestPython -B $buildTool --source $Source --target $Target --stage-app
+# app.new, оставшаяся от прерванной подготовки той же операции (запись prepare-app), докопируется по перечню поставки;
+# посторонний файл в ней останавливает установку без перезаписи
+if (-not $layoutRecord -or $layoutRecord.action -ne "switch-app") {
+    $stageArgs = @("--source", $Source, "--target", $Target, "--stage-app")
+    if ($layoutRecord.action -eq "prepare-app") { $stageArgs += "--resume" }
+    $null = & $manifestPython -B $buildTool @stageArgs
     if ($LASTEXITCODE -ne 0) { Fail "Не удалось подготовить копию app.new. Действующая копия не заменена." }
 }
 $publishTool = Join-Path $Source "install_layout.py"

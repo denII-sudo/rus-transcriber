@@ -322,18 +322,57 @@ def application_file_hashes(source):
     return files
 
 
-def stage_application(source, target):
-    """Populate an exclusive app.new from the verified delivery inventory."""
+def _interrupted_stage(target, stage, files):
+    """Files of app.new left by an interrupted preparation that may be rewritten.
+
+    Only under an open prepare-app record (written under the installation lock before staging) and only
+    inventory names: anything else in app.new is not the installer's and stops the retry."""
+    operation = target / INSTALL_OPERATION
+    if not is_regular_file(operation) or not stage.is_dir() or is_redirected_path(stage):
+        raise FileExistsError(stage)
+    if json.loads(operation.read_text(encoding="utf-8")).get("action") != "prepare-app":
+        raise FileExistsError(stage)
+    names = {name.casefold() for name in files}
+
+    def read_error(error):
+        raise error
+
+    for folder, directories, found in os.walk(stage, followlinks=False, onerror=read_error):
+        parent = Path(folder)
+        for name in (*directories, *found):
+            if is_redirected_path(parent / name):
+                raise ValueError(f"app.new contains a link: {parent / name}")
+        for name in found:
+            if (parent / name).relative_to(stage).as_posix().casefold() not in names:
+                raise ValueError(f"app.new contains a file outside the delivery: {parent / name}")
+
+
+def stage_application(source, target, *, resume=False):
+    """Populate an exclusive app.new from the verified delivery inventory.
+
+    With resume (the installer passes it only when the prepare-app record predates this run), an app.new
+    left by the interrupted preparation is completed in place."""
     source, target = checked_installation_paths(source, target)
     files = application_file_hashes(source)
     stage = target / APP_STAGE
-    stage.mkdir()  # A previous attempt or a foreign file cannot be reused or overwritten.
+    try:
+        stage.mkdir()  # A foreign directory or file cannot be reused or overwritten.
+    except FileExistsError:
+        if not resume:
+            raise
+        _interrupted_stage(target, stage, files)
     for name in files:
         path = checked_delivery_path(source, name)
         dest = checked_delivery_path(stage, name)
         if path is None or dest is None or not is_regular_file(path):
             raise ValueError("delivery path changed while staging")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or is_redirected_path(dest):
+            if is_regular_file(dest) and file_hash(dest) == files[name]:
+                continue
+            if not is_regular_file(dest):
+                raise ValueError(f"app.new contains a non-file at a delivery path: {dest}")
+            dest.unlink()  # a partial copy of this delivery file by the interrupted attempt
         with dest.open("xb") as out, path.open("rb") as src:
             shutil.copyfileobj(src, out)
     if delivery_hashes(stage) != files:
@@ -765,6 +804,8 @@ def main():
                    help="switch a verified app.new while leaving launch blocked")
     p.add_argument("--stage-app", action="store_true",
                    help="build and verify a new app.new under --target")
+    p.add_argument("--resume", action="store_true",
+                   help="with --stage-app: complete an app.new left by an interrupted preparation")
     p.add_argument("--list-root", action="store_true",
                    help="print top-level program files of --source, one per line")
     p.add_argument("--stale-report", action="store_true",
@@ -790,7 +831,7 @@ def main():
         if not a.target or a.data_dir or a.list_root or a.stale_report or a.prune:
             p.error("--stage-app requires --target without other operations")
         try:
-            print(stage_application(a.source, a.target))
+            print(stage_application(a.source, a.target, resume=a.resume))
         except (OSError, ValueError):
             p.exit(1, "Build identity: could not prepare app.new.\n")
         return
