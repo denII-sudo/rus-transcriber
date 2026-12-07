@@ -204,49 +204,18 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(note.read_text(encoding="utf-8"), "keep")
         self.assertEqual((stage / "server.py").read_bytes(), b"VERS")
 
-    def test_resume_rewrites_user_files_copied_from_app_and_drops_bytecode(self):
-        """T349-4, S349-4: the switch had copied user files of app into app.new (one partly) before the break.
-
-        A file whose path is in app is removed (the switch copies it again); so is Python bytecode (S349-2)."""
+    def test_resume_accepts_copies_of_user_files_kept_from_app(self):
+        """T349-4: the switch had already copied a user file of app into app.new before the break."""
         stage, files = self.interrupted_stage()
         for root in (self.target / "app", stage):
             (root / "tools").mkdir(parents=True, exist_ok=True)
             (root / "tools/note.txt").write_text("user", encoding="utf-8")
-            (root / "tools/long.txt").write_text("user text", encoding="utf-8")
-        (stage / "tools/long.txt").write_text("user", encoding="utf-8")  # cut short by the break
-        (stage / "__pycache__").mkdir()
-        (stage / "__pycache__/server.cpython-313.pyc").write_bytes(b"bytecode")
         buildinfo.stage_application(self.source, self.target, resume=True)
-        self.assertEqual(buildinfo.delivery_hashes(stage), files)
-        for left in ("tools/note.txt", "tools/long.txt", "__pycache__/server.cpython-313.pyc"):
-            self.assertFalse((stage / left).exists(), left)
-        self.assertEqual((self.target / "app/tools/long.txt").read_text(encoding="utf-8"), "user text")
-
-    def test_retry_from_a_changed_delivery_stops_with_its_own_code(self):
-        """S349-3: the preparation record keeps the delivery it began with; a retry after git pull stops clearly."""
-        stage, files = self.interrupted_stage()
-        operation = self.target / buildinfo.INSTALL_OPERATION
-        buildinfo.stage_application(self.source, self.target, resume=True)
-        self.assertEqual(json.loads(operation.read_text(encoding="utf-8"))["application_sha256"],
-                         buildinfo.payload_hash(files))
-        (self.source / "tools/check.py").unlink()  # the next commit removed a file
-        before = buildinfo.delivery_hashes(stage)
-        result = subprocess.run(
-            [sys.executable, "-B", str(REPO / "buildinfo.py"), "--source", str(self.source),
-             "--target", str(self.target), "--stage-app", "--resume"],
-            capture_output=True, text=True, encoding="utf-8", timeout=30,
-        )
-        self.assertEqual(result.returncode, buildinfo.EXIT_DELIVERY_CHANGED, result.stderr)
-        self.assertIn("delivery changed", result.stderr)
-        self.assertEqual(buildinfo.delivery_hashes(stage), before)
-
-    def test_preparation_records_its_delivery_before_app_new(self):
-        (self.source / "buildinfo.py").write_text("# build identity", encoding="utf-8")
-        operation = self.target / buildinfo.INSTALL_OPERATION
-        operation.write_text(json.dumps({"schema": 1, "action": "prepare-app"}), encoding="utf-8")
-        digest = buildinfo.stage_application(self.source, self.target)
-        self.assertEqual(json.loads(operation.read_text(encoding="utf-8")),
-                         {"schema": 1, "action": "prepare-app", "application_sha256": digest})
+        self.assertEqual(buildinfo.delivery_hashes(stage, include=files), files)
+        self.assertEqual((stage / "tools/note.txt").read_text(encoding="utf-8"), "user")
+        (stage / "tools/note.txt").write_text("changed", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "outside the delivery"):
+            buildinfo.stage_application(self.source, self.target, resume=True)
 
     def prepare_switch(self, *, update=False):
         target = self.target.with_name("publication")

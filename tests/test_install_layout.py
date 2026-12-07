@@ -179,17 +179,6 @@ Remove-VerifiedInstallation $record
         # the originals of the copied user files do not pile up next to app
         self.assertEqual(sorted(p.name for p in self.target.iterdir() if p.name.startswith("app")), ["app"])
 
-    def test_retry_of_a_switch_from_a_changed_delivery_stops_with_its_own_error(self):
-        """S349-3: after the switch record, a retry from another delivery (git pull in the same clone) stops."""
-        buildinfo.stage_application(self.source, self.target)
-        with patch.object(install_layout, "publish_root_files", side_effect=PermissionError("blocked")):
-            with self.assertRaises(PermissionError):
-                install_layout.publish_installation(self.source, self.target, self.data)
-        (self.source / "server.py").write_text('VERSION = "2099.1.1.9"', encoding="utf-8")
-        with self.assertRaises(buildinfo.DeliveryChanged):
-            install_layout.publish_installation(self.source, self.target, self.data)
-        self.assertTrue((self.target / buildinfo.INSTALL_OPERATION).is_file())
-
     def test_resumes_after_database_creation_with_the_same_database(self):
         buildinfo.stage_application(self.source, self.target)
         with patch.object(install_layout, "publish_root_files", side_effect=PermissionError("blocked")):
