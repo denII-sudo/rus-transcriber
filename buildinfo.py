@@ -488,7 +488,7 @@ def resume_application_switch(target, record, files):
 
 
 
-def write_manifest(source, target, *, data_dir=None):
+def write_manifest(source, target, *, data_dir=None, environment_sha256=None):
     source, target = Path(source), Path(target)
     wanted = delivery_hashes(source)
     if data_dir is None:
@@ -496,6 +496,8 @@ def write_manifest(source, target, *, data_dir=None):
     else:
         data_dir = _verify_data_dir(target, data_dir)
         copied = _installed_hashes(target, wanted)
+        if copied != wanted:
+            raise ValueError("the new installation payload is incomplete or has changed")
     # A partial support-tree copy is allowed: the manifest describes what is actually
     # installed. Runtime and documented files are mandatory, and every included file
     # must still match the source byte for byte.
@@ -525,6 +527,8 @@ def write_manifest(source, target, *, data_dir=None):
             "files": files}
     if data_dir is not None:
         data.update(layout=INSTALL_LAYOUT, data_dir=str(data_dir), target_dir=os.path.abspath(target))
+        if environment_sha256 is not None:
+            data["environment_inventory_sha256"] = environment_sha256
     tmp = target / (MANIFEST + f".{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

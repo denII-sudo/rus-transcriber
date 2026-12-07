@@ -230,7 +230,7 @@ foreach ($candidate in @($operationPath, $passportPath)) {
     if (-not (Test-Path -LiteralPath $candidate)) { continue }
     try {
         $item = Get-Item -LiteralPath $candidate -Force -ErrorAction Stop
-        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 2000000) {
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt $(if ($candidate -eq $operationPath) { 32000000 } else { 2000000 })) {
             throw "Файл метаданных непригоден: $candidate."
         }
         $record = Get-Content -LiteralPath $candidate -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
@@ -344,52 +344,200 @@ if ($AcceptanceCopyOnly) {
     }
 }
 
+function Write-InstallOperation([string]$path, $record, [switch]$Replace) {
+    $ErrorActionPreference = "Stop"
+    $dest = if ($Replace) { "$path.$([Guid]::NewGuid().ToString('N')).tmp" } else { $path }
+    $stream = [IO.File]::Open($dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try {
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json -Compress -Depth 8))
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        if ($Replace) {
+            Assert-NoInstallLinks $path
+            [IO.File]::Replace($dest, $path, [NullString]::Value)
+        }
+    } finally { if ($Replace) { [IO.File]::Delete($dest) } }
+}
+
+function Complete-VerifiedRemoval($record) {
+    Assert-NoInstallLinks $passportPath
+    if (Test-Path -LiteralPath $passportPath -PathType Leaf) {
+        if ((Get-InstallFileHash $passportPath) -cne $record.metadata."build-info.json") {
+            throw "Паспорт изменился во время удаления."
+        }
+        $passport = Get-Content -LiteralPath $passportPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($passport.schema -ne 1 -or $passport.layout -ne 1 -or $passport.target_dir -ine $Target -or
+            $passport.data_dir -ine $record.data_dir) {
+            throw "Некорректный паспорт при завершении удаления."
+        }
+        foreach ($entry in @($record.metadata.PSObject.Properties)) {
+            if ($entry.Name -ceq "build-info.json") { continue }
+            if ($entry.Name -ceq "environment-files.json") { $expected = $passport.environment_inventory_sha256 }
+            elseif ($entry.Name -cin @("install.ps1", "install-runtime.psm1", "runtime-versions.json")) {
+                $expected = $passport.files.PSObject.Properties[$entry.Name].Value
+            } else { throw "Непредусмотренный файл завершения удаления." }
+            if ($entry.Value -cnotmatch '^[0-9a-f]{64}$' -or $entry.Value -cne $expected) {
+                throw "Файл завершения не совпадает с паспортом."
+            }
+            $path = Join-Path $Target $entry.Name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            try { Assert-NoInstallLinks $path } catch { continue }
+            if ((Get-InstallFileHash $path) -ceq $entry.Value) {
+                Remove-Item -LiteralPath $path -ErrorAction Stop
+            }
+        }
+        Remove-Item -LiteralPath $passportPath -ErrorAction Stop
+    }
+    Remove-Item -LiteralPath $operationPath -ErrorAction Stop
+}
+
+function Remove-VerifiedInstallation($record) {
+    $ErrorActionPreference = "Stop"
+    if ($record.phase -ceq "finalize") { Complete-VerifiedRemoval $record; return }
+    if ((Get-InstallFileHash $passportPath) -cne $record.manifest_sha256) {
+        throw "Паспорт установки изменился. Удаление остановлено."
+    }
+    $passport = Get-Content -LiteralPath $passportPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $environmentPath = Join-Path $Target "environment-files.json"
+    $environment = $null
+    if ($passport.environment_inventory_sha256) {
+        Assert-NoInstallLinks $environmentPath
+        if ((Get-InstallFileHash $environmentPath) -cne $passport.environment_inventory_sha256) {
+            throw "Перечень частной среды изменился. Удаление остановлено."
+        }
+        $environment = Get-Content -LiteralPath $environmentPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($environment.schema -ne 1 -or -not $environment.files) { throw "Повреждён перечень частной среды." }
+    }
+
+    $records = @($record.files.PSObject.Properties)
+    $metadata = @{ "build-info.json" = $record.manifest_sha256 }
+    if ($environment) { $metadata["environment-files.json"] = $passport.environment_inventory_sha256 }
+    foreach ($entry in $records) {
+        $name = $entry.Name
+        $parts = $name.Split("/")
+        if ($name -match '[\\:*?"<>|\x00-\x1f]' -or @($parts | Where-Object { -not $_ -or $_ -match '[. ]$' }).Count) {
+            throw "Небезопасный путь в перечне удаления."
+        }
+        $known = $null
+        if ($parts.Length -eq 1 -and $name -cin @("install.ps1", "install-runtime.psm1", "runtime-versions.json")) {
+            $known = $passport.files.PSObject.Properties[$name]
+        } elseif ($parts.Length -gt 1 -and $parts[0] -ceq "app") {
+            $known = $passport.files.PSObject.Properties[$name.Substring(4)]
+        } elseif ($environment -and (($parts.Length -gt 1 -and $parts[0] -cin @("runtime", ".venv")) -or
+                ($parts.Length -gt 2 -and $parts[0] -ceq "cache" -and $parts[1] -cin @("pip", "runtime-dl")))) {
+            $known = $environment.files.PSObject.Properties[$name]
+        }
+        if (-not $known -or $entry.Value -cnotmatch '^[0-9a-f]{64}$' -or $entry.Value -cne $known.Value) {
+            throw "Файл из перечня удаления отсутствует в проверенном составе: $name."
+        }
+    }
+    foreach ($entry in $records) {
+        if (-not $entry.Name.Contains("/")) { $metadata[$entry.Name] = $entry.Value; continue }
+        $path = Join-Path $Target ($entry.Name.Replace("/", "\"))
+        try { Assert-NoInstallLinks $path } catch { continue }
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        if ((Get-InstallFileHash $path) -cne $entry.Value) { continue }
+        Remove-Item -LiteralPath $path -ErrorAction Stop
+        $parent = Split-Path $path -Parent
+        while ($parent -ine $Target) {
+            Assert-NoInstallLinks $parent
+            if (@(Get-ChildItem -LiteralPath $parent -Force -ErrorAction Stop).Count) { break }
+            [IO.Directory]::Delete($parent, $false)
+            $parent = Split-Path $parent -Parent
+        }
+    }
+    $finalize = [pscustomobject]@{
+        schema = 1; action = "uninstall"; phase = "finalize"
+        target_dir = $Target; data_dir = $record.data_dir; metadata = [pscustomobject]$metadata
+    }
+    Write-InstallOperation $operationPath $finalize -Replace
+    Complete-VerifiedRemoval $finalize
+}
+
 # ================================ УДАЛЕНИЕ ================================
 if ($Uninstall) {
     if (-not $layoutRecord) { Fail "В $Target нет паспорта установки. Удаление не начато." }
+    if ($layoutRecord.action -and $layoutRecord.action -cne "uninstall") {
+        Fail "Сначала завершите прерванную установку."
+    }
     $runtime = Join-Path $Target "runtime\python.exe"
     $uninstallSource = if (Test-Path -LiteralPath (Join-Path $Source "install_database.py") -PathType Leaf) { $Source } else { $AppDir }
     $tool = Join-Path $uninstallSource "install_database.py"
-    try {
-        $moduleRoot = if ($uninstallSource -eq $AppDir) { $Target } else { $Source }
-        Import-Module (Join-Path $moduleRoot "install-runtime.psm1") -ErrorAction Stop
-        $spec = Read-RuntimeSpec (Join-Path $Target "runtime-versions.json")
-        Assert-NoInstallLinks $Target
-        Assert-NoInstallLinks $DataDir
-        if (-not (Test-RuntimeOk (Join-Path $Target "runtime") $spec $runtime)) {
-            throw "Частный Python установки не прошёл проверку."
-        }
-        if (@(Get-ProgramProcesses $Target).Count) { throw "Закройте программу перед удалением." }
-    } catch { Fail $_.Exception.Message }
     $lock = $null
     try {
+        $moduleRoot = if ($uninstallSource -eq $AppDir) { $Target } else { $Source }
+        $module = Join-Path $moduleRoot "install-runtime.psm1"
+        if ($layoutRecord.phase -ceq "finalize" -and -not (Test-Path -LiteralPath $module -PathType Leaf)) {
+            function Assert-NoInstallLinks([string]$Path) {
+                while ($Path) {
+                    if ((Test-Path -LiteralPath $Path) -and ((Get-Item -LiteralPath $Path -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        throw "Путь является ссылкой: $Path."
+                    }
+                    $Path = Split-Path $Path -Parent
+                }
+            }
+        } else {
+            Import-Module $module -ErrorAction Stop
+        }
+        Assert-NoInstallLinks $Target
+        Assert-NoInstallLinks $DataDir
+        $item = $Target
+        while ($item) {
+            if (Test-Path -LiteralPath (Join-Path $item ".git")) { throw "Цель находится в рабочей копии Git." }
+            $item = Split-Path $item -Parent
+        }
+        if (@(Get-ProgramProcesses $Target).Count) { throw "Закройте программу перед удалением." }
         $lock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
             [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
-        $reportText = & $runtime -B $tool --target $Target --data-dir $DataDir --uninstall-report
-        if ($LASTEXITCODE -ne 0) { Fail "Удаление не начато: проверка состава установки не пройдена." }
-        $report = $reportText | ConvertFrom-Json -ErrorAction Stop
-        Write-Host "Папка программы: $Target"
-        Write-Host "Папка данных сохраняется: $DataDir"
-        Write-Host "Будут удалены только перечисленные файлы поставки:"
-        Show-FileList @($report.files) -All
-        if (-not $Yes) {
-            if ($nonInteractive) { Fail "Для подтверждённого удаления без терминала укажите -Yes." }
-            $answer = Read-Host "Удалить перечисленные файлы? [y/N]"
-            if ($answer -notmatch '^(y|yes|д|да)$') { Write-Host "Удаление отменено."; exit 0 }
-        }
-        if (-not $SkipClaudeConfig) {
-            $claude = Select-ClaudeConfig
-            if ($claude -and -not (Get-Process -Name "Claude" -ErrorAction SilentlyContinue)) {
-                $null = & $runtime -B (Join-Path $uninstallSource "install_client.py") --config $claude --target $Target --data-dir $DataDir --remove
-                if ($LASTEXITCODE -ne 0) { Fail "Не удалось отключить Claude. Файлы программы оставлены." }
+        if ($layoutRecord.action -eq "uninstall") {
+            $removeRecord = $layoutRecord
+        } else {
+            $spec = Read-RuntimeSpec (Join-Path $Target "runtime-versions.json")
+            if (-not (Test-RuntimeOk (Join-Path $Target "runtime") $spec $runtime)) {
+                throw "Частный Python установки не прошёл проверку."
             }
+            if ($uninstallSource -eq $AppDir) {
+                Assert-NoInstallLinks $tool
+                if ((Get-InstallFileHash $tool) -cne $layoutRecord.files."install_database.py") {
+                    throw "Служебный модуль удаления не совпадает с паспортом программы."
+                }
+            }
+            $reportText = & $runtime -B $tool --target $Target --data-dir $DataDir --uninstall-report
+            if ($LASTEXITCODE -ne 0) { throw "Проверка состава установки не пройдена." }
+            $report = $reportText | ConvertFrom-Json -ErrorAction Stop
+            $names = @($report.files.PSObject.Properties.Name)
+            Write-Host "Папка программы: $Target"
+            Write-Host "Папка данных сохраняется: $DataDir"
+            Write-Host "Будут удалены перечисленные файлы поставки и среды:"
+            Show-FileList $names -All
+            if (-not $Yes) {
+                if ($nonInteractive) { throw "Для подтверждённого удаления без терминала укажите -Yes." }
+                $answer = Read-Host "Удалить перечисленные файлы? [y/N]"
+                if ($answer -notmatch '^(y|yes|д|да)$') { Write-Host "Удаление отменено."; exit 0 }
+            }
+            if (-not $SkipClaudeConfig) {
+                $claude = Select-ClaudeConfig
+                if ($claude -and (Get-Process -Name "Claude" -ErrorAction SilentlyContinue)) {
+                    throw "Закройте Claude Desktop перед отключением."
+                }
+                if ($claude) {
+                    $null = & $runtime -B (Join-Path $uninstallSource "install_client.py") --config $claude --target $Target --data-dir $DataDir --remove
+                    if ($LASTEXITCODE -ne 0) { throw "Не удалось отключить Claude. Файлы программы оставлены." }
+                }
+            }
+            $removeRecord = @{
+                schema = 1; action = "uninstall"; target_dir = $Target; data_dir = $DataDir
+                manifest_sha256 = $report.manifest_sha256; files = $report.files
+            }
+            Write-InstallOperation $operationPath $removeRecord
         }
-        $resultText = & $runtime -B $tool --target $Target --data-dir $DataDir --uninstall-apply
-        if ($LASTEXITCODE -ne 0) { Fail "Удаление прервано. Проверьте сообщение и повторите удаление." }
-        $result = $resultText | ConvertFrom-Json -ErrorAction Stop
-        if ($result.remaining.Count) {
+        Remove-VerifiedInstallation $removeRecord
+        $remaining = @(Get-ChildItem -LiteralPath $Target -Force -Name | Where-Object { $_ -ne ".install.lock" })
+        if ($remaining.Count) {
             Write-Host "Сохранённые остатки в папке программы:"
-            Show-FileList @($result.remaining) -All
+            Show-FileList $remaining -All
         }
         exit 0
     } catch { Fail $_.Exception.Message }
@@ -558,12 +706,9 @@ if (-not (Test-Path -LiteralPath $operationPath)) {
         schema = 1; action = "prepare-app"; target_dir = $Target; data_dir = $DataDir
         source_dir = $Source; copy_only = [bool]$AcceptanceCopyOnly; previous_manifest_sha256 = $oldManifestSha
     }
-    $bytes = [Text.Encoding]::UTF8.GetBytes(($preparing | ConvertTo-Json -Compress))
-    try {
-        $journalStream = [IO.File]::Open($operationPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-        try { $journalStream.Write($bytes, 0, $bytes.Length); $journalStream.Flush($true) }
-        finally { $journalStream.Dispose() }
-    } catch { Fail "Не удалось записать начало операции установки." }
+    try { Write-InstallOperation $operationPath $preparing }
+    catch { Fail "Не удалось записать начало операции установки." }
+
 }
 if (-not $insideProfile) {
     # вне профиля Windows по умолчанию дала бы право изменения всем пользователям — закрываем

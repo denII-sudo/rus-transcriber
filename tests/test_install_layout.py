@@ -1,6 +1,8 @@
 """Публикация, повтор, удаление и настройки Claude в синтетических папках."""
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -28,7 +30,7 @@ class InstallerLayoutTests(unittest.TestCase):
         buildinfo.stage_application(self.source, self.target)
         return install_database.publish_installation(self.source, self.target, self.data)
 
-    def test_install_creates_empty_v5_and_uninstall_preserves_data_and_changed_files(self):
+    def test_install_creates_empty_v5_and_removal_plan_excludes_data_and_changed_files(self):
         first = self.install()
         self.assertEqual(first["layout"], 1)
         db = self.data / "state.sqlite3"
@@ -44,15 +46,65 @@ class InstallerLayoutTests(unittest.TestCase):
         unknown = self.target / "hf.txt"
         unknown.write_text("synthetic", encoding="utf-8")
         before = db.read_bytes()
-        plan = install_database.uninstall_application(self.target, self.data)
+        plan = install_database.uninstall_report(self.target, self.data)
         self.assertNotIn("app/buildinfo.py", plan["files"])
         self.assertNotIn("hf.txt", plan["files"])
         self.assertIn("app/server.py", plan["files"])
-        install_database.uninstall_application(self.target, self.data, apply=True)
         self.assertEqual(db.read_bytes(), before)
         self.assertEqual(changed.read_text(encoding="utf-8"), "# user edited")
         self.assertEqual(unknown.read_text(encoding="utf-8"), "synthetic")
-        self.assertFalse((self.target / "app/server.py").exists())
+        self.assertTrue((self.target / "app/server.py").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell removal")
+    def test_powershell_removes_only_approved_files_and_owned_environment(self):
+        for relative in ("runtime/base.bin", ".venv/Scripts/launcher.bin", "cache/pip/download.bin"):
+            path = self.target / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"synthetic environment")
+        self.install()
+        report = install_database.uninstall_report(self.target, self.data)
+        self.assertIn("runtime/base.bin", report["files"])
+        self.assertIn("cache/pip/download.bin", report["files"])
+        previous = self.target / "runtime/notes.txt"
+        previous.write_text("keep", encoding="utf-8")
+        modified = self.target / "app/buildinfo.py"
+        modified.write_text("# user edited after seeing the report", encoding="utf-8")
+        operation = self.target / "install-operation.json"
+        record = {"schema": 1, "action": "uninstall", "target_dir": str(self.target), "data_dir": str(self.data),
+                  "files": report["files"], "manifest_sha256": report["manifest_sha256"]}
+        operation.write_text(json.dumps(record), encoding="utf-8")
+        repo = Path(__file__).resolve().parents[1]
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$root = $env:RT_TEST_REPO
+$Target = $env:RT_TEST_TARGET
+$passportPath = Join-Path $Target 'build-info.json'
+$operationPath = Join-Path $Target 'install-operation.json'
+Import-Module (Join-Path $root 'install-runtime.psm1')
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'install.ps1'), [ref]$tokens, [ref]$errors)
+foreach ($func in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst]}, $true)) {
+    if ($func.Name -in @('Get-InstallFileHash','Write-InstallOperation','Complete-VerifiedRemoval','Remove-VerifiedInstallation')) {
+        . ([scriptblock]::Create($func.Extent.Text))
+    }
+}
+$record = Get-Content -LiteralPath $operationPath -Raw -Encoding UTF8 | ConvertFrom-Json
+Remove-VerifiedInstallation $record
+"""
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+            env=dict(os.environ, RT_TEST_REPO=str(repo), RT_TEST_TARGET=str(self.target)),
+            capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors="replace"))
+        self.assertTrue((self.data / "state.sqlite3").is_file())
+        self.assertEqual(modified.read_text(encoding="utf-8"), "# user edited after seeing the report")
+        self.assertEqual(previous.read_text(encoding="utf-8"), "keep")
+        self.assertFalse(operation.exists())
+        self.assertFalse((self.target / "cache/pip/download.bin").exists())
+        self.assertFalse((self.target / ".venv").exists())
+        self.assertFalse((self.target / "runtime/base.bin").exists())
 
     def test_update_preserves_existing_database_and_refuses_a_different_data_dir(self):
         self.install()
@@ -86,7 +138,7 @@ class InstallerLayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Папка данных занята"):
             self.install()
         with self.assertRaisesRegex(ValueError, "паспорт"):
-            install_database.uninstall_application(self.target, self.data, apply=True)
+            install_database.uninstall_report(self.target, self.data)
         self.assertEqual(note.read_text(encoding="utf-8"), "keep")
         self.assertFalse((self.target / "app").exists())
 

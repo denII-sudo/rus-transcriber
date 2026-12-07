@@ -11,6 +11,8 @@ from uuid import uuid4
 import buildinfo
 import storage
 
+ENVIRONMENT_INVENTORY = "environment-files.json"
+
 
 def ordinary_data_path(data):
     data = storage.check_local_path(Path(data))
@@ -139,6 +141,72 @@ def retire_previous_application(target, old_files):
 
 
 
+def _record_environment(target, record, journal):
+    inventory = target / ENVIRONMENT_INVENTORY
+    published = record.get("environment_inventory_sha256")
+    if published is not None:
+        if not buildinfo._regular_file(inventory) or buildinfo.file_hash(inventory) != published:
+            raise ValueError("Состав частной среды изменился после начала установки.")
+        return published
+    runtime, venv = target / "runtime", target / ".venv"
+    present = [component for component in (runtime, venv) if component.exists() or buildinfo._linked(component)]
+    if not present:
+        return None
+    if len(present) != 2 or any(not item.is_dir() or buildinfo._linked(item) for item in present):
+        raise ValueError("Неполная пара частной среды.")
+    if inventory.exists() or buildinfo._linked(inventory):
+        raise ValueError("Чужой перечень частной среды сохранён без изменений.")
+
+    def read_error(error):
+        raise error
+
+    for relative in ("cache/pip", "cache/runtime-dl"):
+        folder = target / relative
+        if any(buildinfo._linked(path) for path in (folder, folder.parent)):
+            raise ValueError("Штатная папка кэша является ссылкой.")
+        if folder.is_dir():
+            present.append(folder)
+    files = {}
+    for component in present:
+        for folder, dirs, names in os.walk(component, followlinks=False, onerror=read_error):
+            parent = Path(folder)
+            if any(buildinfo._linked(parent / name) for name in (*dirs, *names)):
+                raise ValueError("В составе частной среды обнаружена ссылка.")
+            for name in names:
+                file = parent / name
+                if file == runtime / "runtime-info.json":
+                    continue
+                files[file.relative_to(target).as_posix()] = buildinfo.file_hash(file)
+    buildinfo.write_operation_record(inventory, {"schema": 1, "files": files})
+    published = buildinfo.file_hash(inventory)
+    record["environment_inventory_sha256"] = published
+    buildinfo.write_operation_record(journal, record, replace=True)
+    return published
+
+
+def _environment_files(target, manifest):
+    expected = manifest.get("environment_inventory_sha256")
+    if expected is None:
+        return {}
+    inventory = target / ENVIRONMENT_INVENTORY
+    if (not buildinfo._regular_file(inventory) or inventory.stat().st_size > 32_000_000
+            or buildinfo.file_hash(inventory) != expected):
+        raise ValueError("Перечень частной среды не соответствует паспорту.")
+    data = json.loads(inventory.read_text(encoding="utf-8"))
+    if data.get("schema") != 1 or not isinstance(data.get("files"), dict):
+        raise ValueError("Повреждён перечень частной среды.")
+    files = data["files"]
+    for name in files:
+        pieces = name.split("/")
+        component = len(pieces) >= 2 and pieces[0] in ("runtime", ".venv")
+        cache = len(pieces) >= 3 and pieces[0] == "cache" and pieces[1] in ("pip", "runtime-dl")
+        if (not (component or cache) or ":" in name or "\\" in name
+                or any(part in ("", ".", "..") or part.endswith((".", " ")) for part in pieces)
+                or not isinstance(files[name], str) or not buildinfo.HASH.fullmatch(files[name])):
+            raise ValueError("Недопустимый файл в перечне частной среды.")
+    return files
+
+
 def publish_installation(source, target, data, *, copy_only=False):
     source, target = buildinfo._application_directories(source, target)
     data = ordinary_data_path(buildinfo._verify_data_dir(target, data))
@@ -189,7 +257,13 @@ def publish_installation(source, target, data, *, copy_only=False):
     publish_root_files(source, target, record["previous_files"])
     confirmed_old = (current_files if current_files and
                      buildinfo.file_hash(target / buildinfo.MANIFEST) == record["previous_manifest_sha256"] else {})
-    summary = buildinfo.write_manifest(source, target, data_dir=data)
+    environment_sha = old.get("environment_inventory_sha256") if old else None
+    if not copy_only:
+        if environment_sha is not None:
+            _environment_files(target, old)
+        elif record["previous_manifest_sha256"] is None:
+            environment_sha = _record_environment(target, record, journal)
+    summary = buildinfo.write_manifest(source, target, data_dir=data, environment_sha256=environment_sha)
     if confirmed_old:
         retire_previous_application(target, confirmed_old)
     journal.unlink()
@@ -220,7 +294,7 @@ def check_installed_application(target, data, *, copy_only=False):
     return {}
 
 
-def uninstall_application(target, data, *, apply=False):
+def uninstall_report(target, data):
     target = target.absolute()
     data = ordinary_data_path(buildinfo._verify_data_dir(target, data))
     if (not target.is_dir() or any(buildinfo._linked(p) for p in (target, *target.parents))
@@ -230,52 +304,22 @@ def uninstall_application(target, data, *, apply=False):
     manifest = buildinfo._manifest(target)
     if not manifest or manifest.get("layout") != buildinfo.INSTALL_LAYOUT or Path(manifest["data_dir"]) != data:
         raise ValueError("Нужен подтверждённый паспорт этой установки.")
-    operation = target / buildinfo.INSTALL_OPERATION
-    operation_record = {"schema": 1, "action": "uninstall", "target_dir": str(target), "data_dir": str(data),
-                        "manifest_sha256": buildinfo.file_hash(passport_path)}
-    if operation.exists() or buildinfo._linked(operation):
-        if not buildinfo._regular_file(operation) or operation.stat().st_size > 8192:
-            raise ValueError("Повреждена запись операции.")
-        if json.loads(operation.read_text(encoding="utf-8")) != operation_record:
-            raise ValueError("Сначала завершите предыдущую операцию с этой установкой.")
-
+    if (target / buildinfo.INSTALL_OPERATION).exists() or buildinfo._linked(target / buildinfo.INSTALL_OPERATION):
+        raise ValueError("Сначала завершите предыдущую операцию с этой установкой.")
     app = target / "app"
     if buildinfo._linked(app):
         raise ValueError("Папка приложения является ссылкой.")
-    files = []
-    for name in manifest["files"]:
+    removable = {}
+    for name, digest in manifest["files"].items():
         path = target / name if name in buildinfo.INSTALL_ROOT_FILES else buildinfo._inside(app, name)
-        if path is not None and buildinfo._regular_file(path) and buildinfo.file_hash(path) == manifest["files"][name]:
-            files.append((name, path))
-    if not apply:
-        return {"files": [p.relative_to(target).as_posix() for _, p in files]}
-
-    if not operation.exists():
-        with operation.open("x", encoding="utf-8") as journal:
-            json.dump(operation_record, journal)
-            journal.flush()
-            os.fsync(journal.fileno())
-    # Remove application files first. The root installer remains available on a partial failure.
-    files.sort(key=lambda item: item[0] in buildinfo.INSTALL_ROOT_FILES)
-    for name, path in files:
-        base = target if name in buildinfo.INSTALL_ROOT_FILES else app
-        if not buildinfo._regular_file(path) or buildinfo.file_hash(path) != manifest["files"][name]:
-            continue
-        if base == app and (buildinfo._linked(app) or buildinfo._inside(app, name) != path):
-            continue
-        path.unlink()
-        parent = path.parent
-        while parent != target and not buildinfo._linked(parent):
-            try:
-                parent.rmdir()
-            except OSError:
-                break
-            parent = parent.parent
-    if buildinfo.file_hash(passport_path) != operation_record["manifest_sha256"]:
-        raise ValueError("Паспорт установки изменился во время удаления.")
-    passport_path.unlink()
-    operation.unlink()
-    return {"remaining": sorted(p.name for p in target.iterdir() if p.name != ".install.lock")}
+        if path is not None and buildinfo._regular_file(path) and buildinfo.file_hash(path) == digest:
+            removable[path.relative_to(target).as_posix()] = digest
+    for name, digest in _environment_files(target, manifest).items():
+        path = target / name
+        if (not any(buildinfo._linked(parent) for parent in path.parents if parent != target)
+                and buildinfo._regular_file(path) and buildinfo.file_hash(path) == digest):
+            removable[name] = digest
+    return {"files": removable, "manifest_sha256": buildinfo.file_hash(passport_path)}
 
 
 if __name__ == "__main__":
@@ -287,13 +331,12 @@ if __name__ == "__main__":
     uninstall = parser.add_mutually_exclusive_group()
     uninstall.add_argument("--check-update", action="store_true")
     uninstall.add_argument("--uninstall-report", action="store_true")
-    uninstall.add_argument("--uninstall-apply", action="store_true")
     args = parser.parse_args()
     try:
         if args.check_update:
             summary = check_installed_application(args.target, args.data_dir, copy_only=args.copy_only)
-        elif args.uninstall_report or args.uninstall_apply:
-            summary = uninstall_application(args.target, args.data_dir, apply=args.uninstall_apply)
+        elif args.uninstall_report:
+            summary = uninstall_report(args.target, args.data_dir)
         else:
             if args.source is None:
                 parser.error("--source is required for installation")
