@@ -31,6 +31,7 @@ import paths  # noqa: E402
 import core  # noqa: E402
 import documents  # noqa: E402
 import recordings  # noqa: E402
+import rt  # noqa: E402
 import server  # noqa: E402
 import storage  # noqa: E402
 import test_conflict_replace  # noqa: E402
@@ -559,10 +560,6 @@ class McpToolsReturnText(ConspectExportErrorBase):
         self.assertNotIn("markdown", rendered[NAME])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ExplicitConspectExport(ConspectExportErrorBase):
     def setUp(self):
         super().setUp()
@@ -653,9 +650,33 @@ class ExplicitConspectExport(ConspectExportErrorBase):
         self.assertEqual(list(self.chosen.iterdir()), [other])
         self.assertEqual(other.read_bytes(), b"foreign")
 
+    def test_cli_writes_to_registered_subfolder_after_terminal_confirmation(self):
+        nested = self.chosen / "Отдельные свёртки"
+        nested.mkdir()
+        args = ["conspect-export", self.rid, "--name", NAME, "--dest", str(nested)]
+        with patch.object(rt, "human_ok", return_value=False), patch.object(rt, "log"):
+            self.assertEqual(rt.main(args), 2)
+        self.assertEqual(list(nested.iterdir()), [])
+        with patch.object(rt, "human_ok", return_value=True), patch.object(rt, "log"), patch.object(rt, "out") as out:
+            self.assertEqual(rt.main(args), 0)
+        self.check_bytes(out.call_args.args[0])
+
+    def test_fallback_write_failure_keeps_revision_and_reports_destination(self):
+        with patch.object(recordings, "materialize_conspects", side_effect=PermissionError(13, "папка без записи")):
+            plan = conspect_export.prepare(self.conspect_id)
+        self.assertFalse(Path(plan["folder"]).exists())
+        with patch.object(os, "link", side_effect=PermissionError(13, "запасная папка без записи")):
+            with self.assertRaisesRegex(storage.StorageError, "conspect-exports"):
+                conspect_export.publish(plan)
+        self.assertEqual(self.saved(), self.revision)
+        self.assertEqual(self.outbox(), [(1, "synced")])
+
     def test_unregistered_and_git_folders_are_refused(self):
         with self.assertRaisesRegex(ValueError, "зарегистрированного корня"):
             conspect_export.prepare(self.conspect_id, str(self.chosen.parent))
         (self.chosen / ".git").mkdir()
         with self.assertRaisesRegex(ValueError, "рабочей копии"):
             conspect_export.prepare(self.conspect_id, str(self.chosen))
+
+if __name__ == "__main__":
+    unittest.main()
