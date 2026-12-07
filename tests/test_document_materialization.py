@@ -17,11 +17,11 @@ def uid():
 
 class RelativePathTests(unittest.TestCase):
     def test_portable_relative_path_preserves_case_and_rejects_anchors(self):
-        self.assertEqual(documents._relative_parts(r"Записи\Итог.md"), ("Записи", "Итог.md"))
+        self.assertEqual(documents.relative_parts(r"Записи\Итог.md"), ("Записи", "Итог.md"))
         for path in ("/root/a", r"\root\a", "C:relative.md", r"C:\absolute.md",
                      r"\\server\share\a", r"dir\..\a", "folder/a.md:stream", "a\0b"):
             with self.subTest(path=path), self.assertRaises(ValueError):
-                documents._relative_parts(path)
+                documents.relative_parts(path)
 
 
 class DocumentTests(unittest.TestCase):

@@ -1,8 +1,10 @@
+import atexit
 import hashlib
 import json
 import contextlib
 import io
 import sqlite3
+import shutil
 import os
 import subprocess
 import sys
@@ -11,6 +13,11 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
+
+_TMP = tempfile.mkdtemp(prefix="rt-storage-recovery-")
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
+if "paths" not in sys.modules:
+    os.environ["RUS_TRANSCRIBER_DATA"] = _TMP
 
 import documents
 import storage

@@ -1427,7 +1427,7 @@ class Store:
             if place_id is None:
                 spelling[root_id] = str(mapped[root_id])
                 continue
-            parts = documents._relative_parts(relative)
+            parts = documents.relative_parts(relative)
             if len(parts) != 1 or not parts[0].endswith(".rus-transcriber"):
                 raise ValueError("invalid document folder at audio place")
             child = mapped[place_id] / parts[0]
@@ -1485,7 +1485,7 @@ class Store:
                                 (os.path.normcase(str(place)), str(place), place_id))
                 for audio in self.db.execute("SELECT recording_id, audio_relative FROM recordings WHERE audio_root_id=?",
                                              (place_id,)).fetchall():
-                    parts = documents._relative_parts(audio["audio_relative"])
+                    parts = documents.relative_parts(audio["audio_relative"])
                     location = os.path.normcase(str(place.joinpath(*parts)))
                     self.db.execute("UPDATE recordings SET location=? WHERE recording_id=?",
                                     (location, audio["recording_id"]))
@@ -1807,7 +1807,7 @@ class Store:
                 self.db.execute("UPDATE allowed_roots SET audio_place_id=?, place_relative=? WHERE root_id=?",
                                 (audio_root_id, place_relative, document_root_id))
                 audio_relative = audio_path.name
-                if documents._relative_parts(audio_relative) != (audio_relative,):
+                if documents.relative_parts(audio_relative) != (audio_relative,):
                     raise ValueError("invalid audio file name")
             self.db.execute("INSERT INTO recordings(recording_id, location, audio_root_id, audio_relative, "
                             "source_revision, review_revision) VALUES (?, ?, ?, ?, 1, 1)",
@@ -2247,8 +2247,8 @@ class Store:
             raise ValueError("invalid conspect JSON export") from exc
         if export_payload != payload:
             raise ValueError("conspect JSON export does not match payload")
-        json_parts = documents._relative_parts(json_relative)
-        md_parts = documents._relative_parts(md_relative)
+        json_parts = documents.relative_parts(json_relative)
+        md_parts = documents.relative_parts(md_relative)
         json_relative, md_relative = Path(*json_parts).as_posix(), Path(*md_parts).as_posix()
         if json_relative == md_relative:
             raise ValueError("conspect export paths must be distinct")

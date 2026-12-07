@@ -835,7 +835,7 @@ def load_recording(store, recording_id):
     if audio is not None:
         if os.path.normcase(audio["path_spelling"]) != audio["path"]:
             raise storage.StorageError("audio place path spelling does not match registered path")
-        data["file"] = str(Path(audio["path_spelling"]).joinpath(*documents._relative_parts(audio["audio_relative"])))
+        data["file"] = str(Path(audio["path_spelling"]).joinpath(*documents.relative_parts(audio["audio_relative"])))
     binding = document_binding(store, recording_id)
     data.update(document_revision=binding["document_revision"],
                 document_sync=document_sync_state(store, recording_id, binding["document_revision"]),
@@ -884,7 +884,7 @@ def prepare_new_layout(store, root_path, document_paths):
         raise ValueError("invalid document paths")
     normalized = {}
     for kind, relative in document_paths.items():
-        parts = documents._relative_parts(relative)
+        parts = documents.relative_parts(relative)
         normalized[kind] = Path(*parts).as_posix()
     if len(set(normalized.values())) != 3:
         raise ValueError("document paths must be distinct")
