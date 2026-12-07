@@ -266,7 +266,8 @@ class QuickCheckTests(unittest.TestCase):
     def test_self_check_outside_program_does_not_import_paths(self):
         """K: установщик запускает selfcheck.py без RUS_TRANSCRIBER_DATA — paths не импортируется, база не та."""
         make_store(self.main)
-        with mock.patch.dict(sys.modules):
+        # папка без паспорта, как клон: в установленной копии иначе прочитался бы её настоящий паспорт
+        with mock.patch.dict(sys.modules), mock.patch.object(selfcheck, "HERE", self.base):
             del sys.modules["paths"]
             part = selfcheck.run_database()
             self.assertNotIn("paths", sys.modules)

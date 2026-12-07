@@ -1156,6 +1156,7 @@ if ($SkipSelfCheck) {
             if ($t.fallback) { Write-Host "  параллельный запуск тестов не удался, тесты прошли одним процессом: $($t.fallback)" -ForegroundColor DarkGray }
         }
         if ($sc.check_repo -and $sc.check_repo.partial) { Write-Host "  проверка файлов частичная: $($sc.check_repo.note)" -ForegroundColor DarkGray }
+        if ($sc.database -and -not $sc.database.ok) { Write-Host "  база записей: $($sc.database.error)" -ForegroundColor Yellow }
         # наблюдение: версии Python и SQLite на каждой машине в одном виде (то же — в runtime\runtime-info.json)
         $rt = $sc.runtime
         if ($rt) {

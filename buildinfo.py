@@ -200,6 +200,21 @@ def installation_root(here):
     return here
 
 
+def application_dir(root):
+    """Папка кода программы: app в установленной раскладке, сам корень в клоне."""
+    app = Path(root) / "app"
+    return app if (app / "paths.py").is_file() else Path(root)
+
+
+def program_command(script, root=None):
+    """Команда запуска модуля программы для человека из папки программы: в установленной копии — её частный
+    Python и модуль в app, в клоне — python из папки клона."""
+    base = installation_root(Path(root) if root is not None else Path(__file__).resolve().parent)
+    if application_dir(base) != base:
+        return f".\\.venv\\Scripts\\python.exe .\\app\\{script}"
+    return f"python {script}"
+
+
 def installed_file_hashes(root, files):
     app = root / "app"
     if is_redirected_path(app) or not app.is_dir():

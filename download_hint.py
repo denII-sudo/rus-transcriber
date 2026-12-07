@@ -96,25 +96,22 @@ def _root(root=None) -> str:
 
 
 def _application(base) -> Path:
-    """Папка кода: в установленной раскладке — app, в клоне — сам корень."""
-    app = Path(base) / "app"
-    return app if (app / "paths.py").is_file() else Path(base)
+    from buildinfo import application_dir
 
-
-def _installed(root=None) -> bool:
-    base = _root(root)
-    return _application(base) != Path(base)
+    return application_dir(base)
 
 
 def doc_path(root=None) -> str:
     """Путь к инструкции от папки программы: с app\\ только в установленной раскладке."""
-    return "app\\" + DOC.replace("/", "\\") if _installed(root) else DOC
+    base = _root(root)
+    return "app\\" + DOC.replace("/", "\\") if _application(base) != Path(base) else DOC
 
 
 def hint_command(root=None) -> str:
     """Команда печати подсказки, выполняемая из папки программы."""
-    script = ".\\app\\download_hint.py" if _installed(root) else "download_hint.py"
-    return f".\\.venv\\Scripts\\python.exe {script}"
+    from buildinfo import program_command
+
+    return program_command("download_hint.py", root)
 
 
 def manual_download_script(root=None) -> str:
