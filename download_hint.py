@@ -86,7 +86,7 @@ def certificate_hint(ex) -> str:
         return ""
     return (" Обнаружена ошибка проверки TLS-сертификата. Сначала проверьте хост "
             f"и код ошибки по инструкции: {doc_path()}. Если это истёкший сертификат CDN GigaAM, "
-            f"команды разовой загрузки: {hint_command()}")
+            f"готовые команды разовой загрузки выведет запуск {hint_command()}")
 
 
 def _root(root=None) -> str:
@@ -107,10 +107,10 @@ def doc_path(root=None) -> str:
 
 
 def hint_command(root=None) -> str:
-    """Команда печати подсказки, с абсолютными путями."""
-    from buildinfo import program_command
+    """Запуск печати подсказки для текста сообщения: терминал и команда с абсолютными путями."""
+    from buildinfo import program_hint
 
-    return program_command("download_hint.py", root)
+    return program_hint("download_hint.py", root=root)
 
 
 def manual_download_script(root=None) -> str:

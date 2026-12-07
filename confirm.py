@@ -226,8 +226,8 @@ def require(action, args, summary_lines):
         raise NotConfirmed("Окно подтверждения здесь показать нельзя (confirm_mode=dialog). Ничего не выполнено.")
     request_terminal(key, action, text)
     _log(action, "запрос в терминал", "terminal")
-    raise NotConfirmed("Нужно подтверждение человека. Попросите его открыть терминал (в Windows — PowerShell) и выполнить "
-                       f"`{buildinfo.program_command('rt.py')} approve` — он увидит, что именно будет сделано, "
+    raise NotConfirmed("Нужно подтверждение человека. Попросите его выполнить "
+                       f"{buildinfo.program_hint('rt.py', 'approve')} — он увидит, что именно будет сделано, "
                        "и ответит на клавиатуре. "
                        "После этого повторите вызов с теми же параметрами (разрешение одноразовое, 5 минут). "
                        "Подтвердить за человека нельзя.")

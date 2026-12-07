@@ -592,6 +592,7 @@ class ProgramCommandTests(unittest.TestCase):
             command = buildinfo.program_command("rt.py", root)       # частный Python установки и app\rt.py, абсолютно
             self.assertTrue(command.startswith(f'& "{root / ".venv"}'), command)
             self.assertTrue(command.endswith(f'python.exe" "{root / "app" / "rt.py"}"'), command)
+            self.assertEqual(f"в PowerShell: `{command} approve`", buildinfo.program_hint("rt.py", "approve", root))
 
 
 class StaleFilesTests(unittest.TestCase):

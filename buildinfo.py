@@ -216,6 +216,13 @@ def program_command(script, root=None):
     return f'& "{base / ".venv" / "Scripts" / "python.exe"}" "{app / script}"'
 
 
+
+def program_hint(script, args="", root=None):
+    """Команда запуска модуля для текста подсказки человеку, с названием терминала: `&` работает только в PowerShell."""
+    command = program_command(script, root) + (f" {args}" if args else "")
+    return f"в PowerShell: `{command}`"
+
+
 def installed_file_hashes(root, files):
     app = root / "app"
     if is_redirected_path(app) or not app.is_dir():

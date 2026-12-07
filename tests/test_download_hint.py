@@ -57,11 +57,14 @@ class DownloadHintTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             self.assertEqual(os.fspath(root / download_hint.DOC), download_hint.doc_path(root))   # клон
-            self.assertEqual(f'python "{root / "download_hint.py"}"', download_hint.hint_command(root))
+            self.assertEqual(f'в PowerShell: `python "{root / "download_hint.py"}"`',
+                             download_hint.hint_command(root))
             _installed_layout(root)
             self.assertEqual(os.fspath(root / "app" / download_hint.DOC), download_hint.doc_path(root))
             py = root / ".venv" / "Scripts" / "python.exe"
-            self.assertEqual(f'& "{py}" "{root / "app" / "download_hint.py"}"', download_hint.hint_command(root))
+            # T359-5: `&` работает только в PowerShell — подсказка называет терминал
+            self.assertEqual(f'в PowerShell: `& "{py}" "{root / "app" / "download_hint.py"}"`',
+                             download_hint.hint_command(root))
 
     def test_certificate_checks_in_document_need_no_program_code(self):
         # T359-1: при сбое pip на первой установке app ещё нет; проверка сертификата не должна её требовать
@@ -96,7 +99,8 @@ class DownloadHintTests(unittest.TestCase):
             loads = [line.replace(py, sys.executable) for line in script.splitlines() if line.startswith("& ")]
             self.assertEqual(2, len(loads), script)
             (root / "app" / "download_hint.py").write_text("print('hint OK')\n", encoding="utf-8")
-            loads.append(download_hint.hint_command(root).replace(py, sys.executable))     # из чужой папки
+            command = download_hint.hint_command(root).split("`")[1]              # команда из текста подсказки
+            loads.append(command.replace(py, sys.executable))                    # выполняется из чужой папки
             check = Path(tmp) / "check.ps1"
             check.write_text("\n".join(loads) + "\n", encoding="utf-8-sig")
             # не из клона: иначе настоящий paths.py нашёлся бы через текущую папку или PYTHONPATH

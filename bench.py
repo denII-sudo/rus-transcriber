@@ -1066,7 +1066,7 @@ def main():
         if any(r.get("cert_error") for r in results):
             lines += ["", "**Ошибки сертификата:** сервер моделей не прошёл проверку TLS. "
                           f"Проверка и разовая ручная загрузка: {download_hint.doc_path()}; "
-                          f"команды: `{download_hint.hint_command()}`."]
+                          f"команды выведет запуск {download_hint.hint_command()}."]
 
         best_main_v = merge_variant(best_main, variants)
         best_ctc_v = merge_variant(best_ctc, variants)
