@@ -329,11 +329,6 @@ foreach ($candidate in @($operationPath, $passportPath)) {
             throw "Файл метаданных непригоден: $candidate."
         }
         $record = Get-Content -LiteralPath $candidate -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        if ($candidate -eq $passportPath -and $record.layout -ne 1) {
-            throw ("В $Target стоит программа прежнего вида (без каталога app). Этот установщик не обновляет и не удаляет её, " +
-                   "ничего не изменено. Для перехода поставьте новую версию в новую пустую папку программы с новой папкой данных " +
-                   "(-Target, -DataDir); прежняя установка останется как есть.")
-        }
         if ($record.schema -ne 1 -or $record.target_dir -ine $Target -or
             ($candidate -eq $operationPath -and $record.action -cnotin @("prepare-app", "switch-app", "uninstall")) -or
             ($candidate -eq $passportPath -and $record.layout -ne 1) -or

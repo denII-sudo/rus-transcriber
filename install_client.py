@@ -94,12 +94,8 @@ def change_connection(path, target, data, *, remove=False, token=None, replace_o
             raise ValueError("Некорректный объект env подключения rus-transcriber.")
         env = dict(env)
         env.update(RUS_TRANSCRIBER_DATA=str(data))
-        replaced_env = old.get("env") if old is not None and not same else None
-        saved_token = replaced_env.get("HF_TOKEN") if isinstance(replaced_env, dict) else None
         if token:
             env["HF_TOKEN"] = token
-        elif isinstance(saved_token, str) and saved_token.strip():
-            env["HF_TOKEN"] = saved_token
         else:
             env.setdefault("HF_TOKEN", TOKEN_PLACEHOLDER)
         new.update(command=command, args=args, env=env)

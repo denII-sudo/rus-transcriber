@@ -299,9 +299,7 @@ class ClaudeConnectionTests(unittest.TestCase):
         updated = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(updated["theme"], original["theme"])
         self.assertEqual(updated["mcpServers"]["other"], original["mcpServers"]["other"])
-        replaced = updated["mcpServers"]["rus-transcriber"]["env"]
-        self.assertEqual(replaced["HF_TOKEN"], "synthetic-token")
-        self.assertNotIn("OTHER", replaced)
+        self.assertEqual(updated["mcpServers"]["rus-transcriber"]["env"]["HF_TOKEN"], install_client.TOKEN_PLACEHOLDER)
         backup, = (self.data / "backups/install").iterdir()
         saved = json.loads(backup.read_text(encoding="utf-8"))
         self.assertEqual(saved["rus-transcriber"], {"command": command, "args": args})
@@ -311,22 +309,6 @@ class ClaudeConnectionTests(unittest.TestCase):
         self.assertEqual(list(backup.parent.iterdir()), [backup])
         self.assertFalse(install_client.change_connection(self.path, old_target, self.data, remove=True))
         self.assertTrue(install_client.change_connection(self.path, self.target, self.data, remove=True))
-
-    def test_replacement_takes_a_new_token_or_the_placeholder_without_a_saved_one(self):
-        old_target = self.root / "old"
-        entry = {"command": str(buildinfo.windows_venv_python(old_target)),
-                 "args": [str(old_target / "app/server.py")]}
-        for saved_env, token, expected in (
-                ({"HF_TOKEN": "synthetic-token"}, "synthetic-new", "synthetic-new"),
-                ({}, None, install_client.TOKEN_PLACEHOLDER),
-                ({"HF_TOKEN": " "}, None, install_client.TOKEN_PLACEHOLDER)):
-            with self.subTest(saved_env=saved_env, token=token):
-                self.path.write_text(json.dumps({"mcpServers": {"rus-transcriber": dict(entry, env=saved_env)}}),
-                                     encoding="utf-8")
-                self.assertTrue(install_client.change_connection(
-                    self.path, self.target, self.data, token=token, replace_other=True))
-                active = json.loads(self.path.read_text(encoding="utf-8"))
-                self.assertEqual(active["mcpServers"]["rus-transcriber"]["env"]["HF_TOKEN"], expected)
 
     def test_same_installation_keeps_the_saved_token(self):
         command = str(buildinfo.windows_venv_python(self.target))
