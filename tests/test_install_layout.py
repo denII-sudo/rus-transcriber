@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import buildinfo
 import install_client
-import install_database
+import install_layout
 import storage
 
 
@@ -28,7 +28,7 @@ class InstallerLayoutTests(unittest.TestCase):
 
     def install(self):
         buildinfo.stage_application(self.source, self.target)
-        return install_database.publish_installation(self.source, self.target, self.data)
+        return install_layout.publish_installation(self.source, self.target, self.data)
 
     def test_install_creates_empty_v5_and_removal_plan_excludes_data_and_changed_files(self):
         first = self.install()
@@ -46,7 +46,7 @@ class InstallerLayoutTests(unittest.TestCase):
         unknown = self.target / "hf.txt"
         unknown.write_text("synthetic", encoding="utf-8")
         before = db.read_bytes()
-        plan = install_database.uninstall_report(self.target, self.data)
+        plan = install_layout.uninstall_report(self.target, self.data)
         self.assertNotIn("app/buildinfo.py", plan["files"])
         self.assertNotIn("hf.txt", plan["files"])
         self.assertIn("app/server.py", plan["files"])
@@ -57,12 +57,12 @@ class InstallerLayoutTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell removal")
     def test_powershell_removes_only_approved_files_and_owned_environment(self):
-        for relative in ("runtime/base.bin", ".venv/Scripts/launcher.bin", "cache/pip/download.bin"):
-            path = self.target / relative
+        for path in (self.target / "runtime/base.bin", buildinfo.windows_venv_python(self.target).with_name("launcher.bin"),
+                     self.target / "cache/pip/download.bin"):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"synthetic environment")
         self.install()
-        report = install_database.uninstall_report(self.target, self.data)
+        report = install_layout.uninstall_report(self.target, self.data)
         self.assertIn("runtime/base.bin", report["files"])
         self.assertIn("cache/pip/download.bin", report["files"])
         previous = self.target / "runtime/notes.txt"
@@ -73,7 +73,7 @@ class InstallerLayoutTests(unittest.TestCase):
         record = {"schema": 1, "action": "uninstall", "target_dir": str(self.target), "data_dir": str(self.data),
                   "files": report["files"], "manifest_sha256": report["manifest_sha256"]}
         operation.write_text(json.dumps(record), encoding="utf-8")
-        repo = Path(__file__).resolve().parents[1]
+        repo = buildinfo.installation_root(Path(__file__).resolve().parents[1])
         script = r"""
 $ErrorActionPreference = 'Stop'
 $root = $env:RT_TEST_REPO
@@ -113,21 +113,37 @@ Remove-VerifiedInstallation $record
         (self.source / "server.py").write_text('VERSION = "2099.1.1.2"', encoding="utf-8")
         buildinfo.stage_application(self.source, self.target)
         with self.assertRaisesRegex(ValueError, "отличается"):
-            install_database.publish_installation(self.source, self.target, self.root / "different-data")
-        install_database.publish_installation(self.source, self.target, self.data)
+            install_layout.publish_installation(self.source, self.target, self.root / "different-data")
+        install_layout.publish_installation(self.source, self.target, self.data)
         self.assertEqual(db.read_bytes(), before)
         self.assertFalse((self.target / "app.old").exists())
 
+    def test_update_preserves_changed_obsolete_files_and_keeps_stale_when_requested(self):
+        for name in ("obsolete.py", "changed.py"):
+            (self.source / name).write_bytes(b"# previous delivery")
+        self.install()
+        for name in ("obsolete.py", "changed.py"):
+            (self.source / name).unlink()
+        changed = self.target / "app/changed.py"
+        changed.write_bytes(b"# user edit")
+        plan = install_layout.check_installed_application(self.source, self.target, self.data)
+        self.assertIn("obsolete.py", plan["stale"])
+        self.assertIn("changed.py", plan["preserved"])
+        buildinfo.stage_application(self.source, self.target)
+        install_layout.publish_installation(self.source, self.target, self.data, keep_stale=True)
+        self.assertEqual(changed.read_bytes(), b"# user edit")
+        self.assertEqual((self.target / "app/obsolete.py").read_bytes(), b"# previous delivery")
+
     def test_resumes_after_database_creation_with_the_same_database(self):
         buildinfo.stage_application(self.source, self.target)
-        with patch.object(install_database, "publish_root_files", side_effect=PermissionError("blocked")):
+        with patch.object(install_layout, "publish_root_files", side_effect=PermissionError("blocked")):
             with self.assertRaises(PermissionError):
-                install_database.publish_installation(self.source, self.target, self.data)
+                install_layout.publish_installation(self.source, self.target, self.data)
         db = self.data / "state.sqlite3"
         before = db.read_bytes()
         self.assertTrue((self.target / buildinfo.INSTALL_OPERATION).is_file())
         self.assertFalse((self.target / buildinfo.MANIFEST).exists())
-        install_database.publish_installation(self.source, self.target, self.data)
+        install_layout.publish_installation(self.source, self.target, self.data)
         self.assertEqual(db.read_bytes(), before)
         self.assertFalse((self.target / buildinfo.INSTALL_OPERATION).exists())
 
@@ -138,7 +154,7 @@ Remove-VerifiedInstallation $record
         with self.assertRaisesRegex(ValueError, "Папка данных занята"):
             self.install()
         with self.assertRaisesRegex(ValueError, "паспорт"):
-            install_database.uninstall_report(self.target, self.data)
+            install_layout.uninstall_report(self.target, self.data)
         self.assertEqual(note.read_text(encoding="utf-8"), "keep")
         self.assertFalse((self.target / "app").exists())
 
@@ -154,7 +170,7 @@ class ClaudeConnectionTests(unittest.TestCase):
 
     def test_existing_connection_backup_contains_only_reconstructable_fields(self):
         old_target = self.root / "old"
-        command = str(old_target / ".venv" / "Scripts" / "python.exe")
+        command = str(buildinfo.windows_venv_python(old_target))
         args = [str(old_target / "app" / "server.py")]
         original = {"theme": {"width": 10000000000000001}, "mcpServers": {
             "other": {"command": "other", "env": {"TOKEN": "synthetic-other"}},
@@ -162,18 +178,35 @@ class ClaudeConnectionTests(unittest.TestCase):
                                 "env": {"HF_TOKEN": "synthetic-token", "OTHER": "synthetic-secret"}},
         }}
         self.path.write_text(json.dumps(original), encoding="utf-8-sig")
-        self.assertTrue(install_client.change_connection(self.path, self.target, self.data))
+        before = self.path.read_bytes()
+        with self.assertRaises(install_client.OtherInstallation):
+            install_client.change_connection(self.path, self.target, self.data)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.data.exists())
+        self.assertTrue(install_client.change_connection(self.path, self.target, self.data, replace_other=True))
         updated = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(updated["theme"], original["theme"])
         self.assertEqual(updated["mcpServers"]["other"], original["mcpServers"]["other"])
-        self.assertEqual(updated["mcpServers"]["rus-transcriber"]["env"]["HF_TOKEN"], "synthetic-token")
+        self.assertEqual(updated["mcpServers"]["rus-transcriber"]["env"]["HF_TOKEN"], install_client.TOKEN_PLACEHOLDER)
         backup, = (self.data / "backups/install").iterdir()
-        self.assertEqual(json.loads(backup.read_text(encoding="utf-8")),
-                         {"rus-transcriber": {"command": command, "args": args}})
+        saved = json.loads(backup.read_text(encoding="utf-8"))
+        self.assertEqual(saved["rus-transcriber"], {"command": command, "args": args})
+        self.assertEqual(Path(saved["config"]), self.path)
+        self.assertIn("created_at", saved)
         self.assertFalse(install_client.change_connection(self.path, self.target, self.data))
         self.assertEqual(list(backup.parent.iterdir()), [backup])
         self.assertFalse(install_client.change_connection(self.path, old_target, self.data, remove=True))
         self.assertTrue(install_client.change_connection(self.path, self.target, self.data, remove=True))
+
+    def test_same_installation_keeps_the_saved_token(self):
+        command = str(buildinfo.windows_venv_python(self.target))
+        server = str(self.target / "app/server.py")
+        self.path.write_text(json.dumps({"mcpServers": {"rus-transcriber": {
+            "command": command, "args": [server], "env": {"HF_TOKEN": "synthetic-token"},
+        }}}), encoding="utf-8")
+        self.assertTrue(install_client.change_connection(self.path, self.target, self.data))
+        active = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(active["mcpServers"]["rus-transcriber"]["env"]["HF_TOKEN"], "synthetic-token")
 
     def test_refuses_to_change_another_setting_with_a_high_precision_number(self):
         raw = b'{"a": 0.12345678901234567890123456789, "mcpServers": {}}'

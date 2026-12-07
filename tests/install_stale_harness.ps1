@@ -2,6 +2,9 @@
 param([string]$Script, [switch]$CodePageRegressionOnly)
 $ErrorActionPreference = "Stop"
 $fixtureRoot = Split-Path $Script -Parent
+$fixtureApp = if (Test-Path -LiteralPath (Join-Path $fixtureRoot "app\buildinfo.py")) {
+    Join-Path $fixtureRoot "app"
+} else { $fixtureRoot }
 $base = Join-Path ([IO.Path]::GetTempPath()) ("layout-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 $program = Join-Path $base "program"
 $data = Join-Path $base "data"
@@ -15,7 +18,10 @@ function Require($condition, [string]$explanation) {
 function Source([string]$name) {
     $root = Join-Path $base $name
     New-Item -ItemType Directory -Path $root | Out-Null
-    foreach ($file in @("buildinfo.py", "storage.py", "install_database.py", "install-runtime.psm1", "runtime-versions.json")) {
+    foreach ($file in @("buildinfo.py", "storage.py", "install_database.py", "install_layout.py")) {
+        Copy-Item -LiteralPath (Join-Path $fixtureApp $file) -Destination $root
+    }
+    foreach ($file in @("install-runtime.psm1", "runtime-versions.json")) {
         Copy-Item -LiteralPath (Join-Path $fixtureRoot $file) -Destination $root
     }
     Copy-Item -LiteralPath $Script -Destination (Join-Path $root "install.ps1")

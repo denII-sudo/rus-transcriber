@@ -140,8 +140,8 @@ class BuildTests(unittest.TestCase):
         self.assertFalse((self.target / "app.new").exists())
         git_file.unlink()
         docs = self.source / "docs"
-        is_linked = buildinfo._linked
-        with patch.object(buildinfo, "_linked", side_effect=lambda path: path == docs or is_linked(path)):
+        is_linked = buildinfo.is_redirected_path
+        with patch.object(buildinfo, "is_redirected_path", side_effect=lambda path: path == docs or is_linked(path)):
             with self.assertRaisesRegex(ValueError, "linked delivery directory"):
                 buildinfo.stage_application(self.source, self.target)
         self.assertFalse((self.target / "app.new").exists())
@@ -345,7 +345,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(buildinfo.identity(self.target)["source_state"], "dirty")
 
     def test_installer_stages_delivery_with_buildinfo_and_checks_exit(self):
-        text = (REPO / "install.ps1").read_text(encoding="utf-8-sig")
+        text = (buildinfo.installation_root(REPO) / "install.ps1").read_text(encoding="utf-8-sig")
         step = text[text.index('Step "4/11"'):text.index('Step "5/11"')]
         self.assertIn('Join-Path $Source "buildinfo.py"', step)
         self.assertIn('--source $Source --target $Target --stage-app', step)
@@ -641,7 +641,7 @@ class StaleFilesTests(unittest.TestCase):
         victim.write_text("outside", encoding="utf-8")
         for bad in ("../victim.py", "tools/../../victim.py", "/victim.py", "C:/victim.py", "tools\\x.py",
                     "docs/sub/x.md", "other/x.py", "config.json", "tools//x.py", "tools/./x.py"):
-            self.assertIsNone(buildinfo._inside(self.target, bad), bad)
+            self.assertIsNone(buildinfo.checked_delivery_path(self.target, bad), bad)
         data = json.loads((self.target / buildinfo.MANIFEST).read_text(encoding="utf-8"))
         for bad in ("../victim.py", "config.json", "voices.json"):
             data["files"][bad] = buildinfo.file_hash(victim)

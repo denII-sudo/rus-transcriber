@@ -148,7 +148,7 @@ Check "K target untouched" (Untouched $i)
 
 # L: работает только сервер, -AllowRunningServer — проверки пройдены, дальше шаг 1
 $r = Run $i (Join-Path $src "install.ps1") @("-AllowRunningServer")
-Check "L server allowed: reaches step 1" ($r.out -match "Проверкаместа" -and $r.out -match "кириллица")
+Check "L server flag cannot bypass safety" ($r.code -eq 1 -and $r.out -match "AllowRunningServer" -and $r.out -notmatch "Проверкаместа")
 Check "L target untouched" (Untouched $i)
 $global:FakeProcs = @()
 

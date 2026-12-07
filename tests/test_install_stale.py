@@ -5,6 +5,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import buildinfo
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -23,7 +25,7 @@ class InstallStaleFilesTests(unittest.TestCase):
         # установка и данные владельца не затрагиваются. Ввод закрыт: установщик не должен ничего спрашивать.
         result = subprocess.run(
             [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             str(ROOT / "tests" / "install_stale_harness.ps1"), "-Script", str(ROOT / "install.ps1")],
+             str(ROOT / "tests" / "install_stale_harness.ps1"), "-Script", str(buildinfo.installation_root(ROOT) / "install.ps1")],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=600)
         tail = (result.stdout + result.stderr)[-4000:]
@@ -36,7 +38,7 @@ class InstallStaleFilesTests(unittest.TestCase):
         # Ежедневный прогон CI (RT_TESTS_EXTENDED=1) повторяет под 65001 все сценарии, как до сокращения.
         only = "" if os.environ.get("RT_TESTS_EXTENDED") == "1" else " -CodePageRegressionOnly"
         command = ('chcp 65001 >nul & "%s" -NoProfile -ExecutionPolicy Bypass -File "%s" -Script "%s"%s'
-                   % (_shell(), ROOT / "tests" / "install_stale_harness.ps1", ROOT / "install.ps1", only))
+                   % (_shell(), ROOT / "tests" / "install_stale_harness.ps1", buildinfo.installation_root(ROOT) / "install.ps1", only))
         result = subprocess.run('cmd /d /s /c "' + command + '"',  # одна строка: свои кавычки cmd
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=600)

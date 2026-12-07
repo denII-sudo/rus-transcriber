@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+
+import buildinfo
 from unittest import mock
 
 import paths
@@ -329,7 +331,7 @@ class InstallationStoreEntryPointsTests(unittest.TestCase):
             self.assertFalse((data / "config.json").exists())
 
     def test_installer_publishes_the_database_before_client_configuration(self):
-        text = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
+        text = (buildinfo.installation_root(ROOT) / "install.ps1").read_text(encoding="utf-8-sig")
         packages, publish, client = (text.index('Step "7/11"'), text.index('Step "8/11"'), text.index('Step "9/11"'))
         self.assertLess(packages, publish)
         self.assertLess(publish, client)

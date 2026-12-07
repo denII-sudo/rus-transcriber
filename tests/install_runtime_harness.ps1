@@ -17,7 +17,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens,
 Check "installer parses" (-not $errs)
 $wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Get-RuntimeIdentity", "Read-VerifiedRuntimeIdentity", "Save-RuntimeInstallReport", "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
-            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv")
+            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv",
+            "Get-ReservedRuntimePath", "Save-PreviousRuntimePair", "Restore-PreviousRuntimePair")
 $moduleFile = Join-Path (Split-Path $Script -Parent) "install-runtime.psm1"
 $moduleAst = [Management.Automation.Language.Parser]::ParseFile($moduleFile, [ref]$tokens, [ref]$errs)
 Check "runtime module parses" (-not $errs)
@@ -307,6 +308,32 @@ $built3 = $true; try { Build-PrivateRuntime (Join-Path $base "rt3.new") $dl3 $sp
 Check "cache: the runtime build refuses and leaves the foreign file and no half-built folder" (-not $built3 -and (Get-FileHash $mine -Algorithm SHA512).Hash -eq $mineHash -and -not (Test-Path (Join-Path $base "rt3.new")))
 $existingDest = Join-Path $dl3 "taken.bin"; [IO.File]::WriteAllBytes($existingDest, [byte[]](1, 2))
 Check "cache: the downloader itself never overwrites an existing file" ((Throws { Get-WebFile $uri $existingDest }) -and (Get-Item $existingDest).Length -eq 2 -and -not (Get-ChildItem $dl3 -Filter "taken.bin.part-*"))
+
+# Два разных состава среды проверяются без запуска подставных исполняемых файлов.
+$pair = Join-Path $base "pair"
+$pairRuntime = Join-Path $pair "runtime"
+$pairVenv = Join-Path $pair ".venv"
+New-Item -ItemType Directory -Path $pair, $pairRuntime, $pairVenv | Out-Null
+[IO.File]::WriteAllText((Join-Path $pairRuntime "version.txt"), "A")
+[IO.File]::WriteAllText((Join-Path $pairVenv "version.txt"), "A")
+[IO.File]::WriteAllText((Join-Path $pair "environment-files.json"), "A")
+$reserveName = "environment.previous-" + [Guid]::NewGuid().ToString("N")
+Save-PreviousRuntimePair $pair $reserveName
+Check "pair: old runtime and venv moved out together before the new build" (
+    -not (Test-Path -LiteralPath $pairRuntime) -and -not (Test-Path -LiteralPath $pairVenv) -and
+    -not (Test-Path -LiteralPath (Join-Path $pair "environment-files.json")))
+New-Item -ItemType Directory -Path $pairRuntime, $pairVenv | Out-Null
+[IO.File]::WriteAllText((Join-Path $pairRuntime "version.txt"), "B")
+[IO.File]::WriteAllText((Join-Path $pairVenv "version.txt"), "B")
+[IO.File]::WriteAllText((Join-Path $pair "environment-files.json"), "B")
+Restore-PreviousRuntimePair $pair $reserveName
+Check "pair: rollback restores both old components and inventory to exact original paths" (
+    [IO.File]::ReadAllText((Join-Path $pairRuntime "version.txt")) -eq "A" -and
+    [IO.File]::ReadAllText((Join-Path $pairVenv "version.txt")) -eq "A" -and
+    [IO.File]::ReadAllText((Join-Path $pair "environment-files.json")) -eq "A")
+$interrupted = @(Get-ChildItem -LiteralPath $pair -Directory -Filter "environment.interrupted-*")
+Check "pair: interrupted new files are preserved" (
+    $interrupted.Count -eq 1 -and [IO.File]::ReadAllText((Join-Path $interrupted[0].FullName "runtime\version.txt")) -eq "B")
 
 $results | Format-Table -AutoSize | Out-String -Width 200
 if ($global:Diag) { $global:Diag }

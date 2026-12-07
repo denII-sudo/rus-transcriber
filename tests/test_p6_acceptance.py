@@ -39,6 +39,8 @@ REQUIRED_RUNTIME = {
 SANDBOX_MARKER = "rus-transcriber-acceptance.sandbox"
 
 
+@unittest.skipIf(buildinfo.installation_root(PROJECT) != PROJECT,
+                     "проверка исходной поставки, установленная копия сама себя не обновляет")
 class P6InstallUpdateTests(unittest.TestCase):
     """Папки создаются только во временной папке (TEMP): тест не зависит от конкретного компьютера."""
 

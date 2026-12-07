@@ -335,5 +335,57 @@ function Initialize-PrivateVenv([string]$VenvDir, [string]$RuntimePy, [string]$S
         if ($LASTEXITCODE -ne 0) { throw "Не удалось создать .venv (код $LASTEXITCODE)." }
     }
 }
+function Get-ReservedRuntimePath([string]$Program, [string]$Name) {
+    if ($Name -cnotmatch '^environment\.previous-[a-f0-9]{32}$') {
+        throw "Некорректное имя резерва частной среды."
+    }
+    $folder = Join-Path $Program $Name
+    Assert-NoInstallLinks $folder
+    return $folder
+}
+
+function Save-PreviousRuntimePair([string]$Program, [string]$Name) {
+    $ErrorActionPreference = "Stop"
+    $folder = Get-ReservedRuntimePath $Program $Name
+    foreach ($relative in @(".venv", "runtime", "environment-files.json")) {
+        Assert-NoInstallLinks (Join-Path $Program $relative)
+    }
+    if (Test-Path -LiteralPath $folder) { throw "Резерв среды уже существует: $folder." }
+    [void](New-Item -ItemType Directory -Path $folder)
+    try {
+        foreach ($relative in @(".venv", "runtime")) {
+            [IO.Directory]::Move((Join-Path $Program $relative), (Join-Path $folder $relative))
+        }
+        $inventory = Join-Path $Program "environment-files.json"
+        if (Test-Path -LiteralPath $inventory -PathType Leaf) {
+            [IO.File]::Move($inventory, (Join-Path $folder "environment-files.json"))
+        }
+    } catch {
+        Restore-PreviousRuntimePair $Program $Name
+        throw
+    }
+}
+
+function Restore-PreviousRuntimePair([string]$Program, [string]$Name) {
+    $ErrorActionPreference = "Stop"
+    $folder = Get-ReservedRuntimePath $Program $Name
+    if (-not (Test-Path -LiteralPath $folder -PathType Container)) { return }
+    $failed = Join-Path $Program ("environment.interrupted-" + [Guid]::NewGuid().ToString("N"))
+    foreach ($relative in @("runtime", ".venv", "environment-files.json")) {
+        $reserved = Join-Path $folder $relative
+        $live = Join-Path $Program $relative
+        Assert-NoInstallLinks $reserved
+        Assert-NoInstallLinks $live
+        if (-not (Test-Path -LiteralPath $reserved)) { continue }
+        if (Test-Path -LiteralPath $live) {
+            if (-not (Test-Path -LiteralPath $failed)) { [void](New-Item -ItemType Directory -Path $failed) }
+            Move-Item -LiteralPath $live -Destination (Join-Path $failed $relative) -ErrorAction Stop
+        }
+        Move-Item -LiteralPath $reserved -Destination $live -ErrorAction Stop
+    }
+    if (-not @(Get-ChildItem -LiteralPath $folder -Force).Count) { [IO.Directory]::Delete($folder, $false) }
+}
+
 Export-ModuleMember -Function Read-RuntimeSpec, Get-InstallEnvironment, Initialize-PrivateRuntime,
-    Initialize-PrivateVenv, Save-RuntimeInstallReport, Get-VenvState, Get-RuntimeFacts, Test-RuntimeOk, Assert-NoInstallLinks
+    Initialize-PrivateVenv, Save-RuntimeInstallReport, Get-VenvState, Get-RuntimeFacts, Test-RuntimeOk, Assert-NoInstallLinks,
+    Save-PreviousRuntimePair, Restore-PreviousRuntimePair

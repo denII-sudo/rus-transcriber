@@ -1,5 +1,6 @@
 """Manage just the rus-transcriber connection of a single Claude Desktop configuration."""
 import argparse
+from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import os
@@ -11,6 +12,10 @@ import buildinfo
 
 SERVER = "rus-transcriber"
 TOKEN_PLACEHOLDER = "ВСТАВЬТЕ_СЮДА_hf_ТОКЕН"
+
+
+class OtherInstallation(ValueError):
+    """The selected record needs explicit permission to change its target."""
 
 
 def _unique_pairs(pairs):
@@ -28,15 +33,15 @@ def _read(raw, *, exact=False):
 
 
 def _assert_plain(path):
-    if any(buildinfo._linked(p) for p in (path, *path.parents)):
+    if any(buildinfo.is_redirected_path(p) for p in (path, *path.parents)):
         raise ValueError("Путь к файлу настроек или резерву проходит через ссылку.")
 
 
 def _command(target):
-    return str(target / ".venv" / "Scripts" / "python.exe"), [str(target / "app" / "server.py")]
+    return str(buildinfo.windows_venv_python(target)), [str(target / "app" / "server.py")]
 
 
-def _backup_entry(entry, data):
+def _backup_entry(entry, data, config_path):
     command, args, env = entry.get("command"), entry.get("args"), entry.get("env")
     if not (isinstance(command, str) and Path(command).is_absolute()
             and Path(command).name.casefold() == "python.exe"
@@ -52,13 +57,14 @@ def _backup_entry(entry, data):
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / f"rus-transcriber-{uuid4().hex}.json"
     with file.open("x", encoding="utf-8") as out:
-        json.dump({SERVER: backup}, out, ensure_ascii=False, indent=2)
+        json.dump({"config": str(config_path), "created_at": datetime.now(timezone.utc).isoformat(),
+                   SERVER: backup}, out, ensure_ascii=False, indent=2)
         out.write("\n")
         out.flush()
         os.fsync(out.fileno())
 
 
-def change_connection(path, target, data, *, remove=False, token=None):
+def change_connection(path, target, data, *, remove=False, token=None, replace_other=False):
     path, target, data = Path(path).absolute(), Path(target).absolute(), Path(data).absolute()
     _assert_plain(path)
     original = path.read_bytes() if path.exists() else None
@@ -72,14 +78,17 @@ def change_connection(path, target, data, *, remove=False, token=None):
     if SERVER in servers and not isinstance(old, dict):
         raise ValueError("Некорректная запись подключения rus-transcriber.")
     command, args = _command(target)
+    same = bool(old and isinstance(old.get("command"), str) and isinstance(old.get("args"), list)
+                and len(old["args"]) == 1 and isinstance(old["args"][0], str)
+                and Path(old["command"]) == Path(command) and Path(old["args"][0]) == Path(args[0]))
     if remove:
-        if (not old or not isinstance(old.get("command"), str) or not isinstance(old.get("args"), list)
-                or len(old["args"]) != 1 or not isinstance(old["args"][0], str)
-                or Path(old["command"]) != Path(command) or Path(old["args"][0]) != Path(args[0])):
+        if not same:
             return False
         servers.pop(SERVER)
     else:
-        new = dict(old or {})
+        if old is not None and not same and not replace_other:
+            raise OtherInstallation("Выбранная запись Claude указывает на другую установку.")
+        new = dict(old or {}) if same else {}
         env = new.get("env", {})
         if not isinstance(env, dict):
             raise ValueError("Некорректный объект env подключения rus-transcriber.")
@@ -119,7 +128,7 @@ def change_connection(path, target, data, *, remove=False, token=None):
         if (path.read_bytes() if path.exists() else None) != original:
             raise ValueError("Настройки Claude изменились во время проверки.")
         if old is not None:
-            _backup_entry(old, data)
+            _backup_entry(old, data, path)
         if original is None:
             os.link(temp, path)
         else:
@@ -137,10 +146,13 @@ if __name__ == "__main__":
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--remove", action="store_true")
+    parser.add_argument("--replace-other", action="store_true")
     args = parser.parse_args()
     try:
         changed = change_connection(args.config, args.target, args.data_dir, remove=args.remove,
-                                    token=os.environ.get("RUS_TRANSCRIBER_INSTALL_TOKEN"))
+                                    token=os.environ.get("RUS_TRANSCRIBER_INSTALL_TOKEN"), replace_other=args.replace_other)
+    except OtherInstallation as exc:
+        parser.exit(3, str(exc) + "\n")
     except (OSError, ValueError):
         parser.exit(1, "Не удалось безопасно изменить запись подключения Claude.\n")
     print("changed" if changed else "unchanged")

@@ -5,6 +5,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import buildinfo
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -21,7 +23,7 @@ class InstallUninstallTests(unittest.TestCase):
     def test_uninstall_scenarios_and_git_guards(self):
         result = subprocess.run(
             [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             str(ROOT / "tests" / "install_uninstall_harness.ps1"), "-Script", str(ROOT / "install.ps1")],
+             str(ROOT / "tests" / "install_uninstall_harness.ps1"), "-Script", str(buildinfo.installation_root(ROOT) / "install.ps1")],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=600)
         tail = (result.stdout + result.stderr)[-4000:]

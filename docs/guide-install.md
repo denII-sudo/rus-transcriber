@@ -50,7 +50,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -DataDir D:\rus-transcrib
 - поставит частный Python 3.13 с SQLite 3.54.1 (`runtime`), окружение `.venv` и библиотеки; все кэши (pip, модели, компиляция под видеокарту) окажутся внутри папки программы;
 - покажет, какие устройства видит OpenVINO. Нужен хотя бы `CPU`; `GPU` (Arc) желателен для ускорения, `NPU` не обязателен — на Meteor Lake он для GigaAM не используется;
 - создаст пустую базу v5 в указанной папке данных и запишет путь к ней в паспорт установки;
-- предложит выбрать один файл настроек Claude Desktop, если их несколько. При замене прежней записи сохраняет только её поля подключения без токена в `backups\install` папки данных. Токен можно добавить в настройки Claude после подключения.
+- предложит выбрать один файл настроек Claude Desktop, если их несколько. При подтверждённой замене прежней записи сохраняет только её поля подключения без токена в `backups\install` папки данных. Токен можно добавить в настройки Claude после подключения.
 
 Если `pip` останавливается на `CERTIFICATE_VERIFY_FAILED` или `certificate has expired`, установщик выведет ссылку на [`docs/model-download-certificate.md`](model-download-certificate.md), раздел 6. Ручные команды из `download_hint.py` предназначены только для весов GigaAM; они не устанавливают PyTorch или пакеты из PyPI.
 
@@ -87,6 +87,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Target C:\rus-transcribe
 ```powershell
 .\.venv\Scripts\python.exe .\app\selfcheck.py
 ```
+
+Чтобы восстановить подключение, закройте Claude Desktop и откройте файл настроек, указанный в резерве. Перенесите только запись `rus-transcriber` в объект `mcpServers`, добавьте новый токен в её `env.HF_TOKEN` и перезапустите Claude Desktop.
 
 **Штатное удаление:**
 

@@ -12,6 +12,8 @@ import unittest
 import zipfile
 from pathlib import Path
 
+import buildinfo
+
 ROOT = Path(__file__).resolve().parent.parent
 BASE = Path(sys.base_prefix)
 # Что не нужно для работы Python из пакета и только удлиняет тест
@@ -28,7 +30,7 @@ def _shell():
 
 
 def _spec_values():
-    manifest = json.loads((ROOT / "runtime-versions.json").read_text(encoding="utf-8"))
+    manifest = json.loads((buildinfo.installation_root(ROOT) / "runtime-versions.json").read_text(encoding="utf-8"))
     components = {component["name"]: component for component in manifest["components"]}
     python = components["python"]
     sqlite = components["sqlite"]
@@ -102,7 +104,7 @@ class InstallRuntimeHarnessTests(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
             result = subprocess.run(
                 [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                 str(ROOT / "tests" / "install_runtime_harness.ps1"), "-Script", str(ROOT / "install.ps1"),
+                 str(ROOT / "tests" / "install_runtime_harness.ps1"), "-Script", str(buildinfo.installation_root(ROOT) / "install.ps1"),
                  "-Fixtures", fx],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=900, env=env)
@@ -123,7 +125,7 @@ class PinnedValuesTests(unittest.TestCase):
             # Установленная копия: файл мог остаться от прежних установок (папка была рабочей копией) и не
             # обновляться; сверять его с новыми значениями можно, только если он входит в поставку (build-info.json)
             try:
-                shipped = set(json.loads((ROOT / "build-info.json").read_text(encoding="utf-8"))["files"])
+                shipped = set(json.loads((buildinfo.installation_root(ROOT) / "build-info.json").read_text(encoding="utf-8"))["files"])
             except (OSError, ValueError, KeyError, TypeError):
                 shipped = set()
             if name not in shipped or not path.exists():
@@ -159,7 +161,7 @@ class InstallerOrderTests(unittest.TestCase):
     """Связывает проверяемые отдельно помощники с точками вызова в установщике."""
 
     def setUp(self):
-        self.text = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
+        self.text = (buildinfo.installation_root(ROOT) / "install.ps1").read_text(encoding="utf-8-sig")
 
     def at(self, needle, start=0):
         i = self.text.find(needle, start)
@@ -190,7 +192,7 @@ class InstallerOrderTests(unittest.TestCase):
         self.assertNotIn('pip freeze', self.text)
 
     def test_the_sqlite_unpack_folder_is_unique_and_only_ours_is_removed(self):
-        module = (ROOT / "install-runtime.psm1").read_text(encoding="utf-8-sig")
+        module = (buildinfo.installation_root(ROOT) / "install-runtime.psm1").read_text(encoding="utf-8-sig")
         block = module[module.index("function Build-PrivateRuntime"):module.index("function Get-VenvState")]
         self.assertIn("NewGuid", block[block.index("$sqlTmp ="):block.index("$sqlTmp =") + 200])
         # перед распаковкой папка не удаляется (её имя уникально), убирается только своя — после распаковки и при ошибке

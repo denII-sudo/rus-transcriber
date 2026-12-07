@@ -21,8 +21,9 @@
   переключает проверенную app и запускает самопроверку.
       -KeepSavedToken        не спрашивать токен Hugging Face: оставить сохранённый в настройках
                              (без терминала вопрос не задаётся и так)
-      -AllowRunningServer    обновлять, пока работает только сервер программы (его запустило
-                             приложение ИИ-агента); идущая обработка записи всё равно останавливает
+      -AllowRunningServer    не разрешает переключать поставку при работающем сервере.
+      -KeepStaleFiles        оставить файлы прежней поставки, отсутствующие в новой.
+      -ExtraFiles Show|Keep  вывести или не выводить список сохраняемых файлов.
       -AllowUnreviewedSource ставить из клона с незакоммиченными изменениями или из коммита,
                              которого нет в origin/main и на котором нет тега
       -SkipSelfCheck         не запускать самопроверку в конце
@@ -53,7 +54,9 @@ param(
     [switch]$KeepSavedToken,
     [switch]$AllowRunningServer,
     [switch]$AllowUnreviewedSource,
-    [switch]$SkipSelfCheck
+    [switch]$SkipSelfCheck,
+    [switch]$KeepStaleFiles,
+    [string]$ExtraFiles = "Show"
 )
 $ErrorActionPreference = "Continue"
 # Windows PowerShell 5.1: без этого ConvertTo-Json пишет массивы как {"value":[...],"Count":n}
@@ -93,6 +96,9 @@ if ($AcceptanceCopyOnly) {
     }
 }
 if ($Token -and $KeepSavedToken) { Fail "Укажите что-то одно: -Token или -KeepSavedToken." }
+if ($ExtraFiles -notin @("Show", "Keep")) {
+    Fail "Неизвестные файлы сохраняются. -ExtraFiles принимает Show или Keep."
+}
 # без терминала (ИИ-агент, перенаправленный ввод) вопросы Read-Host не задаются
 $nonInteractive = [Console]::IsInputRedirected
 
@@ -216,12 +222,98 @@ function Select-ClaudeConfig {
         return $choices[$selection - 1]
     }
 }
-# ---------- поиск существующей установки ----------
-if (-not $Target) {
-    if ($Uninstall -and (Test-Path -LiteralPath (Join-Path $Source "build-info.json"))) { $Target = $Source }
-    else { $Target = Join-Path $env:LOCALAPPDATA $Name }
+function Get-CanonicalInstallPath([string]$Path) {
+    $ErrorActionPreference = "Stop"
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ($resolved -notmatch '^[A-Za-z]:\\[^\\]' -or $resolved.Substring(3) -match '[:*?"<>|\x00-\x1f]') {
+        throw "Укажите отдельную папку на локальном диске Windows: $Path."
+    }
+    $resolved = [IO.Path]::GetFullPath($resolved).TrimEnd("\")
+    $drive = [IO.Path]::GetPathRoot($resolved)
+    if (-not $drive -or $resolved -eq $drive.TrimEnd("\") -or
+        [IO.DriveInfo]::new($drive).DriveType -ne [IO.DriveType]::Fixed) {
+        throw "Папка должна находиться на локальном несъёмном диске: $Path."
+    }
+    if ($null -eq ("RusTranscriberInstall.WindowsPaths" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+using System.Text;
+namespace RusTranscriberInstall {
+    public static class WindowsPaths {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern uint GetLongPathName(string path, StringBuilder name, uint size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern uint QueryDosDevice(string device, StringBuilder target, int size);
+    }
 }
-$Target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target).TrimEnd("\")
+"@
+    }
+    $device = [Text.StringBuilder]::new(32768)
+    $length = [RusTranscriberInstall.WindowsPaths]::QueryDosDevice($drive.TrimEnd("\"), $device, $device.Capacity)
+    if (-not $length -or $device.ToString().StartsWith('\??\')) {
+        throw "Буква диска перенаправлена. Укажите фактический путь: $Path."
+    }
+
+    $existing = $drive
+    $missing = $false
+    foreach ($part in $resolved.Substring($drive.Length).Split("\")) {
+        if (-not $part -or $part -match '[. ]$' -or
+            ($part -split '\.', 2)[0] -match '^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$') {
+            throw "Недопустимый компонент пути: $Path."
+        }
+        $candidate = Join-Path $existing $part
+        if (-not $missing) {
+            try { $attr = [IO.File]::GetAttributes($candidate) }
+            catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { $missing = $true }
+            if (-not $missing) {
+                if (($attr -band [IO.FileAttributes]::ReparsePoint) -or -not ($attr -band [IO.FileAttributes]::Directory)) {
+                    throw "Путь не является обычной папкой или проходит через ссылку: $candidate."
+                }
+                $longName = [Text.StringBuilder]::new(32768)
+                $size = [RusTranscriberInstall.WindowsPaths]::GetLongPathName($candidate, $longName, $longName.Capacity)
+                if (-not $size -or $size -ge $longName.Capacity) { throw "Не удалось проверить фактический путь: $candidate." }
+                $candidate = $longName.ToString()
+            }
+        }
+        $existing = $candidate
+    }
+    return $existing
+}
+
+function Find-BoundInstallTarget {
+    $choices = foreach ($config in (Find-ClaudeConfig)) {
+        if (-not (Test-Path -LiteralPath $config -PathType Leaf)) { continue }
+        try {
+            $entry = (Get-Content -LiteralPath $config -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).mcpServers.$Name
+            if (@($entry.args).Count -ne 1 -or $entry.args[0] -notmatch '[\\/]app[\\/]server\.py$') { continue }
+            $program = Get-CanonicalInstallPath (Split-Path (Split-Path $entry.args[0] -Parent) -Parent)
+            if ($entry.command -ine (Join-Path $program ".venv\Scripts\python.exe")) { continue }
+            $saved = Join-Path $program "build-info.json"
+            if (-not (Test-Path -LiteralPath $saved -PathType Leaf)) { continue }
+            $item = Get-Item -LiteralPath $saved -Force -ErrorAction Stop
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 2000000) { continue }
+            $info = Get-Content -LiteralPath $saved -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($info.schema -eq 1 -and $info.layout -eq 1 -and $info.target_dir -ieq $program) { $program }
+        } catch { continue }
+    }
+    $targets = @($choices | Select-Object -Unique)
+    if ($targets.Count -gt 1) { Fail "Найдено несколько установок. Выберите папку через -Target." }
+    if ($targets.Count -eq 1) { return $targets[0] }
+}
+
+# ---------- поиск существующей установки ----------
+try { $Source = Get-CanonicalInstallPath $Source }
+catch { Fail $_.Exception.Message }
+if (-not $Target) {
+    if ($Uninstall -and (Test-Path -LiteralPath (Join-Path $Source "build-info.json"))) {
+        $Target = $Source
+    } else {
+        $Target = Find-BoundInstallTarget
+        if (-not $Target) { $Target = Join-Path $env:LOCALAPPDATA $Name }
+    }
+}
+try { $Target = Get-CanonicalInstallPath $Target }
+catch { Fail $_.Exception.Message }
 $AppDir = Join-Path $Target "app"
 $passportPath = Join-Path $Target "build-info.json"
 $operationPath = Join-Path $Target "install-operation.json"
@@ -246,7 +338,8 @@ foreach ($candidate in @($operationPath, $passportPath)) {
 }
 if ($layoutRecord) {
     if ($DataDir) {
-        $resolvedData = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir).TrimEnd("\")
+        try { $resolvedData = Get-CanonicalInstallPath $DataDir }
+        catch { Fail $_.Exception.Message }
         if ($resolvedData -ine [string]$layoutRecord.data_dir) {
             Fail "Папка данных $resolvedData расходится с привязкой установки $($layoutRecord.data_dir)."
         }
@@ -256,7 +349,8 @@ if ($layoutRecord) {
     if (-not $Uninstall) { Fail "Для чистой установки укажите отдельную новую или пустую папку через -DataDir." }
     $DataDir = Join-Path $env:APPDATA "$Name-data"
 }
-$DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir).TrimEnd("\")
+try { $DataDir = Get-CanonicalInstallPath $DataDir }
+catch { Fail $_.Exception.Message }
 function Test-Inside([string]$path, [string]$root) {
     return $path.StartsWith($root.TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase)
 }
@@ -267,6 +361,9 @@ if (Test-Overlap $Target $DataDir) {
     Fail "Папки программы и данных пересекаются: $Target и $DataDir. Укажите раздельные папки."
 }
 if (-not $Uninstall) {
+    if ($Source -ieq $Target -and $layoutRecord) {
+        Fail "Установленная копия поддерживает только удаление. Для обновления запустите install.ps1 из проверенной поставки."
+    }
     if ((Test-Overlap $Source $Target) -or (Test-Overlap $Source $DataDir)) {
         Fail "Папки программы и данных должны находиться отдельно от источника установки: $Source."
     }
@@ -463,14 +560,14 @@ if ($Uninstall) {
         Fail "Сначала завершите прерванную установку."
     }
     $runtime = Join-Path $Target "runtime\python.exe"
-    $uninstallSource = if (Test-Path -LiteralPath (Join-Path $Source "install_database.py") -PathType Leaf) { $Source } else { $AppDir }
-    $tool = Join-Path $uninstallSource "install_database.py"
+    $uninstallSource = if (Test-Path -LiteralPath (Join-Path $Source "install_layout.py") -PathType Leaf) { $Source } else { $AppDir }
+    $tool = Join-Path $uninstallSource "install_layout.py"
     $lock = $null
     try {
         $moduleRoot = if ($uninstallSource -eq $AppDir) { $Target } else { $Source }
         $module = Join-Path $moduleRoot "install-runtime.psm1"
         if ($layoutRecord.phase -ceq "finalize" -and -not (Test-Path -LiteralPath $module -PathType Leaf)) {
-            function Assert-NoInstallLinks([string]$Path) {
+            function Assert-RemovalPathLinks([string]$Path) {
                 while ($Path) {
                     if ((Test-Path -LiteralPath $Path) -and ((Get-Item -LiteralPath $Path -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                         throw "Путь является ссылкой: $Path."
@@ -478,6 +575,7 @@ if ($Uninstall) {
                     $Path = Split-Path $Path -Parent
                 }
             }
+            Set-Alias -Name Assert-NoInstallLinks -Value Assert-RemovalPathLinks -Scope Local
         } else {
             Import-Module $module -ErrorAction Stop
         }
@@ -500,7 +598,7 @@ if ($Uninstall) {
             }
             if ($uninstallSource -eq $AppDir) {
                 Assert-NoInstallLinks $tool
-                if ((Get-InstallFileHash $tool) -cne $layoutRecord.files."install_database.py") {
+                if ((Get-InstallFileHash $tool) -cne $layoutRecord.files."install_layout.py") {
                     throw "Служебный модуль удаления не совпадает с паспортом программы."
                 }
             }
@@ -570,12 +668,42 @@ $runtimePy = Join-Path $runtimeDir "python.exe"
 $venvDir = Join-Path $Target ".venv"
 $runtimeDownloads = Join-Path $Target "cache\runtime-dl"
 $runtimeBuilt = $false
+$runtimeChange = $false
+$runtimeReserved = $false
+$reservedRuntime = $null
+$buildPublished = $false
 if (-not $AcceptanceCopyOnly) {
     try {
         Import-Module (Join-Path $Source "install-runtime.psm1") -ErrorAction Stop
         $RuntimeSpec = Read-RuntimeSpec (Join-Path $Source "runtime-versions.json")
-        $venvState = Get-InstallEnvironment $Target $RuntimeSpec
         Assert-NoInstallLinks $DataDir
+        if ($layoutRecord.reserved_runtime -and -not $layoutRecord.environment_ready -and
+            (Test-Path -LiteralPath $passportPath -PathType Leaf) -and
+            (Get-InstallFileHash $passportPath) -ceq $layoutRecord.previous_manifest_sha256) {
+            $resumeLock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            try {
+                Restore-PreviousRuntimePair $Target $layoutRecord.reserved_runtime
+                $layoutRecord.PSObject.Properties.Remove("environment_inventory_sha256")
+                Write-InstallOperation $operationPath $layoutRecord -Replace
+            } finally { $resumeLock.Dispose() }
+        }
+        try { $venvState = Get-InstallEnvironment $Target $RuntimeSpec }
+        catch {
+            if (-not $isUpdate) { throw }
+            $originalSpec = Join-Path $Target "runtime-versions.json"
+            Assert-NoInstallLinks $originalSpec
+            if ((Get-InstallFileHash $originalSpec) -eq (Get-InstallFileHash (Join-Path $Source "runtime-versions.json"))) { throw }
+            $oldPassport = Get-Content -LiteralPath $passportPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ((Get-InstallFileHash $originalSpec) -cne $oldPassport.files."runtime-versions.json") { throw }
+            $oldSpec = Read-RuntimeSpec $originalSpec
+            $venvState = Get-InstallEnvironment $Target $oldSpec
+            if ($venvState -ne "ok") { throw "Нельзя подтвердить установленную пару среды." }
+            $runtimeChange = $true
+            $reservedRuntime = if ($layoutRecord.reserved_runtime) { $layoutRecord.reserved_runtime } else {
+                "environment.previous-" + [Guid]::NewGuid().ToString("N")
+            }
+        }
     } catch { Fail $_.Exception.Message }
     $srcVer = Get-ServerVersion $Source
     if ($Source -eq $Target) { $from = "запуск из папки программы" }
@@ -619,16 +747,13 @@ if (-not $AcceptanceCopyOnly) {
             Write-Host "Дождитесь окончания или отмените задачу (cancel_job), затем запустите установку снова."
             if ($nonInteractive) { Fail "Обновление не начато: идёт обработка. Ничего не изменено." }
         } else {
-            if ($AllowRunningServer) {
-                Write-Host "  сервер программы работает — продолжаю (-AllowRunningServer); после обновления перезапустите приложение ИИ-агента" -ForegroundColor Yellow
-                break
-            }
+            if ($AllowRunningServer) { Fail "Обновление поставки требует закрыть сервер. -AllowRunningServer применить нельзя." }
             Write-Host "Программа сейчас работает (её запустило приложение ИИ-агента):" -ForegroundColor Yellow
             $split.other | ForEach-Object { Write-Host ("  {0} (PID {1})" -f $_.Name, $_.ProcessId) }
             Write-Host "Полностью закройте приложение ИИ-агента (например, Claude Desktop: значок в трее → Quit)."
             if ($nonInteractive) {
                 Fail ("Обновление не начато: программа работает. Ничего не изменено. Закройте приложение ИИ-агента " +
-                      "или, если обработки нет и можно перезапустить его после обновления, добавьте -AllowRunningServer.")
+                      "и повторите обновление. -AllowRunningServer не заменяет проверку работающих процессов.")
             }
         }
         $ans = Read-Host "Нажмите Enter, когда закроете, или введите q, чтобы выйти без изменений"
@@ -658,8 +783,17 @@ if ($free -lt 8) { Fail "Мало места. Освободите диск ил
 
 if ($isUpdate -and -not (Test-Path -LiteralPath $operationPath)) {
     if ($venvState -ne "ok") { Fail "Окружение существующей установки не прошло проверку." }
-    $null = & $runtimePy -B (Join-Path $Source "install_database.py") --target $Target --data-dir $DataDir --check-update
+    $preview = & $runtimePy -B (Join-Path $Source "install_layout.py") --source $Source --target $Target --data-dir $DataDir --check-update
     if ($LASTEXITCODE -ne 0) { Fail "Обновление не начато: проверка установленной копии не пройдена." }
+    $updatePlan = $preview | ConvertFrom-Json -ErrorAction Stop
+    if (@($updatePlan.stale).Count -and -not $KeepStaleFiles) {
+        Write-Host "Устаревшие файлы подтверждённой поставки:"
+        Show-FileList @($updatePlan.stale)
+    }
+    if ($ExtraFiles -eq "Show" -and @($updatePlan.preserved).Count) {
+        Write-Host "Пользовательские файлы, которые будут сохранены:"
+        Show-FileList @($updatePlan.preserved)
+    }
 }
 Step "2/11" "Проверка ffmpeg (Python ставится в шаге 3 в папку программы, системный не нужен)"
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
@@ -686,7 +820,7 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 
 if ($AcceptanceCopyOnly -and $isUpdate -and -not (Test-Path -LiteralPath $operationPath)) {
     $testPython = (Get-Command python -ErrorAction Stop).Source
-    $null = & $testPython -B (Join-Path $Source "install_database.py") --target $Target --data-dir $DataDir --check-update --copy-only
+    $null = & $testPython -B (Join-Path $Source "install_layout.py") --source $Source --target $Target --data-dir $DataDir --check-update --copy-only
     if ($LASTEXITCODE -ne 0) { Fail "Копия для приёмки не прошла проверку перед обновлением." }
 }
 
@@ -705,6 +839,7 @@ if (-not (Test-Path -LiteralPath $operationPath)) {
     $preparing = @{
         schema = 1; action = "prepare-app"; target_dir = $Target; data_dir = $DataDir
         source_dir = $Source; copy_only = [bool]$AcceptanceCopyOnly; previous_manifest_sha256 = $oldManifestSha
+        reserved_runtime = $reservedRuntime
     }
     try { Write-InstallOperation $operationPath $preparing }
     catch { Fail "Не удалось записать начало операции установки." }
@@ -723,6 +858,17 @@ if (-not $insideProfile) {
 if ($AcceptanceCopyOnly) {
     Write-Host "  режим приёмки: частный Python пропущен"
 } else {
+    if ($runtimeChange) {
+        $state = Get-Content -LiteralPath $operationPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($state.reserved_runtime -cne $reservedRuntime -or
+            (Get-InstallFileHash $passportPath) -cne $state.previous_manifest_sha256) {
+            Fail "Не удалось подтвердить состояние смены среды."
+        }
+        Save-PreviousRuntimePair $Target $reservedRuntime
+        $runtimeReserved = $true
+        $previousPassportSha = $state.previous_manifest_sha256
+        $venvState = "missing"
+    }
     Write-Host "  runtime: $runtimeDir (NuGet python $($RuntimeSpec.PythonVersion), sqlite3.dll $($RuntimeSpec.SqliteVersion) с sqlite.org)"
     try { $runtimeBuilt = Initialize-PrivateRuntime $runtimeDir $runtimeDownloads $RuntimeSpec }
     catch { Fail "Не удалось подготовить частный Python: $($_.Exception.Message)" }
@@ -740,8 +886,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $Target "app.new")) -and
     $null = & $manifestPython -B $buildTool --source $Source --target $Target --stage-app
     if ($LASTEXITCODE -ne 0) { Fail "Не удалось подготовить копию app.new. Действующая копия не заменена." }
 }
-$publishTool = Join-Path $Source "install_database.py"
+$publishTool = Join-Path $Source "install_layout.py"
 $publishArgs = @("--source", $Source, "--target", $Target, "--data-dir", $DataDir)
+if ($KeepStaleFiles) { $publishArgs += "--keep-stale" }
 if ($AcceptanceCopyOnly) {
     $buildSummary = & $manifestPython -B $publishTool @publishArgs --copy-only
     if ($LASTEXITCODE -ne 0) { Fail "Не удалось опубликовать копию для приёмки." }
@@ -811,6 +958,9 @@ if ($ov -ne "2025.4.1") {
 }
 # Окружение должно работать именно на runtime программы: тот же Python и та же SQLite, что закреплены
 $venvFacts = Get-RuntimeFacts $py $RuntimeSpec.SqliteDllPath
+if (-not (Test-RuntimeOk $runtimeDir $RuntimeSpec $py)) {
+    Fail "Частная среда не прошла проверку SQLite перед публикацией."
+}
 if (-not ($venvFacts -and $venvFacts.base -ieq $runtimeDir -and $venvFacts.python -eq $RuntimeSpec.PythonVersion -and $venvFacts.sqlite -eq $RuntimeSpec.SqliteVersion -and [bool]$venvFacts.dll_ok)) {
     Fail "Окружение .venv не работает на Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion) из runtime программы. Установка остановлена."
 }
@@ -830,8 +980,11 @@ if ($nonIntel) {
 }
 
 Step "8/11" "Публикация программы и базы записей"
+& $py -I -B -c "import mcp, openvino, onnxruntime, pymorphy3"
+if ($LASTEXITCODE -ne 0) { Fail "Не удалось загрузить компоненты программы. Новая копия не опубликована." }
 $buildSummary = & $manifestPython -B $publishTool @publishArgs
 if ($LASTEXITCODE -ne 0) { Fail "Публикация прервана. Состояние операции сохранено в папке программы." }
+$buildPublished = $true
 Write-Host "  сборка: $buildSummary"
 Set-Location $AppDir
 Step "9/11" "Выбор настроек Claude Desktop"
@@ -848,7 +1001,15 @@ if ($claudePath) {
         $oldInstallToken = $env:RUS_TRANSCRIBER_INSTALL_TOKEN
         try {
             $env:RUS_TRANSCRIBER_INSTALL_TOKEN = if ($KeepSavedToken) { $null } else { ([string]$Token).Trim() }
-            $result = & $manifestPython -B (Join-Path $AppDir "install_client.py") --config $claudePath --target $Target --data-dir $DataDir
+            $clientTool = Join-Path $AppDir "install_client.py"
+            $clientArgs = @("--config", $claudePath, "--target", $Target, "--data-dir", $DataDir)
+            $result = & $manifestPython -B $clientTool @clientArgs
+            if ($LASTEXITCODE -eq 3 -and -not $nonInteractive) {
+                $replace = Read-Host "Запись rus-transcriber указывает на другую установку. Заменить её? [y/N]"
+                if ($replace -match '^(y|yes|д|да)$') {
+                    $result = & $manifestPython -B $clientTool @clientArgs --replace-other
+                }
+            }
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "Программа установлена. Подключение Claude нужно повторить: $claudePath." -ForegroundColor Yellow
                 $script:InstallProblems += "не удалось обновить настройки Claude"
@@ -940,5 +1101,13 @@ if (-not $selfCheckOk) { exit 2 }
 if ($script:InstallProblems.Count) { exit 2 }
 } catch { Fail $_.Exception.Message }
 finally {
+    if ($runtimeReserved -and -not $buildPublished) {
+        try {
+            $pending = Get-Content -LiteralPath $operationPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if (-not $pending.environment_ready -and (Get-InstallFileHash $passportPath) -ceq $previousPassportSha) {
+                Restore-PreviousRuntimePair $Target $reservedRuntime
+            }
+        } catch { Write-Host "Не удалось вернуть предыдущую среду. Операция остаётся заблокированной: $($_.Exception.Message)" -ForegroundColor Red }
+    }
     if ($installLock) { $installLock.Dispose() }
 }
