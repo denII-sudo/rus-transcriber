@@ -215,7 +215,7 @@ function Remove-DirNoFollow([string]$Path) {
 function Build-PrivateRuntime([string]$NewDir, [string]$DownloadDir, $Spec) {
     Assert-NoInstallLinks $NewDir
     Assert-NoInstallLinks $DownloadDir
-    if (Test-Path -LiteralPath $NewDir) { throw "Папка $NewDir уже есть, а записи начатой установки нет: её происхождение неизвестно, она оставлена на месте." }
+    if (Test-Path -LiteralPath $NewDir) { throw "Папка $NewDir уже есть (остаток прежнего запуска): удалите её и повторите." }
     $nupkg = Join-Path $DownloadDir ("python." + $Spec.PythonVersion + ".nupkg")
     $sqlZip = Join-Path $DownloadDir ([IO.Path]::GetFileName(([Uri]$Spec.SqliteUrl).AbsolutePath))
     $sqlTmp = Join-Path $DownloadDir ("sqlite-" + $Spec.SqliteVersion + "-unpacked-" + [guid]::NewGuid().ToString("N"))
@@ -335,21 +335,6 @@ function Initialize-PrivateVenv([string]$VenvDir, [string]$RuntimePy, [string]$S
         if ($LASTEXITCODE -ne 0) { throw "Не удалось создать .venv (код $LASTEXITCODE)." }
     }
 }
-# Остатки прерванного запуска той же операции (вызывается только при открытой записи prepare-app/switch-app и под
-# блокировкой). runtime.new строится только под такой записью — она своя; на чистой установке своя и .venv (папка
-# программы была пуста до записи), недостроенная — убирается. Remove-DirNoFollow не заходит в ссылки.
-function Remove-InterruptedEnvironment([string]$Program, [bool]$CleanInstall, $Spec) {
-    $ErrorActionPreference = "Stop"
-    $staged = Join-Path $Program "runtime.new"
-    $venv = Join-Path $Program ".venv"
-    Assert-NoInstallLinks $staged
-    Assert-NoInstallLinks $venv
-    Remove-DirNoFollow $staged
-    if ($CleanInstall -and (Get-VenvState $venv (Join-Path $Program "runtime") $Spec.PythonVersion) -eq "foreign") {
-        Remove-DirNoFollow $venv
-    }
-}
-
 function Get-ReservedRuntimePath([string]$Program, [string]$Name) {
     if ($Name -cnotmatch '^environment\.previous-[a-f0-9]{32}$') {
         throw "Некорректное имя резерва частной среды."
@@ -403,4 +388,4 @@ function Restore-PreviousRuntimePair([string]$Program, [string]$Name) {
 
 Export-ModuleMember -Function Read-RuntimeSpec, Get-InstallEnvironment, Initialize-PrivateRuntime,
     Initialize-PrivateVenv, Save-RuntimeInstallReport, Get-VenvState, Get-RuntimeFacts, Test-RuntimeOk, Assert-NoInstallLinks,
-    Save-PreviousRuntimePair, Restore-PreviousRuntimePair, Remove-InterruptedEnvironment
+    Save-PreviousRuntimePair, Restore-PreviousRuntimePair

@@ -1,6 +1,5 @@
 """Publish the Windows installation, resume a verified switch and prepare removal."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +15,6 @@ import storage
 
 ENVIRONMENT_INVENTORY = "environment-files.json"
 RESERVED_ENVIRONMENT = re.compile(r"environment\.previous-[0-9a-f]{32}")
-UNPUBLISHED_STORE = re.compile(r"state\.sqlite3\.incomplete-[0-9a-f]{32}(?:-wal|-shm|-journal)?")
 
 
 def publish_root_files(source, target, old_files):
@@ -92,15 +90,11 @@ def retire_previous_application(target, old_files):
 
 
 def _record_environment(target, record, journal):
-    """Inventory of the private environment. Its hash enters the journal before the file appears, and the file
-    appears whole (link from a written temporary file): a recorded hash is the proof the file is ours, and a
-    retry after a break before the file appeared simply writes it again."""
     inventory = target / ENVIRONMENT_INVENTORY
     published = record.get("environment_inventory_sha256")
-    if inventory.exists() or buildinfo.is_redirected_path(inventory):
-        if (published is None or not buildinfo.is_regular_file(inventory)
-                or buildinfo.file_hash(inventory) != published):
-            raise ValueError("Перечень частной среды не подтверждён записью операции; сохранён без изменений.")
+    if published is not None:
+        if not buildinfo.is_regular_file(inventory) or buildinfo.file_hash(inventory) != published:
+            raise ValueError("Состав частной среды изменился после начала установки.")
         return published
     runtime, venv = target / "runtime", target / ".venv"
     present = [component for component in (runtime, venv) if component.exists() or buildinfo.is_redirected_path(component)]
@@ -108,6 +102,8 @@ def _record_environment(target, record, journal):
         return None
     if len(present) != 2 or any(not item.is_dir() or buildinfo.is_redirected_path(item) for item in present):
         raise ValueError("Неполная пара частной среды.")
+    if inventory.exists() or buildinfo.is_redirected_path(inventory):
+        raise ValueError("Чужой перечень частной среды сохранён без изменений.")
 
     def read_error(error):
         raise error
@@ -129,24 +125,10 @@ def _record_environment(target, record, journal):
                 if file == runtime / "runtime-info.json":
                     continue
                 files[file.relative_to(target).as_posix()] = buildinfo.file_hash(file)
-    content = json.dumps({"schema": 1, "files": files}).encode("utf-8")
-    published = hashlib.sha256(content).hexdigest()
+    buildinfo.write_operation_record(inventory, {"schema": 1, "files": files})
+    published = buildinfo.file_hash(inventory)
     record["environment_inventory_sha256"] = published
     buildinfo.write_operation_record(journal, record, replace=True)
-    with NamedTemporaryFile(dir=target, prefix=ENVIRONMENT_INVENTORY + ".", suffix=".tmp", delete=False) as staged:
-        temp = Path(staged.name)
-        try:
-            staged.write(content)
-            staged.flush()
-            os.fsync(staged.fileno())
-        except BaseException:
-            staged.close()
-            temp.unlink(missing_ok=True)
-            raise
-    try:
-        os.link(temp, inventory)
-    finally:
-        temp.unlink(missing_ok=True)
     return published
 
 
@@ -234,32 +216,6 @@ def retire_reserved_environments(target, keep=None):
     return kept
 
 
-def _publish_new_store(data, record, journal):
-    """Database of a clean installation. The intent enters the journal before creation, when the data folder has
-    just been checked empty and the program cannot start (open journal): under it state.sqlite3 and the
-    unpublished names of storage.initialize are this installation's, and a retry completes or adopts them."""
-    db = data / "state.sqlite3"
-    if "database_sha256" in record:
-        if not buildinfo.is_regular_file(db) or record["database_sha256"] != buildinfo.file_hash(db):
-            raise ValueError(f"Нельзя подтвердить, что база {db} создана этой установкой.")
-        verify_store(db, snapshot=True)
-        return
-    if not record.get("database_pending"):
-        check_empty(data)
-        record["database_pending"] = True
-        buildinfo.write_operation_record(journal, record, replace=True)
-    elif data.is_dir():
-        for item in data.iterdir():
-            if UNPUBLISHED_STORE.fullmatch(item.name) and buildinfo.is_regular_file(item):
-                item.unlink()
-    if buildinfo.is_regular_file(db):
-        verify_store(db, snapshot=True)
-    else:
-        db = create_store(data)
-    record["database_sha256"] = buildinfo.file_hash(db)
-    buildinfo.write_operation_record(journal, record, replace=True)
-
-
 def publish_installation(source, target, data, *, copy_only=False, keep_stale=False):
     source, target = buildinfo.checked_installation_paths(source, target)
     data = ordinary_data_path(buildinfo.checked_data_binding(target, data))
@@ -298,7 +254,17 @@ def publish_installation(source, target, data, *, copy_only=False, keep_stale=Fa
     if record.get("root_files") != wanted_root or record.get("copy_only") != copy_only:
         raise ValueError("Состав корневых файлов или режим изменился после начала установки.")
     if not copy_only and record["previous_manifest_sha256"] is None:
-        _publish_new_store(data, record, journal)
+        db = data / "state.sqlite3"
+        if db.exists() or buildinfo.is_redirected_path(db):
+            if record.get("database_sha256") != buildinfo.file_hash(db):
+                raise ValueError(f"Нельзя подтвердить, что база {db} создана этой установкой.")
+            verify_store(db, snapshot=True)
+        else:
+            db = create_store(data)
+            record["database_sha256"] = buildinfo.file_hash(db)
+            buildinfo.write_operation_record(journal, record, replace=True)
+    confirmed_old = (current_files if current_files and
+                     buildinfo.file_hash(target / buildinfo.MANIFEST) == record["previous_manifest_sha256"] else {})
     environment_sha = old.get("environment_inventory_sha256") if old else None
     if not copy_only:
         if record.get("reserved_runtime") or record["previous_manifest_sha256"] is None:
@@ -310,8 +276,8 @@ def publish_installation(source, target, data, *, copy_only=False, keep_stale=Fa
         buildinfo.write_operation_record(journal, record, replace=True)
     publish_root_files(source, target, record["previous_files"])
     summary = buildinfo.write_manifest(source, target, data_dir=data, environment_sha256=environment_sha)
-    # By the journal, not by the passport: a break after the new passport must not leave app.old behind.
-    retire_previous_application(target, record["previous_application_files"])
+    if confirmed_old:
+        retire_previous_application(target, confirmed_old)
     journal.unlink()
     if not copy_only:
         kept = retire_reserved_environments(target, keep=record.get("reserved_runtime"))

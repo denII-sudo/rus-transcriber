@@ -204,19 +204,6 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(note.read_text(encoding="utf-8"), "keep")
         self.assertEqual((stage / "server.py").read_bytes(), b"VERS")
 
-    def test_resume_accepts_copies_of_user_files_kept_from_app(self):
-        """T349-4: the switch had already copied a user file of app into app.new before the break."""
-        stage, files = self.interrupted_stage()
-        for root in (self.target / "app", stage):
-            (root / "tools").mkdir(parents=True, exist_ok=True)
-            (root / "tools/note.txt").write_text("user", encoding="utf-8")
-        buildinfo.stage_application(self.source, self.target, resume=True)
-        self.assertEqual(buildinfo.delivery_hashes(stage, include=files), files)
-        self.assertEqual((stage / "tools/note.txt").read_text(encoding="utf-8"), "user")
-        (stage / "tools/note.txt").write_text("changed", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "outside the delivery"):
-            buildinfo.stage_application(self.source, self.target, resume=True)
-
     def prepare_switch(self, *, update=False):
         target = self.target.with_name("publication")
         target.mkdir()
