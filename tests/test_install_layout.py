@@ -183,6 +183,80 @@ Remove-VerifiedInstallation $record
         self.assertEqual(db.read_bytes(), before)
         self.assertFalse((self.target / buildinfo.INSTALL_OPERATION).exists())
 
+    def test_break_around_database_creation_is_completed_by_a_retry(self):
+        """T349-5: a break after the database appeared (or while it was unpublished) but before its hash."""
+        real = install_layout.create_store
+        for published in (True, False):
+            with self.subTest(published=published):
+                for path in (self.target, self.data):
+                    for item in sorted(path.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                        item.rmdir() if item.is_dir() else item.unlink()
+                self.data.rmdir() if self.data.exists() else None
+
+                def broken(data):
+                    if published:
+                        real(data)
+                    else:
+                        data.mkdir(parents=True, exist_ok=True)
+                        (data / ("state.sqlite3.incomplete-" + "0" * 32)).write_bytes(b"partial")
+                    raise PermissionError("power off")
+
+                buildinfo.stage_application(self.source, self.target)
+                with patch.object(install_layout, "create_store", side_effect=broken):
+                    with self.assertRaises(PermissionError):
+                        install_layout.publish_installation(self.source, self.target, self.data)
+                before = (self.data / "state.sqlite3").read_bytes() if published else None
+                install_layout.publish_installation(self.source, self.target, self.data)
+                self.assertEqual(sorted(p.name for p in self.data.iterdir()), ["state.sqlite3"])
+                if published:
+                    self.assertEqual((self.data / "state.sqlite3").read_bytes(), before)
+                self.assertFalse((self.target / buildinfo.INSTALL_OPERATION).exists())
+
+    def test_break_before_the_environment_inventory_appears_is_completed_by_a_retry(self):
+        """T349-5: the inventory hash is in the journal, the file itself not yet."""
+        for relative in ("runtime/python.exe", ".venv/Scripts/python.exe"):
+            (self.target / relative).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / relative).write_text("synthetic", encoding="utf-8")
+        buildinfo.stage_application(self.source, self.target)
+        with patch.object(install_layout.os, "link", side_effect=PermissionError("power off")):
+            with self.assertRaises(PermissionError):
+                install_layout.publish_installation(self.source, self.target, self.data)
+        inventory = self.target / install_layout.ENVIRONMENT_INVENTORY
+        self.assertFalse(inventory.exists())
+        summary = install_layout.publish_installation(self.source, self.target, self.data)
+        self.assertEqual(summary["environment_inventory_sha256"], buildinfo.file_hash(inventory))
+        self.assertEqual([p.name for p in self.target.iterdir() if p.name.endswith(".tmp")], [])
+        self.assertIn("runtime/python.exe", install_layout.uninstall_report(self.target, self.data)["files"])
+
+    def test_inventory_without_a_journal_hash_stays_foreign(self):
+        for relative in ("runtime/python.exe", ".venv/Scripts/python.exe"):
+            (self.target / relative).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / relative).write_text("synthetic", encoding="utf-8")
+        inventory = self.target / install_layout.ENVIRONMENT_INVENTORY
+        inventory.write_text("{}", encoding="utf-8")
+        journal = self.target / buildinfo.INSTALL_OPERATION
+        journal.write_text("{}", encoding="utf-8")
+        for record in ({}, {"environment_inventory_sha256": "0" * 64}):
+            with self.assertRaisesRegex(ValueError, "не подтверждён"):
+                install_layout._record_environment(self.target, record, journal)
+        self.assertEqual(inventory.read_text(encoding="utf-8"), "{}")
+
+    def test_break_after_the_new_passport_still_retires_app_old(self):
+        """T349-6: app.old is retired by the journal, so a retry after the passport leaves no app.old."""
+        self.install()
+        (self.source / "server.py").write_text('VERSION = "2099.1.1.2"\n', encoding="utf-8")
+        buildinfo.stage_application(self.source, self.target)
+        with patch.object(install_layout, "retire_previous_application", side_effect=PermissionError("power off")):
+            with self.assertRaises(PermissionError):
+                install_layout.publish_installation(self.source, self.target, self.data)
+        self.assertTrue((self.target / "app.old").is_dir())
+        install_layout.publish_installation(self.source, self.target, self.data)
+        self.assertFalse((self.target / "app.old").exists())
+        self.assertFalse((self.target / buildinfo.INSTALL_OPERATION).exists())
+        (self.source / "server.py").write_text('VERSION = "2099.1.1.3"\n', encoding="utf-8")
+        self.install()
+        self.assertIn("2099.1.1.3", (self.target / "app/server.py").read_text(encoding="utf-8"))
+
     def test_refuses_occupied_data_and_never_opens_unknown_target_for_uninstall(self):
         self.data.mkdir()
         note = self.data / "reserved.json"

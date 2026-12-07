@@ -325,8 +325,9 @@ def application_file_hashes(source):
 def _interrupted_stage(target, stage, files):
     """Files of app.new left by an interrupted preparation that may be rewritten.
 
-    Only under an open prepare-app record (written under the installation lock before staging) and only
-    inventory names: anything else in app.new is not the installer's and stops the retry."""
+    Only under an open prepare-app record (written under the installation lock before staging). Besides
+    inventory names, app.new may hold only exact copies of files of app (user files the switch preserves):
+    anything else in app.new is not the installer's and stops the retry."""
     operation = target / INSTALL_OPERATION
     if not is_regular_file(operation) or not stage.is_dir() or is_redirected_path(stage):
         raise FileExistsError(stage)
@@ -343,7 +344,12 @@ def _interrupted_stage(target, stage, files):
             if is_redirected_path(parent / name):
                 raise ValueError(f"app.new contains a link: {parent / name}")
         for name in found:
-            if (parent / name).relative_to(stage).as_posix().casefold() not in names:
+            relative = (parent / name).relative_to(stage)
+            if relative.as_posix().casefold() in names:
+                continue
+            original = target / "app" / relative
+            if (any(is_redirected_path(path) for path in (original, *original.parents) if target in path.parents)
+                    or not is_regular_file(original) or file_hash(original) != file_hash(parent / name)):
                 raise ValueError(f"app.new contains a file outside the delivery: {parent / name}")
 
 
@@ -375,7 +381,7 @@ def stage_application(source, target, *, resume=False):
             dest.unlink()  # a partial copy of this delivery file by the interrupted attempt
         with dest.open("xb") as out, path.open("rb") as src:
             shutil.copyfileobj(src, out)
-    if delivery_hashes(stage) != files:
+    if delivery_hashes(stage, include=files if resume else None) != files:
         raise ValueError("staged payload differs from source")
     return payload_hash(files)
 
