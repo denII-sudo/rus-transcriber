@@ -169,6 +169,8 @@ Remove-VerifiedInstallation $record
         install_layout.publish_installation(self.source, self.target, self.data, keep_stale=True)
         self.assertEqual(changed.read_bytes(), b"# user edit")
         self.assertEqual((self.target / "app/obsolete.py").read_bytes(), b"# previous delivery")
+        # the originals of the copied user files do not pile up next to app
+        self.assertEqual(sorted(p.name for p in self.target.iterdir() if p.name.startswith("app")), ["app"])
 
     def test_resumes_after_database_creation_with_the_same_database(self):
         buildinfo.stage_application(self.source, self.target)

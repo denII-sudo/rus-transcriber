@@ -410,8 +410,6 @@ def _preserve_application_files(current, staged, old_files, installed, new_files
             if is_redirected_path(parent / name):
                 raise ValueError(f"В папке приложения есть ссылка: {parent / name}")
         destination = staged / parent.relative_to(current)
-        if destination != staged:
-            destination.mkdir(parents=True, exist_ok=True)
         for name in files:
             src = parent / name
             relative = src.relative_to(current).as_posix().casefold()
@@ -426,6 +424,7 @@ def _preserve_application_files(current, staged, old_files, installed, new_files
             dest = destination / name
             if is_regular_file(dest) and file_hash(dest) == file_hash(src):
                 continue
+            destination.mkdir(parents=True, exist_ok=True)  # only under a kept file: emptied folders do not move
             with src.open("rb") as stream, dest.open("xb") as out:
                 shutil.copyfileobj(stream, out)
             if file_hash(dest) != file_hash(src):

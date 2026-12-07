@@ -65,13 +65,18 @@ def retire_previous_application(target, old_files):
         path = buildinfo.checked_delivery_path(previous, name)
         if path is not None and buildinfo.is_regular_file(path) and buildinfo.file_hash(path) == old_files[name]:
             path.unlink()
-            parent = path.parent
-            while parent != previous:
-                try:
-                    parent.rmdir()
-                except OSError:
-                    break
-                parent = parent.parent
+            _remove_empty_parents(path, previous)
+    # User files were copied into the new app before the switch: their originals go once the copy is identical.
+    app = target / "app"
+    for folder, _, names in os.walk(previous, followlinks=False):
+        for name in names:
+            path = Path(folder) / name
+            copy = app / path.relative_to(previous)
+            if (buildinfo.is_regular_file(path) and buildinfo.is_regular_file(copy)
+                    and not any(buildinfo.is_redirected_path(item) for item in copy.parents if app in item.parents)
+                    and buildinfo.file_hash(copy) == buildinfo.file_hash(path)):
+                path.unlink()
+                _remove_empty_parents(path, previous)
     try:
         previous.rmdir()
     except OSError as ex:
