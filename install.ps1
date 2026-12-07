@@ -579,6 +579,7 @@ function Remove-VerifiedInstallation($record) {
         }
     }
     # Папка проверяется на ссылки один раз; опустевшие папки убирает Complete-VerifiedRemoval одним проходом.
+    # Хэш сверяется только у app и корневых файлов; .venv, runtime и cache — файлы установщика, удаляются по перечню.
     $folders = @{}
     $done = 0; $removed = 0
     $total = @($records | Where-Object { $_.Name.Contains("/") }).Count
@@ -593,7 +594,7 @@ function Remove-VerifiedInstallation($record) {
         }
         if (-not $folders[$parent] -or -not [IO.File]::Exists($path) -or
             ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { continue }
-        if ((Get-InstallFileHash $path) -cne $entry.Value) { continue }
+        if ($entry.Name -cmatch '^app/' -and (Get-InstallFileHash $path) -cne $entry.Value) { continue }
         [IO.File]::Delete($path)
         $removed++
     }
@@ -664,7 +665,7 @@ if ($Uninstall) {
             [IO.File]::WriteAllLines($listPath, [string[]]$names, (New-Object Text.UTF8Encoding $false))
             Write-Host "Папка программы: $Target"
             Write-Host "Папка данных сохраняется: $DataDir"
-            Write-Host "Будут удалены файлы поставки и среды из паспорта установки ($($names.Count)), если их содержимое не менялось:"
+            Write-Host "Будут удалены файлы поставки и среды из паспорта установки ($($names.Count)):"
             $groups = @{}
             foreach ($n in $names) {
                 $group = if ($n.Contains("/")) { $n.Substring(0, $n.IndexOf("/")) } else { "(корень)" }
@@ -672,7 +673,8 @@ if ($Uninstall) {
             }
             foreach ($group in @($groups.Keys | Sort-Object)) { Write-Host "    ${group}: $($groups[$group])" -ForegroundColor Yellow }
             Write-Host "  Полный список: $listPath"
-            Write-Host "  Каждый файл сверяется с паспортом перед удалением: изменённые и чужие файлы, а также папка данных остаются."
+            Write-Host "  Файлы app и корня сверяются с паспортом перед удалением: изменённые остаются."
+            Write-Host "  Файлы .venv, runtime и cache удаляются по перечню. Чужие файлы и папка данных остаются."
             if (-not $Yes) {
                 if ($nonInteractive) { throw "Для подтверждённого удаления без терминала укажите -Yes." }
                 $answer = Read-Host "Удалить эти файлы? [y/N]"

@@ -378,8 +378,8 @@ def describe_update(target, old, installed, new):
 def uninstall_report(target, data):
     """Files of the passport and the environment inventory present in the installation, with their recorded hashes.
 
-    Contents are not hashed here: install.ps1 compares each file with its recorded hash right before deleting it,
-    so a changed file stays. One pass over the contents instead of two (each opens all ~58 thousand files)."""
+    Contents are not hashed here: install.ps1 compares each app file with its recorded hash right before deleting
+    it, so a changed one stays; .venv, runtime and cache are the installer's own files and go by the inventory."""
     target = target.absolute()
     data = ordinary_data_path(buildinfo.checked_data_binding(target, data))
     if (not target.is_dir() or any(buildinfo.is_redirected_path(p) for p in (target, *target.parents))

@@ -87,6 +87,8 @@ class VerifiedRemovalTests(unittest.TestCase):
         self.changed = self.target / "app" / "server.py"
         self.changed.write_text("# edited by the user\n", encoding="utf-8")
         (self.target / "runtime" / "Lib" / "user.txt").write_text("user", encoding="utf-8")
+        # Environment files are the installer's own: they go by the inventory even when changed.
+        (self.target / ".venv" / "Lib" / "site-packages" / "mod.py").write_text("changed", encoding="utf-8")
         # What the server and the environment leave beside the inventory: bytecode and empty folders.
         (self.target / "app" / "__pycache__").mkdir()
         (self.target / "app" / "__pycache__" / "server.cpython-313.pyc").write_bytes(b"bytecode")
