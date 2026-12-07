@@ -47,7 +47,8 @@ class InstallerLayoutTests(unittest.TestCase):
         unknown.write_text("synthetic", encoding="utf-8")
         before = db.read_bytes()
         plan = install_layout.uninstall_report(self.target, self.data)
-        self.assertNotIn("app/buildinfo.py", plan["files"])
+        # the report lists recorded files; install.ps1 compares each with its hash before deleting it
+        self.assertEqual(plan["files"]["app/buildinfo.py"], buildinfo.file_hash(self.source / "buildinfo.py"))
         self.assertNotIn("hf.txt", plan["files"])
         self.assertIn("app/server.py", plan["files"])
         self.assertEqual(db.read_bytes(), before)

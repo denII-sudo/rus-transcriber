@@ -654,7 +654,7 @@ if ($Uninstall) {
                     throw "Служебный модуль удаления не совпадает с паспортом программы."
                 }
             }
-            Write-Host "Проверяю состав установки (хэши всех файлов, несколько минут)..."
+            Write-Host "Проверяю состав установки..."
             $reportText = & $runtime -B $tool --target $Target --data-dir $DataDir --uninstall-report
             if ($LASTEXITCODE -ne 0) { throw "Проверка состава установки не пройдена." }
             $report = $reportText | ConvertFrom-Json -ErrorAction Stop
@@ -664,7 +664,7 @@ if ($Uninstall) {
             [IO.File]::WriteAllLines($listPath, [string[]]$names, (New-Object Text.UTF8Encoding $false))
             Write-Host "Папка программы: $Target"
             Write-Host "Папка данных сохраняется: $DataDir"
-            Write-Host "Будут удалены файлы поставки и среды, совпадающие с паспортом установки ($($names.Count)):"
+            Write-Host "Будут удалены файлы поставки и среды из паспорта установки ($($names.Count)), если их содержимое не менялось:"
             $groups = @{}
             foreach ($n in $names) {
                 $group = if ($n.Contains("/")) { $n.Substring(0, $n.IndexOf("/")) } else { "(корень)" }
@@ -672,7 +672,7 @@ if ($Uninstall) {
             }
             foreach ($group in @($groups.Keys | Sort-Object)) { Write-Host "    ${group}: $($groups[$group])" -ForegroundColor Yellow }
             Write-Host "  Полный список: $listPath"
-            Write-Host "  Изменённые и чужие файлы, а также папка данных не удаляются."
+            Write-Host "  Каждый файл сверяется с паспортом перед удалением: изменённые и чужие файлы, а также папка данных остаются."
             if (-not $Yes) {
                 if ($nonInteractive) { throw "Для подтверждённого удаления без терминала укажите -Yes." }
                 $answer = Read-Host "Удалить эти файлы? [y/N]"

@@ -376,6 +376,10 @@ def describe_update(target, old, installed, new):
 
 
 def uninstall_report(target, data):
+    """Files of the passport and the environment inventory present in the installation, with their recorded hashes.
+
+    Contents are not hashed here: install.ps1 compares each file with its recorded hash right before deleting it,
+    so a changed file stays. One pass over the contents instead of two (each opens all ~58 thousand files)."""
     target = target.absolute()
     data = ordinary_data_path(buildinfo.checked_data_binding(target, data))
     if (not target.is_dir() or any(buildinfo.is_redirected_path(p) for p in (target, *target.parents))
@@ -393,12 +397,12 @@ def uninstall_report(target, data):
     removable = {}
     for name, digest in manifest["files"].items():
         path = target / name if name in buildinfo.INSTALL_ROOT_FILES else buildinfo.checked_delivery_path(app, name)
-        if path is not None and buildinfo.is_regular_file(path) and buildinfo.file_hash(path) == digest:
+        if path is not None and buildinfo.is_regular_file(path):
             removable[path.relative_to(target).as_posix()] = digest
     for name, digest in _environment_files(target, manifest).items():
         path = target / name
-        if (not any(buildinfo.is_redirected_path(parent) for parent in path.parents if parent != target)
-                and buildinfo.is_regular_file(path) and buildinfo.file_hash(path) == digest):
+        if (not any(buildinfo.is_redirected_path(parent) for parent in path.parents if target in parent.parents)
+                and buildinfo.is_regular_file(path)):
             removable[name] = digest
     return {"files": removable, "manifest_sha256": buildinfo.file_hash(passport_path)}
 
