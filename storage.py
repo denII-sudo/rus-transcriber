@@ -1408,7 +1408,8 @@ class Store:
         _uuid(user_id)
         if not isinstance(root_mapping, dict):
             raise ValueError("complete root mapping required")
-        existing = self.db.execute("SELECT root_id, path, audio_place_id, place_relative FROM allowed_roots").fetchall()
+        existing = self.db.execute("SELECT root_id, path, path_spelling, audio_place_id, place_relative "
+                                   "FROM allowed_roots").fetchall()
         locations = self.restore_locations()
         if set(root_mapping) != {row["root_id"] for row in locations}:
             raise ValueError("all roots must be remapped")
@@ -1444,11 +1445,16 @@ class Store:
         values = list(paths.values())
         if any(overlaps(a, b) for i, a in enumerate(values) for b in values[i + 1:]):
             raise ValueError("restored roots overlap")
-        old_roots = [row["path"] for row in existing]
-        for new in paths.values():
-            for old in old_roots:
-                if overlaps(new, old):
-                    raise ValueError("old and new roots must not overlap")
+        # Место аудио на тот же путь — обычная работа (аудио уже там): его папка документов сопоставляется сама себе.
+        # Отказ — только вложению разных путей.
+        for root_id, new in paths.items():
+            for row in existing:
+                same = row["root_id"] == root_id and row["audio_place_id"] is not None and new == row["path"]
+                if not same and overlaps(new, row["path"]):
+                    raise ValueError(
+                        f"новая папка «{spelling[root_id]}» и прежняя «{row['path_spelling']}» совпадают или вложены "
+                        "одна в другую. Для места аудио можно указать ту же папку, где аудио лежит сейчас; "
+                        "иначе выберите папку вне прежних мест")
         with self._transaction():
             if not self.db.execute("SELECT locked FROM restore_guard WHERE id=1").fetchone()[0]:
                 raise Conflict("store is not an inactive restore")

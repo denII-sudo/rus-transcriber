@@ -2,6 +2,7 @@ import atexit
 import hashlib
 import json
 import contextlib
+import datetime
 import io
 import sqlite3
 import shutil
@@ -538,6 +539,74 @@ finally:
         self.assertEqual(out.call_args.args[0]["audio_missing"], 1)
         self.assertIn("Аудио не найдено по новым путям у 1 из 1 записей", said)
         self.assertTrue(source.exists())
+
+    def test_model_step_header_dates_audio_from_its_place(self):
+        # F356-1: в снимке стенограммы только имя аудио; модельный шаг берёт полный путь из места аудио,
+        # иначе шапка свёртки теряет дату файла аудио.
+        import conspect
+        import recordings
+        import workflow
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        os.utime(source, (1767225600, 1767225600))          # 2026-01-01 по UTC
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        payload = self.store.get_current(self.rid)["transcript"]["payload"]
+        self.assertEqual(payload["file"], "Meeting.wav")
+        data = {**payload, "recording_id": self.rid}
+        workflow._with_audio_file(self.store, data)
+        self.assertEqual(data["file"], str(source))
+        expected = datetime.datetime.fromtimestamp(1767225600).strftime("%Y-%m-%d")
+        self.assertEqual(conspect._event_and_date(data), ("Meeting.wav", "Дата файла аудио: " + expected))
+
+    def test_restore_keeps_audio_place_at_same_path_and_refuses_real_nesting(self):
+        import core
+        # F356-2: аудио уже лежит в прежней папке (тот же компьютер или тот же путь на новом) — восстановление
+        # проходит, папка документов места сопоставляется сама себе. Вложение разных путей — отказ по-русски.
+        import core_conflicts
+        import recordings
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        documents.materialize_pending(self.store, document_root, layout["root"])
+        backup = self.base / "same-place.sqlite3"
+        self.store.backup(backup)
+        place_id = next(row["root_id"] for row in core.inspect_backup(backup)["roots"] if row["kind"] == "audio")
+        user = self.ctx["author_ref"]["user_id"]
+        other = self.base / "documents-restored"
+        other.mkdir()
+        with self.assertRaisesRegex(core.CoreError, "совпадают или вложены одна в другую"):
+            core_conflicts.restore_from_backup(backup, self.base / "nested.sqlite3",
+                                               {place_id: str(layout["root"]), self.root_id: str(other)},
+                                               user, replace=False)
+        self.assertFalse((self.base / "nested.sqlite3").exists())
+        result = core_conflicts.restore_from_backup(backup, self.base / "same.sqlite3",
+                                                    {place_id: str(place_path), self.root_id: str(other)},
+                                                    user, replace=False)
+        self.assertEqual(result["audio_missing"], 0)
+        restored = storage.open_store(self.base / "same.sqlite3")
+        try:
+            self.assertEqual(recordings.audio_file(restored, self.rid), str(source))
+        finally:
+            restored.close()
+        self.assertEqual(source.read_bytes(), b"synthetic audio")
 
     def test_backup_restore_requires_new_roots_and_installation(self):
         self.create()

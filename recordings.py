@@ -831,6 +831,19 @@ def transcript_document(payload):
     return transcript
 
 
+def audio_file(store, recording_id):
+    """Полный путь к аудио записи по её месту аудио или None (в снимке хранится только имя файла)."""
+    audio = store.db.execute(
+        "SELECT r.audio_relative, a.path, a.path_spelling FROM recordings r "
+        "JOIN audio_places a ON a.place_id=r.audio_root_id "
+        "WHERE r.recording_id=? AND (SELECT locked FROM restore_guard WHERE id=1)=0", (recording_id,)).fetchone()
+    if audio is None:
+        return None
+    if os.path.normcase(audio["path_spelling"]) != audio["path"]:
+        raise storage.StorageError("audio place path spelling does not match registered path")
+    return str(Path(audio["path_spelling"]).joinpath(*documents.relative_parts(audio["audio_relative"])))
+
+
 def load_recording(store, recording_id):
     """Прочитать текущую согласованную пару и ссылки документов без job-файла."""
     current = store.get_current(recording_id)
@@ -840,14 +853,9 @@ def load_recording(store, recording_id):
             "recording_id": recording_id,
             "source_revision": current["transcript"]["revision"],
             "review_revision": current["review"]["revision"]}
-    audio = store.db.execute(
-        "SELECT r.audio_relative, a.path, a.path_spelling FROM recordings r "
-        "JOIN audio_places a ON a.place_id=r.audio_root_id "
-        "WHERE r.recording_id=? AND (SELECT locked FROM restore_guard WHERE id=1)=0", (recording_id,)).fetchone()
+    audio = audio_file(store, recording_id)
     if audio is not None:
-        if os.path.normcase(audio["path_spelling"]) != audio["path"]:
-            raise storage.StorageError("audio place path spelling does not match registered path")
-        data["file"] = str(Path(audio["path_spelling"]).joinpath(*documents.relative_parts(audio["audio_relative"])))
+        data["file"] = audio
     binding = document_binding(store, recording_id)
     data.update(document_revision=binding["document_revision"],
                 document_sync=document_sync_state(store, recording_id, binding["document_revision"]),
