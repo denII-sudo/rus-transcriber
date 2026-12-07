@@ -122,6 +122,7 @@ class SelfCheck(unittest.TestCase):
         # из терминала тест, ждущий ответа человека, зависал бы: ввод тестам закрыт
         self.assertIs(seen["stdin"], selfcheck.subprocess.DEVNULL)
         self.assertEqual(env["TEMP"], env["TMP"])
+        self.assertEqual(env["TEMP"], env["TMPDIR"])         # Git Bash задаёт TMPDIR, tempfile берёт его первым
         self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertTrue(Path(env["RUS_TRANSCRIBER_DATA"]).is_relative_to(Path(env["TEMP"]).parent))
         self.assertFalse(Path(env["TEMP"]).exists())

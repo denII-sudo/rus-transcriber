@@ -73,7 +73,7 @@ function Fail($msg) {
 function Check($what) { if ($LASTEXITCODE -ne 0) { Fail "Ошибка на шаге: $what (код $LASTEXITCODE)" } }
 function Check-Pip($what) {
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "Если выше есть CERTIFICATE_VERIFY_FAILED / certificate has expired, см. инструкцию: $(Join-Path $AppDir 'docs\model-download-certificate.md')" -ForegroundColor Yellow
+        Write-Host "Если выше есть CERTIFICATE_VERIFY_FAILED / certificate has expired, см. инструкцию: $(Join-Path $Source 'docs\model-download-certificate.md')" -ForegroundColor Yellow
         if ($Target.Length -gt 80) {
             Write-Host "Если выше есть Errno 2 / No such file or directory, вероятная причина — длинный путь к папке программы ($($Target.Length) знаков): повторите с коротким -Target, например C:\rus-transcriber" -ForegroundColor Yellow
         }
@@ -211,7 +211,10 @@ function Update-SessionPath {
     $env:PATH = $current
 }
 function Invoke-RerunHint {
-    return "  powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    # флаги сохраняются: без -DataDir чистая установка при повторе откажет; токен не выводится
+    $line = "  powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Target `"$Target`" -DataDir `"$DataDir`""
+    if ($SkipClaudeConfig) { $line += " -SkipClaudeConfig" }
+    return $line
 }
 
 # ---------- где лежит конфиг приложения ИИ-агента (обычная установка или из Microsoft Store) ----------

@@ -152,7 +152,7 @@ def _run_tests_sequential(timeout):
         data, temp = root / "data", root / "tmp"
         data.mkdir()
         temp.mkdir()
-        env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp),
+        env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp),
                    PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
         try:
             cmd = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"]

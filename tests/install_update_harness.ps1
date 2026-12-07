@@ -15,7 +15,7 @@ $global:FakeProcs = @()
 $base = Join-Path ([IO.Path]::GetTempPath()) ("upd-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory $base | Out-Null
 $env:LOCALAPPDATA = Join-Path $base "local"; $env:APPDATA = Join-Path $base "roaming"; $env:USERPROFILE = $base
-$env:TEMP = Join-Path $base "temp"; $env:TMP = $env:TEMP
+$env:TEMP = Join-Path $base "temp"; $env:TMP = $env:TEMP; $env:TMPDIR = $env:TEMP
 foreach ($d in @($env:LOCALAPPDATA, $env:APPDATA, $env:TEMP)) { New-Item -ItemType Directory $d -Force | Out-Null }
 
 # ---------- помощники из install.ps1 ----------
@@ -23,11 +23,22 @@ $tokens = $null; $errs = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errs)
 Check "installer parses" (-not $errs)
 $wanted = @("Get-ProgramProcesses", "Split-ProgramProcesses", "Get-ServerVersion", "Get-SourceState",
-            "Get-OnnxPlan")
+            "Get-OnnxPlan", "Invoke-RerunHint")
 $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
+
+# команда повтора после сбоя ffmpeg: папки программы и данных сохраняются, токена нет
+$Target = "C:\Program Files\rt prog"; $DataDir = "D:\rt data"; $Token = "hf_secret"; $SkipClaudeConfig = $true
+$hint = Invoke-RerunHint
+Check "rerun: keeps target" ($hint.Contains('-Target "C:\Program Files\rt prog"'))
+Check "rerun: keeps data dir" ($hint.Contains('-DataDir "D:\rt data"'))
+Check "rerun: keeps skip claude config" ($hint.Contains("-SkipClaudeConfig"))
+Check "rerun: no token" (-not $hint.Contains("hf_secret") -and -not $hint.Contains("-Token"))
+$SkipClaudeConfig = $false
+Check "rerun: no skip flag when not given" (-not (Invoke-RerunHint).Contains("-SkipClaudeConfig"))
+Remove-Variable Target, DataDir, Token, SkipClaudeConfig
 
 # onnxruntime: переставлять только при необходимости
 $p = Get-OnnxPlan @{ "onnxruntime-openvino" = "1.24.1" } "1.24.1"

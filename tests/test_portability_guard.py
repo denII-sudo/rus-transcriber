@@ -47,7 +47,6 @@ ALLOWED = {
     "workflow_page.py": "creationflags без условия (на POSIX ошибка)",
     "file_dialog.py": "окно выбора файла Windows: comdlg32 и user32 через ctypes (вне Windows отвечает пусто)",
     # тексты с путём .venv\Scripts
-    "bench.py": "подсказка с путём .venv\\Scripts",
     "download_hint.py": "команды PowerShell и путь .venv\\Scripts",
     # служебное и лаборатория
     "lab/lab_sandbox.py": "CREATE_NO_WINDOW",
