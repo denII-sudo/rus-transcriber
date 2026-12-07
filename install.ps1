@@ -73,6 +73,9 @@ function Check($what) { if ($LASTEXITCODE -ne 0) { Fail "Ошибка на ша�
 function Check-Pip($what) {
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Если выше есть CERTIFICATE_VERIFY_FAILED / certificate has expired, см. инструкцию: $(Join-Path $AppDir 'docs\model-download-certificate.md')" -ForegroundColor Yellow
+        if ($Target.Length -gt 80) {
+            Write-Host "Если выше есть Errno 2 / No such file or directory, вероятная причина — длинный путь к папке программы ($($Target.Length) знаков): повторите с коротким -Target, например C:\rus-transcriber" -ForegroundColor Yellow
+        }
         Fail "Ошибка установки пакета: $what (код $LASTEXITCODE)"
     }
 }
@@ -770,6 +773,17 @@ if (HasNonAscii $Target) {
     Fail ("В пути есть кириллица или другие не-латинские символы: $Target`n" +
           "Часть библиотек (OpenVINO, PyTorch) с такими путями работает ненадёжно.`n" +
           "Запустите с латинским путём, например:  .\install.ps1 -Target C:\rus-transcriber")
+}
+# Самый длинный путь внутри папки программы — файлы PyTorch в .venv (154 знака у PyTorch 2.15, берём с запасом).
+# Без включённых длинных путей Windows (LongPathsEnabled) путь длиннее 259 знаков не создаётся: pip падает на PyTorch с Errno 2.
+$deepestInside = 170
+if (-not $AcceptanceCopyOnly -and ($Target.Length + 1 + $deepestInside) -gt 259) {
+    $longPaths = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled
+    if ($longPaths -ne 1) {
+        Fail ("Путь к папке программы слишком длинный: $($Target.Length) знаков. Файлы PyTorch внутри неё получат пути длиннее 259 знаков,`n" +
+              "а длинные пути в Windows выключены (LongPathsEnabled). Ничего не изменено.`n" +
+              "Выберите путь не длиннее $(259 - 1 - $deepestInside) знаков, например:  .\install.ps1 -Target C:\rus-transcriber")
+    }
 }
 foreach ($od in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) {
     if ($od -and $Target.StartsWith($od, [StringComparison]::OrdinalIgnoreCase)) {

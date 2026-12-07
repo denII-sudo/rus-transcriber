@@ -24,6 +24,15 @@ import storage
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def db_init_command(*args):
+    """Команда rt.py db-init. В установленной копии рабочий вход rt.py сверяет папку данных с паспортом и
+    останавливается на папке песочницы (проверка запуска — test_buildinfo); здесь проверяется логика db-init."""
+    if buildinfo.installation_root(ROOT) == ROOT:
+        return [sys.executable, "-B", str(ROOT / "rt.py"), "db-init", *args]
+    return [sys.executable, "-B", "-c", "import sys; from install_database import db_init_cli; "
+            "sys.exit(db_init_cli(sys.argv[1], sys.argv[2:]))", str(ROOT), *args]
+
+
 def _digest(path):
     path = Path(path)
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
@@ -313,7 +322,7 @@ class InstallationStoreEntryPointsTests(unittest.TestCase):
             data = Path(temp) / "data"
             env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=temp, TMP=temp,
                        PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-            run = subprocess.run([sys.executable, "-B", str(ROOT / "rt.py"), "db-init"], cwd=ROOT, env=env,
+            run = subprocess.run(db_init_command(), cwd=ROOT, env=env,
                                  capture_output=True, text=True, encoding="utf-8", timeout=120)
             self.assertEqual(run.returncode, 1, run.stderr[-2000:])
             self.assertEqual(json.loads(run.stdout)["case"], "error")

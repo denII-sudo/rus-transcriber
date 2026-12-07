@@ -16,12 +16,22 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
+import buildinfo
 import paths
 import recordings
 import settings
 import storage
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def db_init_command(*args):
+    """Команда rt.py db-init. В установленной копии рабочий вход rt.py сверяет папку данных с паспортом и
+    останавливается на папке песочницы (проверка запуска — test_buildinfo); здесь проверяется логика db-init."""
+    if buildinfo.installation_root(ROOT) == ROOT:
+        return [sys.executable, "-B", str(ROOT / "rt.py"), "db-init", *args]
+    return [sys.executable, "-B", "-c", "import sys; from install_database import db_init_cli; "
+            "sys.exit(db_init_cli(sys.argv[1], sys.argv[2:]))", str(ROOT), *args]
 
 
 class Isolated(unittest.TestCase):
@@ -116,7 +126,7 @@ class DbInitCommandTests(unittest.TestCase):
     def run_db_init(self, data, temp, *args):
         env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=temp, TMP=temp,
                    PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-        return subprocess.run([sys.executable, "-B", str(ROOT / "rt.py"), "db-init", *args], cwd=ROOT, env=env,
+        return subprocess.run(db_init_command(*args), cwd=ROOT, env=env,
                               capture_output=True, text=True, encoding="utf-8", timeout=120)
 
     def test_both_forms_refuse_missing_database_without_creating_data(self):
