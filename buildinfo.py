@@ -37,6 +37,16 @@ DOC_FILES = (
 SUPPORT_DIRS = ("tools", "tests", "examples")
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 HASH = re.compile(r"[0-9a-f]{64}")
+EXIT_DELIVERY_CHANGED = 3  # install.ps1 explains it: a retry must use the delivery the installation began with
+
+
+class DeliveryChanged(ValueError):
+    """A retry of an interrupted installation from a delivery other than the one it began with."""
+
+
+def is_bytecode(relative):
+    """Python's own cache beside the code (the server runs without -B): never a user file, it goes with the code."""
+    return "__pycache__" in relative.split("/") or relative.endswith((".pyc", ".pyo"))
 
 
 def _link(path):
@@ -326,8 +336,9 @@ def _interrupted_stage(target, stage, files):
     """Files of app.new left by an interrupted preparation that may be rewritten.
 
     Only under an open prepare-app record (written under the installation lock before staging). Besides
-    inventory names, app.new may hold only exact copies of files of app (user files the switch preserves):
-    anything else in app.new is not the installer's and stops the retry."""
+    inventory names, app.new may hold only files whose path exists in app (user files the switch copies there,
+    perhaps partly) and Python bytecode: they are removed, and the switch copies user files again. Anything
+    else in app.new is not the installer's and stops the retry."""
     operation = target / INSTALL_OPERATION
     if not is_regular_file(operation) or not stage.is_dir() or is_redirected_path(stage):
         raise FileExistsError(stage)
@@ -348,9 +359,25 @@ def _interrupted_stage(target, stage, files):
             if relative.as_posix().casefold() in names:
                 continue
             original = target / "app" / relative
-            if (any(is_redirected_path(path) for path in (original, *original.parents) if target in path.parents)
-                    or not is_regular_file(original) or file_hash(original) != file_hash(parent / name)):
+            if not (is_bytecode(relative.as_posix()) or (is_regular_file(original) and not any(
+                    is_redirected_path(path) for path in original.parents if target in path.parents))):
                 raise ValueError(f"app.new contains a file outside the delivery: {parent / name}")
+            (parent / name).unlink()
+
+
+def _bind_preparation(target, digest):
+    """The delivery enters the prepare-app record before app.new appears: a retry from another one stops."""
+    operation = target / INSTALL_OPERATION
+    if not is_regular_file(operation):
+        return
+    record = json.loads(operation.read_text(encoding="utf-8"))
+    if record.get("action") != "prepare-app":
+        return
+    if record.get("application_sha256") is None:
+        record["application_sha256"] = digest
+        write_operation_record(operation, record, replace=True)
+    elif record["application_sha256"] != digest:
+        raise DeliveryChanged("the delivery differs from the one the interrupted installation began with")
 
 
 def stage_application(source, target, *, resume=False):
@@ -360,6 +387,8 @@ def stage_application(source, target, *, resume=False):
     left by the interrupted preparation is completed in place."""
     source, target = checked_installation_paths(source, target)
     files = application_file_hashes(source)
+    digest = payload_hash(files)
+    _bind_preparation(target, digest)
     stage = target / APP_STAGE
     try:
         stage.mkdir()  # A foreign directory or file cannot be reused or overwritten.
@@ -381,9 +410,9 @@ def stage_application(source, target, *, resume=False):
             dest.unlink()  # a partial copy of this delivery file by the interrupted attempt
         with dest.open("xb") as out, path.open("rb") as src:
             shutil.copyfileobj(src, out)
-    if delivery_hashes(stage, include=files if resume else None) != files:
+    if delivery_hashes(stage) != files:
         raise ValueError("staged payload differs from source")
-    return payload_hash(files)
+    return digest
 
 
 def check_update_payload(target, manifest, new_files):
@@ -413,6 +442,8 @@ def _preserve_application_files(current, staged, old_files, installed, new_files
         for name in files:
             src = parent / name
             relative = src.relative_to(current).as_posix().casefold()
+            if is_bytecode(relative):
+                continue
             old_name = old_names.get(relative)
             if old_name and old_files[old_name] == installed.get(old_name):
                 if relative in new_names or not keep_stale:
@@ -422,8 +453,6 @@ def _preserve_application_files(current, staged, old_files, installed, new_files
             if not is_regular_file(src):
                 raise ValueError(f"Путь к файлу пользователя недоступен: {src}")
             dest = destination / name
-            if is_regular_file(dest) and file_hash(dest) == file_hash(src):
-                continue
             destination.mkdir(parents=True, exist_ok=True)  # only under a kept file: emptied folders do not move
             with src.open("rb") as stream, dest.open("xb") as out:
                 shutil.copyfileobj(stream, out)
@@ -504,6 +533,10 @@ def begin_application_switch(source, target, data_dir, *, bootstrap=False, prepa
     if preparation is not None:
         if preparation["previous_manifest_sha256"] != previous_manifest:
             raise ValueError("previous manifest changed during preparation")
+        if preparation.get("application_sha256") not in (None, record["application_sha256"]):
+            raise DeliveryChanged("the delivery differs from the one the interrupted installation began with")
+        if preparation.get("source_commit"):
+            record["source_commit"] = preparation["source_commit"]
         if preparation.get("reserved_runtime"):
             record["reserved_runtime"] = preparation["reserved_runtime"]
     write_operation_record(operation, record, replace=preparation is not None)
@@ -837,6 +870,8 @@ def main():
             p.error("--stage-app requires --target without other operations")
         try:
             print(stage_application(a.source, a.target, resume=a.resume))
+        except DeliveryChanged:
+            p.exit(EXIT_DELIVERY_CHANGED, "Build identity: the delivery changed since the interrupted preparation.\n")
         except (OSError, ValueError):
             p.exit(1, "Build identity: could not prepare app.new.\n")
         return

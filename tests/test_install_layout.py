@@ -85,7 +85,7 @@ $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'install.ps1'), [ref]$tokens, [ref]$errors)
 foreach ($func in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst]}, $true)) {
-    if ($func.Name -in @('Get-InstallFileHash','Write-InstallOperation','Complete-VerifiedRemoval','Remove-VerifiedInstallation')) {
+    if ($func.Name -in @('Get-InstallFileHash','Write-InstallOperation','Remove-EmptyInstallFolders','Complete-VerifiedRemoval','Remove-VerifiedInstallation')) {
         . ([scriptblock]::Create($func.Extent.Text))
     }
 }
@@ -162,15 +162,32 @@ Remove-VerifiedInstallation $record
             (self.source / name).unlink()
         changed = self.target / "app/changed.py"
         changed.write_bytes(b"# user edit")
+        # S349-2: bytecode the server wrote beside the code is neither a user file nor stale
+        bytecode = self.target / "app/__pycache__/server.cpython-313.pyc"
+        bytecode.parent.mkdir()
+        bytecode.write_bytes(b"bytecode")
         plan = install_layout.check_installed_application(self.source, self.target, self.data)
         self.assertIn("obsolete.py", plan["stale"])
         self.assertIn("changed.py", plan["preserved"])
+        self.assertFalse([name for name in plan["stale"] + plan["preserved"] if "__pycache__" in name], plan)
         buildinfo.stage_application(self.source, self.target)
         install_layout.publish_installation(self.source, self.target, self.data, keep_stale=True)
         self.assertEqual(changed.read_bytes(), b"# user edit")
         self.assertEqual((self.target / "app/obsolete.py").read_bytes(), b"# previous delivery")
+        self.assertFalse(bytecode.parent.exists())
         # the originals of the copied user files do not pile up next to app
         self.assertEqual(sorted(p.name for p in self.target.iterdir() if p.name.startswith("app")), ["app"])
+
+    def test_retry_of_a_switch_from_a_changed_delivery_stops_with_its_own_error(self):
+        """S349-3: after the switch record, a retry from another delivery (git pull in the same clone) stops."""
+        buildinfo.stage_application(self.source, self.target)
+        with patch.object(install_layout, "publish_root_files", side_effect=PermissionError("blocked")):
+            with self.assertRaises(PermissionError):
+                install_layout.publish_installation(self.source, self.target, self.data)
+        (self.source / "server.py").write_text('VERSION = "2099.1.1.9"', encoding="utf-8")
+        with self.assertRaises(buildinfo.DeliveryChanged):
+            install_layout.publish_installation(self.source, self.target, self.data)
+        self.assertTrue((self.target / buildinfo.INSTALL_OPERATION).is_file())
 
     def test_resumes_after_database_creation_with_the_same_database(self):
         buildinfo.stage_application(self.source, self.target)

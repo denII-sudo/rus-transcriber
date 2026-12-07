@@ -67,12 +67,16 @@ def retire_previous_application(target, old_files):
             path.unlink()
             _remove_empty_parents(path, previous)
     # User files were copied into the new app before the switch: their originals go once the copy is identical.
+    # Bytecode of the old code goes with it.
     app = target / "app"
     for folder, _, names in os.walk(previous, followlinks=False):
         for name in names:
             path = Path(folder) / name
             copy = app / path.relative_to(previous)
-            if (buildinfo.is_regular_file(path) and buildinfo.is_regular_file(copy)
+            if buildinfo.is_bytecode(path.relative_to(previous).as_posix()) and buildinfo.is_regular_file(path):
+                path.unlink()
+                _remove_empty_parents(path, previous)
+            elif (buildinfo.is_regular_file(path) and buildinfo.is_regular_file(copy)
                     and not any(buildinfo.is_redirected_path(item) for item in copy.parents if app in item.parents)
                     and buildinfo.file_hash(copy) == buildinfo.file_hash(path)):
                 path.unlink()
@@ -282,9 +286,10 @@ def publish_installation(source, target, data, *, copy_only=False, keep_stale=Fa
         record = json.loads(journal.read_text(encoding="utf-8"))
     expected = buildinfo.application_file_hashes(source)
     if (record.get("schema") != 1 or record.get("action") != "switch-app"
-            or Path(record["target_dir"]) != target or Path(record["data_dir"]) != data
-            or record.get("application_sha256") != buildinfo.payload_hash(expected)):
-        raise ValueError("Запись операции не соответствует путям или составу поставки.")
+            or Path(record["target_dir"]) != target or Path(record["data_dir"]) != data):
+        raise ValueError("Запись операции не соответствует путям установки.")
+    if record.get("application_sha256") != buildinfo.payload_hash(expected):
+        raise buildinfo.DeliveryChanged("Поставка отличается от той, с которой начата прерванная установка.")
     buildinfo.resume_application_switch(target, record, expected)
     if "root_files" not in record:
         record["root_files"] = wanted_root
@@ -358,6 +363,8 @@ def describe_update(target, old, installed, new):
                 raise ValueError(f"В папке приложения обнаружена ссылка: {parent / child}")
         for child in names:
             relative = (parent / child).relative_to(app).as_posix()
+            if buildinfo.is_bytecode(relative):
+                continue
             previous = registered.get(relative.casefold())
             if previous is None and relative.casefold() in replacement:
                 raise ValueError(f"Файл пользователя совпадает с файлом новой поставки: {relative}")
@@ -417,6 +424,8 @@ if __name__ == "__main__":
                 parser.error("--source is required for installation")
             summary = publish_installation(args.source, args.target, args.data_dir,
                                            copy_only=args.copy_only, keep_stale=args.keep_stale)
+    except buildinfo.DeliveryChanged as exc:
+        parser.exit(buildinfo.EXIT_DELIVERY_CHANGED, f"Установка не завершена: {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, storage.StorageError) as exc:
         parser.exit(1, f"Установка не завершена: {exc}\n")
     if not args.uninstall_report:

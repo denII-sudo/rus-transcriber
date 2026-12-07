@@ -215,6 +215,7 @@ Check "build: an existing runtime.new is refused and not touched" ((Throws { Bui
 function New-FakeVenv([string]$Dir, [string]$PyHome, [string]$Ver, [bool]$WithPython = $true) {
     New-Item -ItemType Directory (Join-Path $Dir "Scripts") -Force | Out-Null
     if ($WithPython) { Set-Content (Join-Path $Dir "Scripts\python.exe") "x" }
+    New-Item -ItemType Directory (Join-Path $Dir "Lib\site-packages\pip") -Force | Out-Null
     Set-Content (Join-Path $Dir "pyvenv.cfg") ("home = $PyHome`r`ninclude-system-site-packages = false`r`nversion = $Ver`r`n") -Encoding UTF8
 }
 $runtime = Join-Path $base "prog\runtime"
@@ -230,6 +231,8 @@ $v4 = Join-Path $base "v4"; New-FakeVenv $v4 $runtime "3.13.17" $false
 Check "venv: no python.exe in it is foreign" ((Get-VenvState $v4 $runtime "3.13.17") -eq "foreign")
 $v5 = Join-Path $base "v5"; New-Item -ItemType Directory $v5 | Out-Null
 Check "venv: folder without pyvenv.cfg is foreign" ((Get-VenvState $v5 $runtime "3.13.17") -eq "foreign")
+$v6 = Join-Path $base "v6"; New-FakeVenv $v6 $runtime "3.13.17"; Remove-Item -LiteralPath (Join-Path $v6 "Lib") -Recurse
+Check "venv: interrupted before ensurepip (no pip) is foreign" ((Get-VenvState $v6 $runtime "3.13.17") -eq "foreign")
 
 # ---------- чистая установка и обновление (помощники, без запуска install.ps1) ----------
 $program = Join-Path $base "program"
@@ -337,20 +340,21 @@ Check "pair: interrupted new files are preserved" (
 
 # T349-7: остатки прерванного запуска той же операции убираются и строятся заново
 $left = Join-Path $base "interrupted"
-foreach ($case in @("clean-partial", "clean-ok", "update-partial")) {
+foreach ($case in @("clean-partial", "clean-nopip", "clean-ok", "update-partial")) {
     if (Test-Path -LiteralPath $left) { [IO.Directory]::Delete($left, $true) }
     $leftRuntime = Join-Path $left "runtime"
     $leftVenv = Join-Path $left ".venv"
     New-Item -ItemType Directory -Path (Join-Path $left "runtime.new\Lib"), (Join-Path $leftVenv "Scripts"), $leftRuntime | Out-Null
     [IO.File]::WriteAllText((Join-Path $left "runtime.new\Lib\part.py"), "partial")
     [IO.File]::WriteAllText((Join-Path $leftVenv "Scripts\python.exe"), "launcher")
-    if ($case -eq "clean-ok") {
+    if ($case -cin @("clean-ok", "clean-nopip")) {
         [IO.File]::WriteAllText((Join-Path $leftVenv "pyvenv.cfg"), "home = $leftRuntime`nversion = $($RealSpec.PythonVersion)`n")
     }
+    if ($case -eq "clean-ok") { New-Item -ItemType Directory (Join-Path $leftVenv "Lib\site-packages\pip") | Out-Null }
     Remove-InterruptedEnvironment $left ($case -ne "update-partial") $RealSpec
     Check "interrupted ${case}: runtime.new of the open operation is removed" (-not (Test-Path -LiteralPath (Join-Path $left "runtime.new")))
     Check "interrupted ${case}: .venv is removed only when half-built on a clean installation" (
-        (Test-Path -LiteralPath (Join-Path $leftVenv "Scripts\python.exe")) -eq ($case -ne "clean-partial"))
+        (Test-Path -LiteralPath (Join-Path $leftVenv "Scripts\python.exe")) -eq ($case -cnotin @("clean-partial", "clean-nopip")))
     Check "interrupted ${case}: runtime stays" (Test-Path -LiteralPath $leftRuntime)
 }
 

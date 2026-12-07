@@ -87,6 +87,10 @@ class VerifiedRemovalTests(unittest.TestCase):
         self.changed = self.target / "app" / "server.py"
         self.changed.write_text("# edited by the user\n", encoding="utf-8")
         (self.target / "runtime" / "Lib" / "user.txt").write_text("user", encoding="utf-8")
+        # What the server and the environment leave beside the inventory: bytecode and empty folders.
+        (self.target / "app" / "__pycache__").mkdir()
+        (self.target / "app" / "__pycache__" / "server.cpython-313.pyc").write_bytes(b"bytecode")
+        (self.target / ".venv" / "Include").mkdir()
 
     def data_hashes(self):
         return {path.relative_to(self.data).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -97,11 +101,13 @@ class VerifiedRemovalTests(unittest.TestCase):
 
     def uninstall(self, script=None, *extra):
         script = script or INSTALL_ROOT / "install.ps1"
-        target = () if script.parent == self.target else ("-Target", str(self.target), "-DataDir", str(self.data))
+        target = "" if script.parent == self.target else f" -Target '{self.target}' -DataDir '{self.data}'"
         env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+        # UTF-8 output: the refusals are checked by their text, whatever the console code page.
+        command = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                   f"& '{script}' -Uninstall{target} -SkipClaudeConfig {' '.join(extra)}; exit $LASTEXITCODE")
         return subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Uninstall",
-             *target, "-SkipClaudeConfig", *extra],
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=300, env=env)
 
@@ -109,7 +115,7 @@ class VerifiedRemovalTests(unittest.TestCase):
         data, tree = self.data_hashes(), self.program_tree()
         result = self.uninstall()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("-Yes", result.stdout + result.stderr)
+        self.assertIn("Для подтверждённого удаления без терминала укажите -Yes.", result.stdout + result.stderr)
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(self.target)])
         try:
             result = self.uninstall(None, "-Yes")
@@ -117,9 +123,11 @@ class VerifiedRemovalTests(unittest.TestCase):
             sleeper.kill()
             sleeper.wait()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Закройте программу перед удалением.", result.stdout + result.stderr)
         (self.target / ".git").mkdir()
         result = self.uninstall(None, "-Yes")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Цель находится в рабочей копии Git.", result.stdout + result.stderr)
         (self.target / ".git").rmdir()
         self.assertEqual((self.program_tree(), self.data_hashes()), (tree, data))
 
@@ -133,6 +141,7 @@ class VerifiedRemovalTests(unittest.TestCase):
         self.assertTrue((self.target / buildinfo.INSTALL_OPERATION).is_file())
         result = self.uninstall(self.target / "install.ps1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("удалено файлов:", result.stdout)
 
         self.assertEqual(self.data_hashes(), data)
         self.assertEqual(self.recording.read_bytes(), b"synthetic audio")
@@ -143,8 +152,10 @@ class VerifiedRemovalTests(unittest.TestCase):
                      "install.ps1", "app/buildinfo.py", "runtime/python.exe", ".venv/Lib/site-packages/mod.py",
                      "cache/pip/wheel.bin"):
             self.assertNotIn(gone, left)
-        self.assertEqual(sorted(left), ["app/notes.txt", "app/server.py", "runtime/Lib/user.txt",
-                                        "runtime/runtime-info.json"])
+        self.assertEqual(sorted(left), ["app/notes.txt", "app/server.py", "runtime/Lib/user.txt"])
+        # Bytecode, the installer's runtime-info.json and emptied folders go; folders with kept files stay.
+        self.assertEqual(sorted(path.relative_to(self.target).as_posix() for path in self.target.rglob("*")),
+                         ["app", "app/notes.txt", "app/server.py", "runtime", "runtime/Lib", "runtime/Lib/user.txt"])
 
 
 if __name__ == "__main__":

@@ -19,8 +19,8 @@
   Обновление уже стоящей программы — тот же запуск из папки новой версии. Перед изменениями
   установщик показывает версии и коммит источника, проверяет, что программа не занята, и
   переключает проверенную app и запускает самопроверку.
-      -KeepSavedToken        не спрашивать токен Hugging Face: оставить сохранённый в настройках
-                             (без терминала вопрос не задаётся и так)
+      -Token hf_...          записать токен Hugging Face в настройки (прежний заменяется; не проверяется)
+      -KeepSavedToken        оставить токен, сохранённый в настройках (так и без -Token)
       -AllowRunningServer    не разрешает переключать поставку при работающем сервере.
       -KeepStaleFiles        оставить файлы прежней поставки, отсутствующие в новой.
       -ExtraFiles Show|Keep  вывести или не выводить список сохраняемых файлов.
@@ -40,6 +40,7 @@
       сначала проверяет, что программа не работает, и показывает, что будет удалено;
       затем спрашивает подтверждение. Папка данных и похожие на пользовательские файлы сохраняются.
       Без вопросов (для ИИ-агента): -Yes. Папка данных и резервные копии сохраняются.
+      Запись rus-transcriber снимается из настроек Claude вместе с токеном (резерв — без токена).
 
 При обновлении установщик не меняет папку данных, базу записей и сохранённый токен. Установщик готовит пустую базу новой установки. rt.py db-init проверяет существующую базу.
 #>
@@ -164,8 +165,26 @@ function Get-OnnxPlan($versions, [string]$wanted) {
     $reinstall = ($remove.Count -gt 0) -or ($versions["onnxruntime-openvino"] -ne $wanted)
     return @{ remove = $remove; reinstall = $reinstall }
 }
-# Как поступить с токеном Hugging Face: given (передан -Token), saved (оставить сохранённый),
-# none (пропустить), ask (спросить человека).
+# Замок операции установки и удаления. DeleteOnClose снимает его при любом завершении процесса; после отключения
+# питания файл остаётся, но открытым его никто не держит, и он берётся снова. Не открывается — идёт другая операция.
+function Open-InstallLock([string]$Dir) {
+    $path = Join-Path $Dir ".install.lock"
+    if ([IO.File]::Exists($path) -and ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Замок $path — ссылка (junction/symlink). Установщик через неё не пишет."
+    }
+    try {
+        return [IO.FileStream]::new($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write,
+            [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    } catch [IO.IOException] { throw "Другая операция установки использует папку $Dir." }
+}
+# Код 3 у buildinfo.py и install_layout.py: прерванную установку продолжает только поставка, с которой она начата.
+function Fail-ChangedDelivery {
+    $commit = [string]$layoutRecord.source_commit
+    $back = if ($commit) { "на коммит $commit (git checkout $commit)" } else { "к прежнему состоянию" }
+    Fail ("Поставка в $Source изменилась после начала прерванной установки (например, после git pull). " +
+          "Верните её $back и запустите установку снова: начатую операцию продолжает только та же поставка. " +
+          "Запись операции сохранена в папке программы.")
+}
 function Show-FileList([string[]]$names, [switch]$All) {
     $shown = @($names)
     if (-not $All) { $shown = @($names | Select-Object -First 20) }
@@ -461,7 +480,33 @@ function Write-InstallOperation([string]$path, $record, [switch]$Replace) {
     } finally { if ($Replace) { [IO.File]::Delete($dest) } }
 }
 
+# Опустевшие папки снизу вверх, без захода в ссылки; в app — и байт-код Python (__pycache__): сервер работает без -B.
+function Remove-EmptyInstallFolders([string]$Dir, [bool]$Bytecode) {
+    if (-not [IO.Directory]::Exists($Dir) -or ([IO.File]::GetAttributes($Dir) -band [IO.FileAttributes]::ReparsePoint)) { return }
+    foreach ($child in [IO.Directory]::GetDirectories($Dir)) { Remove-EmptyInstallFolders $child $Bytecode }
+    if ($Bytecode -and [IO.Path]::GetFileName($Dir) -ceq "__pycache__") {
+        foreach ($file in [IO.Directory]::GetFiles($Dir)) {
+            if ($file -match '\.py[co]$' -and -not ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint)) {
+                [IO.File]::Delete($file)
+            }
+        }
+    }
+    try { [IO.Directory]::Delete($Dir, $false) } catch [IO.IOException] { } catch [UnauthorizedAccessException] { }
+}
+
 function Complete-VerifiedRemoval($record) {
+    # Паспорт частного Python пишет install.ps1 после сборки, в перечень среды он не входит: убирается по подписи.
+    $runtimeInfo = Join-Path $Target "runtime\runtime-info.json"
+    try {
+        Assert-NoInstallLinks $runtimeInfo
+        if ((Test-Path -LiteralPath $runtimeInfo -PathType Leaf) -and
+            (Get-Content -LiteralPath $runtimeInfo -Raw -Encoding UTF8 | ConvertFrom-Json).by -ceq "install.ps1") {
+            Remove-Item -LiteralPath $runtimeInfo -ErrorAction Stop
+        }
+    } catch { }
+    foreach ($folder in @("app", "runtime", ".venv", "cache")) {
+        Remove-EmptyInstallFolders (Join-Path $Target $folder) ($folder -ceq "app")
+    }
     Assert-NoInstallLinks $passportPath
     if (Test-Path -LiteralPath $passportPath -PathType Leaf) {
         if ((Get-InstallFileHash $passportPath) -cne $record.metadata."build-info.json") {
@@ -533,21 +578,26 @@ function Remove-VerifiedInstallation($record) {
             throw "Файл из перечня удаления отсутствует в проверенном составе: $name."
         }
     }
+    # Папка проверяется на ссылки один раз; опустевшие папки убирает Complete-VerifiedRemoval одним проходом.
+    $folders = @{}
+    $done = 0; $removed = 0
+    $total = @($records | Where-Object { $_.Name.Contains("/") }).Count
     foreach ($entry in $records) {
         if (-not $entry.Name.Contains("/")) { $metadata[$entry.Name] = $entry.Value; continue }
+        if ((++$done % 5000) -eq 0) { Write-Host "  обработано файлов: $done из $total" }
         $path = Join-Path $Target ($entry.Name.Replace("/", "\"))
-        try { Assert-NoInstallLinks $path } catch { continue }
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-        if ((Get-InstallFileHash $path) -cne $entry.Value) { continue }
-        Remove-Item -LiteralPath $path -ErrorAction Stop
-        $parent = Split-Path $path -Parent
-        while ($parent -ine $Target) {
-            Assert-NoInstallLinks $parent
-            if (@(Get-ChildItem -LiteralPath $parent -Force -ErrorAction Stop).Count) { break }
-            [IO.Directory]::Delete($parent, $false)
-            $parent = Split-Path $parent -Parent
+        $parent = [IO.Path]::GetDirectoryName($path)
+        if (-not $folders.ContainsKey($parent)) {
+            $folders[$parent] = $true
+            try { Assert-NoInstallLinks $parent } catch { $folders[$parent] = $false }
         }
+        if (-not $folders[$parent] -or -not [IO.File]::Exists($path) -or
+            ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        if ((Get-InstallFileHash $path) -cne $entry.Value) { continue }
+        [IO.File]::Delete($path)
+        $removed++
     }
+    Write-Host "  удалено файлов: $removed; изменённые и отсутствующие оставлены как есть: $($done - $removed)"
     $finalize = [pscustomobject]@{
         schema = 1; action = "uninstall"; phase = "finalize"
         target_dir = $Target; data_dir = $record.data_dir; metadata = [pscustomobject]$metadata
@@ -590,8 +640,7 @@ if ($Uninstall) {
             $item = Split-Path $item -Parent
         }
         if (@(Get-ProgramProcesses $Target).Count) { throw "Закройте программу перед удалением." }
-        $lock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
-            [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+        $lock = Open-InstallLock $Target
         if ($layoutRecord.action -eq "uninstall") {
             $removeRecord = $layoutRecord
         } else {
@@ -605,17 +654,28 @@ if ($Uninstall) {
                     throw "Служебный модуль удаления не совпадает с паспортом программы."
                 }
             }
+            Write-Host "Проверяю состав установки (хэши всех файлов, несколько минут)..."
             $reportText = & $runtime -B $tool --target $Target --data-dir $DataDir --uninstall-report
             if ($LASTEXITCODE -ne 0) { throw "Проверка состава установки не пройдена." }
             $report = $reportText | ConvertFrom-Json -ErrorAction Stop
             $names = @($report.files.PSObject.Properties.Name)
+            # Полный список — файлом: в установке десятки тысяч файлов среды, на экране — сводка по папкам.
+            $listPath = Join-Path ([IO.Path]::GetTempPath()) ("rus-transcriber-uninstall-{0:yyyyMMdd-HHmmss}.txt" -f (Get-Date))
+            [IO.File]::WriteAllLines($listPath, [string[]]$names, (New-Object Text.UTF8Encoding $false))
             Write-Host "Папка программы: $Target"
             Write-Host "Папка данных сохраняется: $DataDir"
-            Write-Host "Будут удалены перечисленные файлы поставки и среды:"
-            Show-FileList $names -All
+            Write-Host "Будут удалены файлы поставки и среды, совпадающие с паспортом установки ($($names.Count)):"
+            $groups = @{}
+            foreach ($n in $names) {
+                $group = if ($n.Contains("/")) { $n.Substring(0, $n.IndexOf("/")) } else { "(корень)" }
+                $groups[$group] = 1 + $groups[$group]
+            }
+            foreach ($group in @($groups.Keys | Sort-Object)) { Write-Host "    ${group}: $($groups[$group])" -ForegroundColor Yellow }
+            Write-Host "  Полный список: $listPath"
+            Write-Host "  Изменённые и чужие файлы, а также папка данных не удаляются."
             if (-not $Yes) {
                 if ($nonInteractive) { throw "Для подтверждённого удаления без терминала укажите -Yes." }
-                $answer = Read-Host "Удалить перечисленные файлы? [y/N]"
+                $answer = Read-Host "Удалить эти файлы? [y/N]"
                 if ($answer -notmatch '^(y|yes|д|да)$') { Write-Host "Удаление отменено."; exit 0 }
             }
             if (-not $SkipClaudeConfig) {
@@ -654,11 +714,12 @@ if ($layoutRecord -and $layoutRecord.action -eq "uninstall") {
 }
 if ($layoutRecord -and $layoutRecord.action -eq "prepare-app" -and
     ($layoutRecord.source_dir -ine $Source -or $layoutRecord.copy_only -ne [bool]$AcceptanceCopyOnly)) {
-    Fail "Продолжите из прежней проверенной поставки в том же режиме."
+    Fail "Прерванная установка начата из $($layoutRecord.source_dir); продолжите её оттуда же и в том же режиме."
 }
 if (-not $layoutRecord) {
     if ((Test-Path -LiteralPath $Target) -and (
-        -not (Test-Path -LiteralPath $Target -PathType Container) -or @(Get-ChildItem -LiteralPath $Target -Force -ErrorAction Stop).Count)) {
+        -not (Test-Path -LiteralPath $Target -PathType Container) -or
+        @(Get-ChildItem -LiteralPath $Target -Force -ErrorAction Stop | Where-Object { $_.Name -cne ".install.lock" }).Count)) {
         Fail "Целевая папка занята, а подтверждённой установки в ней нет: $Target. Укажите пустую папку через -Target."
     }
     if (-not $AcceptanceCopyOnly -and (Test-Path -LiteralPath $DataDir) -and (
@@ -740,8 +801,7 @@ if (-not $AcceptanceCopyOnly) {
     # убираются и строятся заново. Пара среды, отложенная при смене версий, возвращается до новой проверки.
     try {
         if ($layoutRecord.action -cin @("prepare-app", "switch-app")) {
-            $resumeLock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
-                [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            $resumeLock = Open-InstallLock $Target
             try {
                 if ($layoutRecord.reserved_runtime -and -not $layoutRecord.environment_ready -and
                     (Test-Path -LiteralPath $passportPath -PathType Leaf) -and
@@ -850,11 +910,7 @@ Step "3/11" "Папка программы, права доступа и час�
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
 $installLock = $null
 try {
-    $lockPath = Join-Path $Target ".install.lock"
-    try {
-        $installLock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
-            [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
-    } catch { Fail "Другая операция установки использует папку $Target." }
+    try { $installLock = Open-InstallLock $Target } catch { Fail $_.Exception.Message }
 if (-not (Test-Path -LiteralPath $operationPath)) {
     foreach ($leftover in @("app.new", "app.old", "runtime.new")) {
         if (Test-Path -LiteralPath (Join-Path $Target $leftover)) {
@@ -866,7 +922,7 @@ if (-not (Test-Path -LiteralPath $operationPath)) {
     $preparing = @{
         schema = 1; action = "prepare-app"; target_dir = $Target; data_dir = $DataDir
         source_dir = $Source; copy_only = [bool]$AcceptanceCopyOnly; previous_manifest_sha256 = $oldManifestSha
-        reserved_runtime = $reservedRuntime
+        reserved_runtime = $reservedRuntime; source_commit = $src.commit
     }
     try { Write-InstallOperation $operationPath $preparing }
     catch { Fail "Не удалось записать начало операции установки." }
@@ -914,6 +970,7 @@ if (-not $layoutRecord -or $layoutRecord.action -ne "switch-app") {
     $stageArgs = @("--source", $Source, "--target", $Target, "--stage-app")
     if ($layoutRecord.action -eq "prepare-app") { $stageArgs += "--resume" }
     $null = & $manifestPython -B $buildTool @stageArgs
+    if ($LASTEXITCODE -eq 3) { Fail-ChangedDelivery }
     if ($LASTEXITCODE -ne 0) { Fail "Не удалось подготовить копию app.new. Действующая копия не заменена." }
 }
 $publishTool = Join-Path $Source "install_layout.py"
@@ -921,6 +978,7 @@ $publishArgs = @("--source", $Source, "--target", $Target, "--data-dir", $DataDi
 if ($KeepStaleFiles) { $publishArgs += "--keep-stale" }
 if ($AcceptanceCopyOnly) {
     $buildSummary = & $manifestPython -B $publishTool @publishArgs --copy-only
+    if ($LASTEXITCODE -eq 3) { Fail-ChangedDelivery }
     if ($LASTEXITCODE -ne 0) { Fail "Не удалось опубликовать копию для приёмки." }
     Write-Host "  сборка: $buildSummary"
     exit 0
@@ -1013,6 +1071,7 @@ Step "8/11" "Публикация программы и базы записей"
 & $py -I -B -c "import mcp, openvino, onnxruntime, pymorphy3"
 if ($LASTEXITCODE -ne 0) { Fail "Не удалось загрузить компоненты программы. Новая копия не опубликована." }
 $buildSummary = & $manifestPython -B $publishTool @publishArgs
+if ($LASTEXITCODE -eq 3) { Fail-ChangedDelivery }
 if ($LASTEXITCODE -ne 0) { Fail "Публикация прервана. Состояние операции сохранено в папке программы." }
 $buildPublished = $true
 Write-Host "  сборка: $buildSummary"
