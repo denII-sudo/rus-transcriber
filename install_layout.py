@@ -286,9 +286,10 @@ def publish_installation(source, target, data, *, copy_only=False, keep_stale=Fa
         record = json.loads(journal.read_text(encoding="utf-8"))
     expected = buildinfo.application_file_hashes(source)
     if (record.get("schema") != 1 or record.get("action") != "switch-app"
-            or Path(record["target_dir"]) != target or Path(record["data_dir"]) != data
-            or record.get("application_sha256") != buildinfo.payload_hash(expected)):
-        raise ValueError("Запись операции не соответствует путям или составу поставки.")
+            or Path(record["target_dir"]) != target or Path(record["data_dir"]) != data):
+        raise ValueError("Запись операции не соответствует путям установки.")
+    if record.get("application_sha256") != buildinfo.payload_hash(expected):
+        raise buildinfo.DeliveryChanged("Поставка отличается от той, с которой начата прерванная установка.")
     buildinfo.resume_application_switch(target, record, expected)
     if "root_files" not in record:
         record["root_files"] = wanted_root
@@ -427,6 +428,8 @@ if __name__ == "__main__":
                 parser.error("--source is required for installation")
             summary = publish_installation(args.source, args.target, args.data_dir,
                                            copy_only=args.copy_only, keep_stale=args.keep_stale)
+    except buildinfo.DeliveryChanged as exc:
+        parser.exit(buildinfo.EXIT_DELIVERY_CHANGED, f"Установка не завершена: {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, storage.StorageError) as exc:
         parser.exit(1, f"Установка не завершена: {exc}\n")
     if not args.uninstall_report:

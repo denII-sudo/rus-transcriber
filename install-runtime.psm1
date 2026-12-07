@@ -272,7 +272,9 @@ function Get-VenvState([string]$VenvDir, [string]$RuntimeDir, [string]$PythonVer
     if ($pyHome -notmatch '^(?:[a-z]:\\|\\\\)') { return "foreign" }
     try { $a = [IO.Path]::GetFullPath($pyHome).TrimEnd("\") } catch { return "foreign" }
     $b = [IO.Path]::GetFullPath($RuntimeDir).TrimEnd("\")
-    if (($a -ieq $b) -and ($ver -eq $PythonVersion)) { return "ok" }
+    # pip ставит последним шаг создания (ensurepip): без него среда недостроена
+    if (($a -ieq $b) -and ($ver -eq $PythonVersion) -and
+        (Test-Path -LiteralPath (Join-Path $VenvDir "Lib\site-packages\pip") -PathType Container)) { return "ok" }
     return "foreign"
 }
 function Assert-NoInstallLinks([string]$Path) {

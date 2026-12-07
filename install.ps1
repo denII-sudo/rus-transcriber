@@ -165,6 +165,26 @@ function Get-OnnxPlan($versions, [string]$wanted) {
     $reinstall = ($remove.Count -gt 0) -or ($versions["onnxruntime-openvino"] -ne $wanted)
     return @{ remove = $remove; reinstall = $reinstall }
 }
+# Замок операции установки и удаления. DeleteOnClose снимает его при любом завершении процесса; после отключения
+# питания файл остаётся, но открытым его никто не держит, и он берётся снова. Не открывается — идёт другая операция.
+function Open-InstallLock([string]$Dir) {
+    $path = Join-Path $Dir ".install.lock"
+    if ([IO.File]::Exists($path) -and ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Замок $path — ссылка (junction/symlink). Установщик через неё не пишет."
+    }
+    try {
+        return [IO.FileStream]::new($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write,
+            [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    } catch [IO.IOException] { throw "Другая операция установки использует папку $Dir." }
+}
+# Код 3 у buildinfo.py и install_layout.py: прерванную установку продолжает только поставка, с которой она начата.
+function Fail-ChangedDelivery {
+    $commit = [string]$layoutRecord.source_commit
+    $back = if ($commit) { "на коммит $commit (git checkout $commit)" } else { "к прежнему состоянию" }
+    Fail ("Поставка в $Source изменилась после начала прерванной установки (например, после git pull). " +
+          "Верните её $back и запустите установку снова: начатую операцию продолжает только та же поставка. " +
+          "Запись операции сохранена в папке программы.")
+}
 function Show-FileList([string[]]$names, [switch]$All) {
     $shown = @($names)
     if (-not $All) { $shown = @($names | Select-Object -First 20) }
@@ -620,8 +640,7 @@ if ($Uninstall) {
             $item = Split-Path $item -Parent
         }
         if (@(Get-ProgramProcesses $Target).Count) { throw "Закройте программу перед удалением." }
-        $lock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
-            [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+        $lock = Open-InstallLock $Target
         if ($layoutRecord.action -eq "uninstall") {
             $removeRecord = $layoutRecord
         } else {
@@ -695,11 +714,12 @@ if ($layoutRecord -and $layoutRecord.action -eq "uninstall") {
 }
 if ($layoutRecord -and $layoutRecord.action -eq "prepare-app" -and
     ($layoutRecord.source_dir -ine $Source -or $layoutRecord.copy_only -ne [bool]$AcceptanceCopyOnly)) {
-    Fail "Продолжите из прежней проверенной поставки в том же режиме."
+    Fail "Прерванная установка начата из $($layoutRecord.source_dir); продолжите её оттуда же и в том же режиме."
 }
 if (-not $layoutRecord) {
     if ((Test-Path -LiteralPath $Target) -and (
-        -not (Test-Path -LiteralPath $Target -PathType Container) -or @(Get-ChildItem -LiteralPath $Target -Force -ErrorAction Stop).Count)) {
+        -not (Test-Path -LiteralPath $Target -PathType Container) -or
+        @(Get-ChildItem -LiteralPath $Target -Force -ErrorAction Stop | Where-Object { $_.Name -cne ".install.lock" }).Count)) {
         Fail "Целевая папка занята, а подтверждённой установки в ней нет: $Target. Укажите пустую папку через -Target."
     }
     if (-not $AcceptanceCopyOnly -and (Test-Path -LiteralPath $DataDir) -and (
@@ -781,8 +801,7 @@ if (-not $AcceptanceCopyOnly) {
     # убираются и строятся заново. Пара среды, отложенная при смене версий, возвращается до новой проверки.
     try {
         if ($layoutRecord.action -cin @("prepare-app", "switch-app")) {
-            $resumeLock = [IO.FileStream]::new((Join-Path $Target ".install.lock"), [IO.FileMode]::CreateNew,
-                [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            $resumeLock = Open-InstallLock $Target
             try {
                 if ($layoutRecord.reserved_runtime -and -not $layoutRecord.environment_ready -and
                     (Test-Path -LiteralPath $passportPath -PathType Leaf) -and
@@ -891,11 +910,7 @@ Step "3/11" "Папка программы, права доступа и час�
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
 $installLock = $null
 try {
-    $lockPath = Join-Path $Target ".install.lock"
-    try {
-        $installLock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
-            [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
-    } catch { Fail "Другая операция установки использует папку $Target." }
+    try { $installLock = Open-InstallLock $Target } catch { Fail $_.Exception.Message }
 if (-not (Test-Path -LiteralPath $operationPath)) {
     foreach ($leftover in @("app.new", "app.old", "runtime.new")) {
         if (Test-Path -LiteralPath (Join-Path $Target $leftover)) {
@@ -907,7 +922,7 @@ if (-not (Test-Path -LiteralPath $operationPath)) {
     $preparing = @{
         schema = 1; action = "prepare-app"; target_dir = $Target; data_dir = $DataDir
         source_dir = $Source; copy_only = [bool]$AcceptanceCopyOnly; previous_manifest_sha256 = $oldManifestSha
-        reserved_runtime = $reservedRuntime
+        reserved_runtime = $reservedRuntime; source_commit = $src.commit
     }
     try { Write-InstallOperation $operationPath $preparing }
     catch { Fail "Не удалось записать начало операции установки." }
@@ -955,6 +970,7 @@ if (-not $layoutRecord -or $layoutRecord.action -ne "switch-app") {
     $stageArgs = @("--source", $Source, "--target", $Target, "--stage-app")
     if ($layoutRecord.action -eq "prepare-app") { $stageArgs += "--resume" }
     $null = & $manifestPython -B $buildTool @stageArgs
+    if ($LASTEXITCODE -eq 3) { Fail-ChangedDelivery }
     if ($LASTEXITCODE -ne 0) { Fail "Не удалось подготовить копию app.new. Действующая копия не заменена." }
 }
 $publishTool = Join-Path $Source "install_layout.py"
@@ -962,6 +978,7 @@ $publishArgs = @("--source", $Source, "--target", $Target, "--data-dir", $DataDi
 if ($KeepStaleFiles) { $publishArgs += "--keep-stale" }
 if ($AcceptanceCopyOnly) {
     $buildSummary = & $manifestPython -B $publishTool @publishArgs --copy-only
+    if ($LASTEXITCODE -eq 3) { Fail-ChangedDelivery }
     if ($LASTEXITCODE -ne 0) { Fail "Не удалось опубликовать копию для приёмки." }
     Write-Host "  сборка: $buildSummary"
     exit 0
@@ -1054,6 +1071,7 @@ Step "8/11" "Публикация программы и базы записей"
 & $py -I -B -c "import mcp, openvino, onnxruntime, pymorphy3"
 if ($LASTEXITCODE -ne 0) { Fail "Не удалось загрузить компоненты программы. Новая копия не опубликована." }
 $buildSummary = & $manifestPython -B $publishTool @publishArgs
+if ($LASTEXITCODE -eq 3) { Fail-ChangedDelivery }
 if ($LASTEXITCODE -ne 0) { Fail "Публикация прервана. Состояние операции сохранено в папке программы." }
 $buildPublished = $true
 Write-Host "  сборка: $buildSummary"
