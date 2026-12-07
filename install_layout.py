@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 from tempfile import NamedTemporaryFile
@@ -13,6 +14,7 @@ from install_database import check_empty, create_store, ordinary_data_path, veri
 import storage
 
 ENVIRONMENT_INVENTORY = "environment-files.json"
+RESERVED_ENVIRONMENT = re.compile(r"environment\.previous-[0-9a-f]{32}")
 
 
 def publish_root_files(source, target, old_files):
@@ -144,6 +146,67 @@ def _environment_files(target, manifest):
     return files
 
 
+def _remove_empty_parents(path, stop):
+    parent = path.parent
+    while parent != stop:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def retire_reserved_environments(target, keep=None):
+    """Remove environment pairs reserved by earlier runtime changes, except keep (the one just reserved).
+
+    One previous pair is kept until the next successful update (install-layout plan). Only files of the
+    reserve's own inventory with a matching hash, the installer's runtime-info.json and emptied folders are
+    removed; anything else stays and is reported."""
+    kept = []
+    for folder in sorted(target.iterdir()):
+        if not RESERVED_ENVIRONMENT.fullmatch(folder.name) or folder.name == keep:
+            continue
+        try:
+            if buildinfo.is_redirected_path(folder) or not folder.is_dir():
+                raise ValueError("not an ordinary folder")
+            inventory = folder / ENVIRONMENT_INVENTORY
+            files = {}
+            if buildinfo.is_regular_file(inventory):
+                data = json.loads(inventory.read_text(encoding="utf-8"))
+                files = data.get("files") if data.get("schema") == 1 and isinstance(data.get("files"), dict) else {}
+            for name, digest in files.items():
+                pieces = name.split("/") if isinstance(name, str) else []
+                if (len(pieces) < 2 or pieces[0] not in ("runtime", ".venv") or ":" in name or "\\" in name
+                        or any(part in ("", ".", "..") for part in pieces)):
+                    continue
+                path = folder.joinpath(*pieces)
+                if (any(buildinfo.is_redirected_path(item) for item in (path, *path.parents) if folder in item.parents)
+                        or not buildinfo.is_regular_file(path) or buildinfo.file_hash(path) != digest):
+                    continue
+                path.unlink()
+                _remove_empty_parents(path, folder)
+            info = folder / "runtime" / "runtime-info.json"
+            if buildinfo.is_regular_file(info) and not buildinfo.is_redirected_path(info.parent):
+                try:
+                    if json.loads(info.read_text(encoding="utf-8")).get("by") == "install.ps1":
+                        info.unlink()
+                        _remove_empty_parents(info, folder)
+                except ValueError:
+                    pass
+            if files and not any(path.is_file() for path in folder.rglob("*") if path != inventory):
+                inventory.unlink()
+            for item in sorted(folder.rglob("*"), key=lambda path: len(path.parts), reverse=True):
+                if item.is_dir() and not buildinfo.is_redirected_path(item):
+                    try:
+                        item.rmdir()
+                    except OSError:
+                        pass
+            folder.rmdir()
+        except (OSError, ValueError):
+            kept.append(str(folder))
+    return kept
+
+
 def publish_installation(source, target, data, *, copy_only=False, keep_stale=False):
     source, target = buildinfo.checked_installation_paths(source, target)
     data = ordinary_data_path(buildinfo.checked_data_binding(target, data))
@@ -207,6 +270,10 @@ def publish_installation(source, target, data, *, copy_only=False, keep_stale=Fa
     if confirmed_old:
         retire_previous_application(target, confirmed_old)
     journal.unlink()
+    if not copy_only:
+        kept = retire_reserved_environments(target, keep=record.get("reserved_runtime"))
+        if kept:
+            summary["kept_previous_environments"] = kept
     return summary
 
 

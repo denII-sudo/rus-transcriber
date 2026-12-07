@@ -106,6 +106,42 @@ Remove-VerifiedInstallation $record
         self.assertFalse((self.target / ".venv").exists())
         self.assertFalse((self.target / "runtime/base.bin").exists())
 
+    def reserve(self, name, *, extra=None):
+        folder = self.target / name
+        files = {}
+        for relative, text in ((".venv/Lib/site-packages/mod.py", "pkg"), ("runtime/python.exe", "py")):
+            path = folder.joinpath(*relative.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            files[relative] = buildinfo.file_hash(path)
+        (folder / "runtime/runtime-info.json").write_text(json.dumps({"by": "install.ps1"}), encoding="utf-8")
+        (folder / install_layout.ENVIRONMENT_INVENTORY).write_text(
+            json.dumps({"schema": 1, "files": files}), encoding="utf-8")
+        if extra:
+            (folder / extra).parent.mkdir(parents=True, exist_ok=True)
+            (folder / extra).write_text("user", encoding="utf-8")
+        return folder
+
+    def test_next_successful_update_retires_older_environment_reserves_by_inventory(self):
+        self.install()
+        old = self.reserve("environment.previous-" + "a" * 32)
+        changed = self.reserve("environment.previous-" + "b" * 32, extra=".venv/notes.txt")
+        current = self.reserve("environment.previous-" + "c" * 32)
+        foreign = self.target / "environment.previous-other"
+        foreign.mkdir()
+        self.assertEqual(install_layout.retire_reserved_environments(self.target, keep=current.name),
+                         [str(changed)])
+        self.assertFalse(old.exists())
+        # the unknown file and the inventory that explains the reserve stay
+        self.assertEqual(sorted(p.relative_to(changed).as_posix() for p in changed.rglob("*") if p.is_file()),
+                         [".venv/notes.txt", install_layout.ENVIRONMENT_INVENTORY])
+        self.assertTrue((current / "runtime/python.exe").is_file())
+        self.assertTrue(foreign.is_dir())
+        (self.source / "server.py").write_text('VERSION = "2099.1.1.2"\n', encoding="utf-8")
+        summary = self.install()
+        self.assertEqual(summary["kept_previous_environments"], [str(changed)])
+        self.assertFalse(current.exists())
+
     def test_update_preserves_existing_database_and_refuses_a_different_data_dir(self):
         self.install()
         db = self.data / "state.sqlite3"
