@@ -1545,6 +1545,10 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
                 not_written = [dict(row) for row in store.db.execute(
                     "SELECT recording_id, document_revision, error_code FROM document_outbox "
                     "WHERE state = 'pending' ORDER BY recording_id, document_revision")]
+                # T356-10: аудио не копируется — назвать, у скольких записей его нет по новым путям
+                audio = [row[0] for row in store.db.execute(
+                    "SELECT location FROM recordings WHERE audio_root_id IS NOT NULL")]
+                audio_missing = sum(not os.path.isfile(location) for location in audio)
                 # копия ещё открыта на запись (store): живое чтение видит записанное в её -wal (БД-2)
                 validation = storage.validate_copy(staged, allow_damaged_copies=True, live=True)
             except (OSError, storage.StorageError, ValueError) as ex:
@@ -1590,10 +1594,15 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
         warning.append(f"временное имя «{staged}» не убралось. Это не копия, а второе имя той же восстановленной "
                        "базы: не открывайте его ничем, пока работает программа, — иначе база испортится. Удалите "
                        "его после закрытия программы")
+    if audio_missing:
+        warning.insert(0, f"Аудио не найдено по новым путям у {audio_missing} из {len(audio)} записей. Программа "
+                       "аудио не копирует: положите файлы в восстановленные места аудио под прежними именами, иначе "
+                       "прослушивание и карточки этих записей не найдут звук.")
     warning = _not_written_warning(not_written) + _damaged_copies_warning(validation.get("damaged_copies")) + warning
     return {"destination": str(destination), "installation_id": installation_id,
             "previous_saved_as": previous_saved_as, "validation": validation,
-            "materialized": materialized, "not_written": not_written, **({"warning": warning} if warning else {})}
+            "materialized": materialized, "not_written": not_written, "audio_missing": audio_missing,
+            **({"warning": warning} if warning else {})}
 
 
 def find_recording_results(source_path):

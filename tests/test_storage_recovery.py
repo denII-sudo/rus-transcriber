@@ -497,6 +497,48 @@ finally:
             self.assertEqual(result.read_bytes(), restored.get_document(self.rid, 1)["md"])
             self.assertEqual(autobackup.content_digest(restored.db), content)
 
+    def test_wizard_defaults_warn_that_audio_is_not_copied(self):
+        # T356-10: по Enter мастер создаёт пустое место аудио; он предупреждает об этом и в итоге называет,
+        # у скольких записей аудио по новым путям нет. Аудио мастер не копирует.
+        import recordings
+        import rt
+        from types import SimpleNamespace
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        backup = self.base / "portable.sqlite3"
+        self.store.backup(backup)
+        prompts = []
+
+        def answer(prompt):
+            prompts.append(prompt)
+            if "[да/нет]" in prompt:
+                return "да"
+            return "1" if "номер" in prompt else ""      # Enter — путь по умолчанию «…-restored»
+
+        args = SimpleNamespace(backup=str(backup), dest=str(self.base / "restored.sqlite3"), root=[])
+        errors, shown = io.StringIO(), []
+        with mock.patch.object(rt, "ask", side_effect=answer), mock.patch.object(rt, "log"),                 mock.patch.object(rt, "human_ok", side_effect=lambda lines, *_: shown.extend(lines) or True),                 mock.patch.object(rt, "out") as out, contextlib.redirect_stderr(errors):
+            self.assertEqual(rt.cmd_db_restore(args), 0)
+        restored_place = Path(str(place_path) + "-restored")
+        self.assertEqual(list(restored_place.glob("*.wav")), [])
+        self.assertTrue(any("места аудио" in prompt for prompt in prompts))
+        said = errors.getvalue()
+        self.assertIn(f"Папка «{restored_place}» для места аудио будет пустой", said)
+        self.assertIn(rt.AUDIO_NOT_COPIED, shown)
+        self.assertEqual(out.call_args.args[0]["audio_missing"], 1)
+        self.assertIn("Аудио не найдено по новым путям у 1 из 1 записей", said)
+        self.assertTrue(source.exists())
+
     def test_backup_restore_requires_new_roots_and_installation(self):
         self.create()
         documents.materialize_pending(self.store, self.root_id, self.root)

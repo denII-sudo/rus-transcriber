@@ -142,6 +142,10 @@ def ask(prompt):
         raise core.CoreError("ввод прерван; восстановление не выполнено")
 
 
+AUDIO_NOT_COPIED = ("Аудиофайлы мастер не копирует: положите их в новое место аудио под прежними именами, "
+                    "иначе прослушивание и карточки этих записей не найдут звук.")
+
+
 def cmd_db_restore(a):
     """Мастер: резерв → новые корни и установка → проверка → файлы → замена базы."""
     info = core.inspect_backup(a.backup)
@@ -157,15 +161,23 @@ def cmd_db_restore(a):
         if not root_id.strip() or not path.strip():
             raise core.CoreError("формат --root: ID_корня=ПУТЬ")
         mapping[root_id.strip()] = path.strip()
+    audio = {root["root_id"] for root in info["roots"] if root.get("kind") == "audio"}
+    if audio:
+        say(f"Мест аудио в резерве: {len(audio)}. Укажите папки, где лежат или будут лежать аудиофайлы. "
+            + AUDIO_NOT_COPIED)
     for root in info["roots"]:
         if root["root_id"] in mapping:
             continue
         default = root["path"] + "-restored"
-        answer = ask(f"Новый путь для корня «{root['path']}» (Enter — {default}): ")
+        what = "места аудио" if root["root_id"] in audio else "корня документов"
+        answer = ask(f"Новый путь для {what} «{root['path']}» (Enter — {default}): ")
         mapping[root["root_id"]] = answer or default
     for root_id, path in mapping.items():
         if not Path(path).is_dir():
-            if ask(f"Папка «{path}» не существует; создать для восстановленных документов? "
+            if root_id in audio:
+                say(f"Папка «{path}» для места аудио будет пустой. " + AUDIO_NOT_COPIED)
+            purpose = "места аудио" if root_id in audio else "восстановленных документов"
+            if ask(f"Папка «{path}» не существует; создать для {purpose}? "
                    f"[да/нет]: ").lower() in ("да", "д", "y", "yes"):
                 Path(path).mkdir(parents=True, exist_ok=True)
             else:
@@ -184,6 +196,7 @@ def cmd_db_restore(a):
     lines = [f"Резерв: {a.backup}", f"Восстановленная база: {destination}",
              f"Корни документов: " + "; ".join(f"{k} → {v}" for k, v in mapping.items()),
              "Документы будут сформированы в новых корнях из сохранённых байтов.",
+             *([AUDIO_NOT_COPIED] if audio else []),
              "Прежняя база (если есть) будет сохранена рядом, из резерва ничего не удаляется.",
              *info["warning"]]
 
