@@ -600,10 +600,11 @@ def conspect_for_document(document_path, name):
         store.close()
 
 
-def materialize_conspects(store, recording_id, *, conspect_id=None):
+def materialize_conspects(store, recording_id, *, conspect_id=None, retry_revision=None):
     """Записать очередь свёрток записи. Повреждённая копия останавливает только свою свёртку.
 
     conspect_id — чья это операция: отказ бросается лишь за неё, без него — за любую свёртку записи.
+    retry_revision — явный повтор для одной свёртки, включая проверку уже выгруженных файлов.
     """
     import conspect
     binding = document_binding(store, recording_id)
@@ -618,7 +619,18 @@ def materialize_conspects(store, recording_id, *, conspect_id=None):
             except Exception as ex:   # журнал есть, а восстановить по нему нельзя: правка файлов, битый или чужой журнал
                 text = str(ex) if isinstance(ex, ValueError) and _JOURNAL_PHRASE in str(ex) else _JOURNAL_STOPPED
                 raise JournalStop(text) from ex
-            completed, damaged = _materialize_conspects_locked(store, recording_id)
+            if retry_revision is not None:
+                saved = store.get_conspect(conspect_id)
+                if (saved["recording_id"], saved["root_id"], saved["revision"]) != (
+                    recording_id, binding["root_id"], retry_revision
+                ):
+                    raise storage.Conflict("Папка или ревизия свёртки изменилась. Повторите выгрузку.")
+            completed, damaged = _materialize_conspects_locked(
+                store, recording_id, conspect_id if retry_revision is not None else None)
+            if (retry_revision is not None and conspect_id not in damaged
+                    and conspect_unsynced(store, conspect_id, retry_revision, completed) is None):
+                documents.publish_conspect_copy(root, [
+                    (saved["json_relative"], saved["json"]), (saved["md_relative"], saved["md"])])
     for ident, exc in damaged.items():
         if conspect_id in (None, ident):
             raise exc
@@ -730,15 +742,15 @@ def refresh_conspects(store, recording_id, document_path):
     return report
 
 
-def _materialize_conspects_locked(store, recording_id):
+def _materialize_conspects_locked(store, recording_id, only_conspect_id=None):
     import conspect
     completed, damaged = [], {}
     rows = store.db.execute(
         "SELECT o.conspect_id, o.revision, o.root_id, o.expected_previous_hashes, "
         "r.path AS root_path, c.json_relative, c.md_relative "
         "FROM conspect_outbox o JOIN conspects c USING(conspect_id) "
-        "JOIN allowed_roots r USING(root_id) WHERE c.recording_id=? AND o.state='pending' "
-        "ORDER BY c.name, o.revision", (recording_id,)).fetchall()
+        "JOIN allowed_roots r USING(root_id) WHERE c.recording_id=? AND o.state='pending' AND (? IS NULL OR c.conspect_id=?) "
+        "ORDER BY c.name, o.revision", (recording_id, only_conspect_id, only_conspect_id)).fetchall()
     for row in rows:
         if row["conspect_id"] in damaged:
             continue    # следующая ревизия не обгоняет остановленную

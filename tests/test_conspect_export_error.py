@@ -9,6 +9,7 @@
 Синтетические записи; данные и установленная программа не затрагиваются.
 """
 import atexit
+import asyncio
 import json
 import os
 import shutil
@@ -25,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import db_record as DB  # noqa: E402
 import conspect  # noqa: E402
+import conspect_export  # noqa: E402
+import paths  # noqa: E402
 import core  # noqa: E402
 import documents  # noqa: E402
 import recordings  # noqa: E402
@@ -558,3 +561,101 @@ class McpToolsReturnText(ConspectExportErrorBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExplicitConspectExport(ConspectExportErrorBase):
+    def setUp(self):
+        super().setUp()
+        conspect.save_linked(self.jp, NAME, SECRET)
+        self.revision = self.saved()
+        self.conspect_id = self.revision["conspect_id"]
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.chosen = Path(self.directory.name).resolve()
+        data = tempfile.TemporaryDirectory()
+        self.addCleanup(data.cleanup)
+        data_dir = patch.object(paths, "DATA_DIR", Path(data.name).resolve())
+        data_dir.start()
+        self.addCleanup(data_dir.stop)
+        store, _ = recordings.open_for_document(self.jp)
+        try:
+            store.register_root(self.chosen)
+        finally:
+            store.close()
+
+    def check_bytes(self, result):
+        self.assertEqual(result["revision"], self.revision["revision"])
+        for kind in ("md", "json"):
+            self.assertEqual(Path(result[kind]).read_bytes(), self.revision[kind])
+
+    def test_explicit_folder_keeps_previous_conflict(self):
+        self.cm.write_text("Изменено вручную", encoding="utf-8")
+        with self.assertRaises(documents.NotSynced):
+            conspect.rerender(self.jp, NAME)
+        previous_file = self.cm.read_bytes()
+        previous_outbox = self.outbox()
+        current = self.saved()
+        self.assertEqual(previous_outbox[-1], (current["revision"], "conflict"))
+        plan = conspect_export.prepare(self.conspect_id, str(self.chosen))
+        self.assertEqual(list(self.chosen.iterdir()), [])
+        result = conspect_export.publish(plan)
+        self.assertEqual(self.cm.read_bytes(), previous_file)
+        self.assertEqual(self.outbox(), previous_outbox)
+        for kind in ("md", "json"):
+            self.assertEqual(Path(result[kind]).read_bytes(), current[kind])
+
+    def test_retry_after_second_file_failure_recovers_the_pair(self):
+        plan = conspect_export.prepare(self.conspect_id, str(self.chosen))
+        link = os.link
+
+        def fail_second(source, target):
+            if target.suffix == ".json":
+                raise PermissionError("сбой записи JSON")
+            link(source, target)
+
+        with patch.object(os, "link", side_effect=fail_second), self.assertRaisesRegex(storage.StorageError, "Свёртка в базе"):
+            conspect_export.publish(plan)
+        self.assertEqual([p.suffix for p in self.chosen.iterdir()], [".md"])
+        self.check_bytes(conspect_export.publish(plan))
+        self.check_bytes(conspect_export.publish(plan))
+        self.assertEqual(len(list(self.chosen.iterdir())), 2)
+        self.assertEqual(self.outbox(), [(1, "synced")])
+
+    def test_fallback_is_created_after_confirmation_only(self):
+        root = self.jp.parent
+        moved = root.with_name(root.name + "-moved")
+        root.rename(moved)
+        self.addCleanup(moved.rename, root)
+        with patch("confirm.require", side_effect=server.confirm.NotConfirmed("Отказано")):
+            reply = asyncio.run(server.export_saved_conspect(self.conspect_id))
+        self.assertIn("Отказано", reply)
+        self.assertFalse((paths.DATA_DIR / conspect_export.FALLBACK).exists())
+        with patch("confirm.require", return_value="dialog"):
+            reply = asyncio.run(server.export_saved_conspect(self.conspect_id))
+        result = json.loads(reply)
+        self.check_bytes(result)
+        self.assertEqual(Path(result["md"]).parent, paths.DATA_DIR / conspect_export.FALLBACK)
+
+    def test_standard_export_checks_existing_files_and_keeps_foreign_edit(self):
+        self.check_bytes(conspect_export.prepare(self.rid, name=NAME))
+        self.cm.write_text("Изменено вручную", encoding="utf-8")
+        with self.assertRaisesRegex(storage.Conflict, "занят или изменён"):
+            conspect_export.prepare(self.conspect_id)
+        self.assertEqual(self.cm.read_text(encoding="utf-8"), "Изменено вручную")
+        self.assertFalse((paths.DATA_DIR / conspect_export.FALLBACK).exists())
+
+    def test_destination_conflict_does_not_publish_the_other_file(self):
+        plan = conspect_export.prepare(self.conspect_id, str(self.chosen))
+        other = self.chosen / f"conspect-{self.conspect_id}-r1.conspect.json"
+        other.write_bytes(b"foreign")
+        with self.assertRaisesRegex(storage.Conflict, "занят или изменён"):
+            conspect_export.publish(plan)
+        self.assertEqual(list(self.chosen.iterdir()), [other])
+        self.assertEqual(other.read_bytes(), b"foreign")
+
+    def test_unregistered_and_git_folders_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "зарегистрированного корня"):
+            conspect_export.prepare(self.conspect_id, str(self.chosen.parent))
+        (self.chosen / ".git").mkdir()
+        with self.assertRaisesRegex(ValueError, "рабочей копии"):
+            conspect_export.prepare(self.conspect_id, str(self.chosen))

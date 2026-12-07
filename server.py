@@ -830,6 +830,24 @@ def conspect_render(job_id: str, name: str = "конспект", include_markdow
 
 
 @mcp.tool()
+async def export_saved_conspect(ident: str, destination: str = "", revision: int | None = None,
+                                 name: str | None = None) -> str:
+    """Выгрузить сохранённую свёртку. ident — ID свёртки, а при указанном name — ID записи.
+    Пустое destination — штатная папка рядом с аудио.
+    Другая папка должна находиться внутри зарегистрированного корня документов. Для неё и для запасной
+    подпапки данных требуется отдельное подтверждение человека. Отказ без новой просьбы не повторять."""
+    import conspect_export
+    try:
+        plan = await asyncio.to_thread(conspect_export.prepare, ident, destination, revision=revision, name=name)
+        if plan.get("state") == "synced":
+            return json.dumps(plan, ensure_ascii=False, indent=1)
+    except (OSError, ValueError, KeyError, storage.StorageError) as exc:
+        return f"Ошибка: {core.say_error(exc)}"
+    return await _gated("Выгрузка свёртки", plan, lambda: conspect_export.confirmation_lines(plan),
+                        lambda: conspect_export.publish(plan), require_human=True)
+
+
+@mcp.tool()
 async def conspect_mark_reviewed(job_id: str, name: str = "конспект") -> str:
     """Подтвердить проверку смысла конспекта человеком на текущей ревизии источника.
 

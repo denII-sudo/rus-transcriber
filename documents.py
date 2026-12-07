@@ -232,6 +232,22 @@ def _write_atomic(target, data, *, immutable=False, conflict_kind=None):
             temp.unlink()
 
 
+def publish_conspect_copy(root, files):
+    """Опубликовать байты сохранённой пары. При повторе дописать отсутствующий файл."""
+    root = checked_root(root)
+    for name, body in files:
+        target, exists = _read_only_target(root, name)
+        if exists and _file_hash(target) != _digest(body):
+            raise storage.Conflict(f"Файл «{name}» уже занят или изменён. Выберите другую папку.")
+    for name, body in files:
+        target, exists = _read_only_target(checked_root(root), name)
+        if not exists or _file_hash(target) != _digest(body):
+            try:
+                _write_atomic(target, body, immutable=True)
+            except _FileConflict as exc:
+                raise storage.Conflict(f"Файл «{name}» уже занят или изменён. Выберите другую папку.") from exc
+
+
 def _record_conflict(store, root_id, rid, revision, exc):
     root = store.db.execute("SELECT path FROM allowed_roots WHERE root_id=?", (root_id,)).fetchone()["path"]
     relative = Path(os.path.relpath(exc.path, root)).as_posix()
