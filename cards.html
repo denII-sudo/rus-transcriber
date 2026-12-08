@@ -1431,14 +1431,19 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     $("title").textContent = "Разбор: " + recordName();
     const sub = $("sub");
     sub.textContent = [man.recorded_at && man.recorded_at.split("-").reverse().join("."), durationText(man.duration), partLabel(),
-                       `${man.items.length} мест`, man.install_label].filter(Boolean).join(" · ");
+                       placesText(man.items.length), man.install_label].filter(Boolean).join(" · ");
     sub.title = `Версия пакета ${man.version}` + (man.pack_rev ? ` · карточки обновлялись: ${man.pack_rev}` : "") +
       (LOCAL ? " · на этом компьютере" : " · облако");
   }
   // Различимость страниц (08.12, ops research/2026-12-08-pages-distinct, вариант «В», PD‑1…PD‑5): несколько открытых страниц
   // различаются заголовком вкладки, строкой под заголовком, цветом-меткой и полосой после прокрутки. Цвет — из ключа пакета
-  // (page_key: хэш папки пакета, без путей); старый пакет без ключа — по имени записи. Палитра вдали от цветов состояний.
-  const PAGE_COLORS = ["#0b7285", "#1971c2", "#4c6ef5", "#6741d9", "#ae3ec9", "#d6336c", "#495a7a", "#1b2a6b"];
+  // (page_key: хэш папки пакета, без путей); старый пакет без ключа — по имени записи. AL367-1: шесть цветов, попарно далёких
+  // по тону (не меньше 40°), — две страницы различимы с одного взгляда; от цветов состояний тон отстоит не меньше чем на 15°.
+  const PAGE_COLORS = ["#8a7400", "#4a8c0f", "#0c8599", "#4c4cd6", "#9c36b5", "#d6336c"];
+  function placesText(n) {                    // AL367-2: «1 место», «3 места», «5 мест», «21 место»
+    const t = n % 100 >= 11 && n % 100 <= 14 ? "мест" : ["мест", "место", "места", "места", "места"][n % 10] || "мест";
+    return `${n} ${t}`;
+  }
   function recordName() { return (man.audio || "").replace(/\.[^.]+$/, "") || "запись"; }
   function partLabel() { return man.portion && man.portion.number ? `ч.${man.portion.number}` : ""; }
   function durationText(d) {

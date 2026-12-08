@@ -5,6 +5,7 @@
 данных. Страница — в Node.js с заглушкой документа; данные синтетические.
 """
 import atexit
+import colorsys
 import json
 import os
 import pathlib
@@ -73,11 +74,11 @@ class PageMarks(unittest.TestCase):
                  portion: {number: 3}, recorded_at: "2026-12-05", duration: "01:04:40", install_label: "data-pr2"};
           header();
           const t = $("sub").textContent;
-          if (t !== "05.12.2026 · 1 ч 05 мин · ч.3 · 2 мест · data-pr2") throw Error(t);
+          if (t !== "05.12.2026 · 1 ч 05 мин · ч.3 · 2 места · data-pr2") throw Error(t);
           if (!$("sub").title.includes("20261208-abc") || !$("sub").title.includes("обновлялись: 2")) throw Error($("sub").title);
           man = {audio: "a.wav", version: "v", items: [{id: "r1"}]};
           header();
-          if ($("sub").textContent !== "1 мест") throw Error("нет даты и длительности — не показывать: " + $("sub").textContent);
+          if ($("sub").textContent !== "1 место") throw Error("нет даты и длительности — не показывать: " + $("sub").textContent);
         ''')
 
     def test_color_from_key_and_old_manifest_by_name(self):
@@ -87,7 +88,7 @@ class PageMarks(unittest.TestCase):
           const a = pageColor(); man.page_key = "ba9876543210"; const b = pageColor();
           if (!PAGE_COLORS.includes(a) || !PAGE_COLORS.includes(b)) throw Error("цвет вне палитры");
           const keys = new Set(); for (let i = 0; i < 64; i++) { man.page_key = i.toString(16).padStart(12, "0"); keys.add(pageColor()); }
-          if (keys.size < 6) throw Error("ключи почти не различаются цветом: " + keys.size);
+          if (keys.size < 5) throw Error("ключи почти не различаются цветом: " + keys.size);
           delete man.page_key; const old1 = pageColor(), old2 = pageColor();
           if (old1 !== old2 || !PAGE_COLORS.includes(old1)) throw Error("старый пакет без ключа");
           markPage(0);
@@ -97,12 +98,31 @@ class PageMarks(unittest.TestCase):
         ''')
 
     def test_palette_far_from_state_colors(self):
-        """Цвет — только метка: палитра 8 цветов, не совпадает с цветами состояний и не трогает рамки карточек."""
+        """AL367-1: цвета палитры попарно далеки по тону (≥ 40°: две страницы различимы с одного взгляда), от цветов
+        состояний — не ближе 15°; цвет — только метка и не трогает рамки карточек."""
         palette = json.loads(HTML.split("const PAGE_COLORS = ", 1)[1].split(";", 1)[0])
-        self.assertEqual(len(set(palette)), 8)
-        for state in ("#2f7d3a", "#a15c00", "#c0392b", "#0d6e5b", "#2c5aa0"):
-            self.assertNotIn(state, palette)
+        self.assertGreaterEqual(len(set(palette)), 5)
+
+        def hue(c):
+            return colorsys.rgb_to_hls(*(int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)))[0] * 360
+
+        def apart(a, b):
+            d = abs(hue(a) - hue(b))
+            return min(d, 360 - d)
+
+        for i, a in enumerate(palette):
+            for b in palette[i + 1:]:
+                self.assertGreaterEqual(apart(a, b), 40, f"близкие цвета {a} и {b}")
+            for state in ("#2f7d3a", "#a15c00", "#c0392b", "#0d6e5b", "#2c5aa0"):
+                self.assertGreaterEqual(apart(a, state), 15, f"{a} близок к цвету состояния {state}")
         self.assertNotRegex(HTML, r"\.card[^{]*\{[^}]*var\(--page")
+
+    def test_places_agree_with_number(self):
+        """AL367-2: «1 место», «3 места», «5 мест», «11 мест», «21 место», «0 мест»."""
+        self.check(r'''
+          const want = {0: "0 мест", 1: "1 место", 3: "3 места", 5: "5 мест", 11: "11 мест", 14: "14 мест", 21: "21 место", 22: "22 места", 112: "112 мест"};
+          for (const [n, t] of Object.entries(want)) if (placesText(+n) !== t) throw Error(n + ": " + placesText(+n));
+        ''')
 
     def test_pin_one_line_and_cards_clear_it(self):
         """PD‑3: полоса — одна строка с многоточием, не выше 32 px; переход к карточке учитывает её высоту."""
