@@ -10,8 +10,10 @@
 
 Элемент manifest:
     id, rev (редакция карточки, с 1), t (чч:мм:сс), t1/t2 (время места в записи), clip (null — без звука),
-    clip_t1/clip_t2 (место внутри клипа), clip_span (начало и конец клипа в записи), listen_with (места других
-    карточек той же сборки в этом клипе: [{id, rev, t1, t2 — конец звучания места}] внутри клипа), history (прежние редакции с их ответами),
+    clip_t1/clip_t2 (место внутри клипа), clip_heard_to (конец звучания места внутри клипа: до него место
+    прослушивается), answer_span (собственный отрезок звука места в записи, без соседей: окно своего ответа),
+    listen_with (места других карточек той же сборки в этом клипе: [{id, rev, t1, t2 — конец звучания места}]
+    внутри клипа), history (прежние редакции с их ответами),
     speaker, text, reply (реплика с ⟦…⟧), before/after, reasons, voices,
     question, options [{label, decision: {speaker | text | status, note}}], recommended (номер варианта).
 Ответ:
@@ -438,7 +440,10 @@ def _card(T, data, it, q, context):
     elif listen:
         clip_words += T._interval_words(data, *listen)
     end = _clip_end(t2, clip_words)
-    return manifest_item, (t1, t2, *_clip_range(data, t1, end, place_pads(it)), end)
+    start, stop = _clip_range(data, t1, end, place_pads(it))
+    # окно своего ответа — собственный отрезок места, не общий клип с местами соседей (O369-N1)
+    manifest_item["answer_span"] = [start, stop]
+    return manifest_item, (t1, t2, start, stop, end)
 
 
 def place_pads(it):
@@ -514,7 +519,7 @@ def _clip_end(t2, words):
 
 def _attach_clip(item, times, src, clip, pd, strict):
     """Нарезать клип карточки. strict (build) — ошибка наружу, как раньше; иначе карточка остаётся без звука."""
-    t1, t2, start, stop, _end = times
+    t1, t2, start, stop, end = times
     try:
         if not src.is_file():
             raise RuntimeError(f"исходная запись не найдена: {src}")
@@ -525,7 +530,7 @@ def _attach_clip(item, times, src, clip, pd, strict):
         Path(clip).unlink(missing_ok=True)
         return item
     item.update(clip=Path(clip).relative_to(pd).as_posix(), clip_t1=round(t1 - s0, 2), clip_t2=round(t2 - s0, 2),
-                clip_span=[round(s0, 2), round(stop, 2)])
+                clip_heard_to=round(max(t2, end) - s0, 2))
     if item.get("listen_with") and s0 != max(0.0, start):     # отметки соседей — от начала клипа, как clip_t1
         item["listen_with"] = [{**w, "t1": round(w["t1"] + max(0.0, start) - s0, 2),
                                 "t2": round(w["t2"] + max(0.0, start) - s0, 2)} for w in item["listen_with"]]
