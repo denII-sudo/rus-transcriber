@@ -206,7 +206,7 @@ def _window(data, item):
 
 def _context(data, item, center=None, ids=()):
     """«в тексте будет»: по CONTEXT_WORDS слов нынешней стенограммы до и после места, между ними — слова на месте,
-    где слова ids заменены на center (там, где стояло первое из них; ids нет в тексте — center перед словами места).
+    где слова ids заменены на center (там, где стояло первое из них; ids пусто — все слова места; ids нет в тексте — center перед ними).
 
     center=None — ответ слов не меняет: на месте все его нынешние слова. П2-11: у места «модели расходятся» и сбоя
     прохода нет word_ids, а кнопка прослушивания слова оставляет — показ «∅» был неверен. T368-5: слова внутри
@@ -216,6 +216,8 @@ def _context(data, item, center=None, ids=()):
     if parts is None:
         return None
     before, middle, after = parts
+    if center is not None and not ids:      # слова места не названы — «Применить» ищет их по времени: заменяются все
+        ids = {w.get("word_id") for w in middle}
     shown, placed = [], False
     for w in middle:
         if w.get("word_id") in ids:
