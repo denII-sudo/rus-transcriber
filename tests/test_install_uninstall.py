@@ -27,20 +27,43 @@ def _shell():
     return None
 
 
-def _pinned_runtime():
-    """The private runtime the tests run on, when it is the pinned one (installed copy, owner's sandbox).
+def _runtime_identity(spec):
+    """The passport install-runtime.psm1 (Get-RuntimeIdentity) expects for runtime-versions.json."""
+    components = {item["name"]: item for item in spec["components"]}
+    python, sqlite = components["python"], components["sqlite"]
+    return {
+        "schema": 1, "provider": spec["provider"],
+        "python": python["version"], "sqlite": sqlite["version"],
+        "python_package_sha512": python["hashes"]["sha512"],
+        "sqlite_zip_sha256": sqlite["hashes"]["sha256"], "sqlite_zip_sha3_256": sqlite["hashes"]["sha3_256"],
+        "sqlite_dll_sha256": spec["sqlite_dll"]["sha256"], "sqlite_dll_path": spec["sqlite_dll"]["path"],
+        "python_url": python["url"], "sqlite_url": sqlite["url"],
+    }
 
-    Removal checks the private Python and its SQLite against runtime-versions.json, so a successful removal can
-    only be exercised with that exact runtime; CI's Python is another build."""
+
+def _pinned_runtime():
+    """The private runtime the tests run on, when the installer would accept it (installed copy, owner's sandbox).
+
+    Removal re-checks the private Python with Test-RuntimeOk: versions, SQLite and the whole runtime-info.json
+    passport against runtime-versions.json. The same passport check is made here, so an older environment
+    (passport without schema or with other addresses) skips the test instead of failing it; CI's Python is another build."""
     if os.name != "nt":
         return None
     spec = json.loads((INSTALL_ROOT / "runtime-versions.json").read_text(encoding="utf-8"))
-    versions = {item["name"]: item["version"] for item in spec["components"]}
+    expected = _runtime_identity(spec)
     base = Path(sys.base_prefix)
-    if (platform.python_version() == versions["python"] and sqlite3.sqlite_version == versions["sqlite"]
-            and (base / "runtime-info.json").is_file() and (base / "python.exe").is_file()):
-        return base
-    return None
+    if not (platform.python_version() == expected["python"] and sqlite3.sqlite_version == expected["sqlite"]
+            and (base / "python.exe").is_file()):
+        return None
+    try:
+        info = json.loads((base / "runtime-info.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict) or type(info.get("schema")) is not int:
+        return None
+    if any(info.get(name) != value for name, value in expected.items()):
+        return None
+    return base
 
 
 @unittest.skipUnless(_shell(), "PowerShell не найден")
