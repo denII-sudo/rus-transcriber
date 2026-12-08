@@ -101,6 +101,8 @@ class PageMarks(unittest.TestCase):
           if (!PAGE_COLORS.includes(a) || !PAGE_COLORS.includes(b)) throw Error("цвет вне палитры");
           const keys = new Set(); for (let i = 0; i < 64; i++) { man.page_key = i.toString(16).padStart(12, "0"); keys.add(pageColor()); }
           if (keys.size < 5) throw Error("ключи почти не различаются цветом: " + keys.size);
+          man.page_color = 3; if (pageColor() !== PAGE_COLORS[3]) throw Error("номер цвета от сборщика не взят");
+          delete man.page_color;
           delete man.page_key; const old1 = pageColor(), old2 = pageColor();
           if (old1 !== old2 || !PAGE_COLORS.includes(old1)) throw Error("старый пакет без ключа");
           markPage(0);
@@ -175,6 +177,21 @@ class PageKey(unittest.TestCase):
                 self.assertEqual(review_pack.page_marks({}, pd)["install_label"], "rus-transcriber-data")
             with mock.patch.object(paths, "DATA_DIR", standard):
                 self.assertNotIn("install_label", review_pack.page_marks({}, pd))
+
+    def test_color_number_distinct_for_recent_packs_and_kept_on_rebuild(self):
+        """AL367-3: шесть пакетов подряд — шесть разных цветов; пересборка того же пакета — прежний цвет (из прежнего
+        manifest или по ключу); седьмой — цвет самого давнего из последних шести; число цветов — как на странице."""
+        palette = json.loads(HTML.split("const PAGE_COLORS = ", 1)[1].split(";", 1)[0])
+        self.assertEqual(review_pack.PAGE_COLORS, len(palette))
+        data_dir = pathlib.Path(tempfile.mkdtemp(prefix="colors-", dir=_TMP))
+        with mock.patch.object(paths, "DATA_DIR", data_dir):
+            got = [review_pack.page_color({}, f"key{i}") for i in range(6)]
+            self.assertEqual(sorted(got), list(range(6)))
+            self.assertEqual(review_pack.page_color({}, "key3"), got[3], "пересборка без прежнего manifest")
+            self.assertEqual(review_pack.page_color({"page_color": 2}, "key5"), 2, "прежний manifest решает")
+            self.assertEqual(review_pack.page_color({}, "key6"), got[0])
+            (data_dir / review_pack.PAGE_COLORS_FILE).write_text("не json", encoding="utf-8")
+            self.assertEqual(review_pack.page_color({}, "key7"), 0, "испорченный список — как пустой")
 
     def test_date_and_duration_only_when_known(self):
         pd = pathlib.Path(_TMP) / "job.review"

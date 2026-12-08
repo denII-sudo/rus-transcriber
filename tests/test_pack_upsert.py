@@ -390,8 +390,11 @@ class CloudTests(Case):
             self.assertEqual((cloud["page_key"], cloud["duration"]), (man["page_key"], "00:00:30"))
             self.assertNotIn("install_label", cloud)
             self.assertNotIn(settings.paths.DATA_DIR.name, raw)
+            self.assertIn(cloud["page_color"], range(review_pack.PAGE_COLORS))
             review_pack.upsert_cards(jp, [question("r2", "дальнейшем")], why="тест")
-            self.assertEqual(review_pack.manifest(jp)["page_key"], man["page_key"], "ключ цвета меняется при дописывании")
+            after = review_pack.manifest(jp)
+            self.assertEqual((after["page_key"], after["page_color"]), (man["page_key"], man["page_color"]),
+                             "цвет меняется при дописывании")
 
 
 class OldPackTests(Case):

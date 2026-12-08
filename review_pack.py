@@ -568,6 +568,35 @@ def page_marks(data, pd):
     return out
 
 
+PAGE_COLORS = 6                       # длина PAGE_COLORS в cards.html
+PAGE_COLORS_FILE = "review-page-colors.json"
+
+
+def page_color(old_man, page_key):
+    """AL367-3: номер цвета страницы (0…PAGE_COLORS-1) — при сборке пакета, чтобы рядом открытые страницы не совпали
+    цветом. Пересборка того же пакета — прежний номер (из прежнего manifest или из списка выданных по ключу).
+    Новый пакет — первый номер, не занятый последними PAGE_COLORS пакетами этой папки данных (если заняты все —
+    номер самого давнего из них). Список выданных — paths.DATA_DIR/PAGE_COLORS_FILE; его не прочесть — None:
+    страница возьмёт цвет по ключу, как у старого пакета."""
+    old = (old_man or {}).get("page_color")
+    if isinstance(old, int) and 0 <= old < PAGE_COLORS:
+        return old
+    import paths
+    path = paths.DATA_DIR / PAGE_COLORS_FILE
+    recent = [r for r in (_read(path, []) if path.exists() else []) if isinstance(r, list) and len(r) == 2
+              and isinstance(r[1], int) and 0 <= r[1] < PAGE_COLORS]
+    known = [c for k, c in recent if k == page_key]
+    if known:
+        return known[-1]
+    last = [c for _, c in recent[-PAGE_COLORS:]]
+    color = next((c for c in range(PAGE_COLORS) if c not in last), last[0] if last else 0)
+    try:
+        _write(path, (recent + [[page_key, color]])[-PAGE_COLORS * 4:])
+    except (OSError, RuntimeError):
+        return None
+    return color
+
+
 def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=None):
     import vocab
     context = vocab.priority_context(data)
@@ -607,6 +636,9 @@ def _build_write(json_path, data, pd, clips_dir, out, skipped, version, man):
     if guard["waiting"]:
         raise RebuildRefused(guard["waiting"])
     old = ans.get("manifest") or {}
+    color = page_color(old, man.get("page_key"))
+    if color is not None:
+        man["page_color"] = color
     if man.get("portion") and old.get("recording_id") == data.get("recording_id"):
         why = portion_gate(ans, old, data)
         if why:

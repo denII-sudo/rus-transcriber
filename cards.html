@@ -1437,8 +1437,8 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       (LOCAL ? " · на этом компьютере" : " · облако");
   }
   // Различимость страниц (08.12, ops research/2026-12-08-pages-distinct, вариант «В», PD‑1…PD‑5): несколько открытых страниц
-  // различаются заголовком вкладки, строкой под заголовком, цветом-меткой и полосой после прокрутки. Цвет — из ключа пакета
-  // (page_key: хэш папки пакета, без путей); старый пакет без ключа — по имени записи. AL367-1: шесть цветов, попарно далёких
+  // различаются заголовком вкладки, строкой под заголовком, цветом-меткой и полосой после прокрутки. Цвет — номер page_color
+  // от сборщика пакета; без номера — из ключа пакета (page_key: хэш папки пакета, без путей); без ключа — по имени записи. AL367-1: шесть цветов, попарно далёких
   // по тону (не меньше 40°), — две страницы различимы с одного взгляда; от цветов состояний тон отстоит не меньше чем на 15°.
   const PAGE_COLORS = ["#8a7400", "#4a8c0f", "#0c8599", "#4c4cd6", "#9c36b5", "#d6336c"];
   function placesText(n) {                    // AL367-2: «1 место», «3 места», «5 мест», «21 место»
@@ -1454,6 +1454,8 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     return h ? `${h} ч ${String(min).padStart(2, "0")} мин` : `${Math.max(min, 1)} мин`;
   }
   function pageColor() {
+    // AL367-3: номер цвета выдаёт сборщик пакета — первый не занятый последними пакетами этой папки данных
+    if (Number.isInteger(man.page_color) && man.page_color >= 0) return PAGE_COLORS[man.page_color % PAGE_COLORS.length];
     let h = 2166136261;                       // FNV-1a: один и тот же ключ — один и тот же цвет
     for (const ch of String(man.page_key || recordName())) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }
     return PAGE_COLORS[h % PAGE_COLORS.length];
