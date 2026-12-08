@@ -435,13 +435,14 @@ def legacy_clip(json_path, rel, man=None):
     for it in man.get("items") or []:
         if isinstance(it, dict):
             listed.update(ref.get("clip") for ref in [it] + [h for h in it.get("history") or [] if isinstance(h, dict)])
-    if rel not in listed:
+    ref = next((c for c in listed if c == rel), None)       # путь — из manifest, не из адреса запроса
+    if ref is None:
         return None
     for old_json in _old_packs(json_path, man):
-        old = P.pack_dir(old_json)
-        f = (old / rel).resolve()
-        if (old / "clips").resolve() in f.parents and f.is_file():
-            return f
+        clips = os.path.realpath(P.pack_dir(old_json) / "clips")
+        f = os.path.realpath(os.path.join(clips, *PurePosixPath(ref).parts[1:]))
+        if f.startswith(clips + os.sep) and os.path.isfile(f):
+            return Path(f)
     return None
 
 
