@@ -1,11 +1,8 @@
 """Удаление и защиты install.ps1 на синтетических папках (нужен PowerShell: powershell.exe или pwsh)."""
 import hashlib
-import json
 import os
-import platform
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,43 +24,27 @@ def _shell():
     return None
 
 
-def _runtime_identity(spec):
-    """The passport install-runtime.psm1 (Get-RuntimeIdentity) expects for runtime-versions.json."""
-    components = {item["name"]: item for item in spec["components"]}
-    python, sqlite = components["python"], components["sqlite"]
-    return {
-        "schema": 1, "provider": spec["provider"],
-        "python": python["version"], "sqlite": sqlite["version"],
-        "python_package_sha512": python["hashes"]["sha512"],
-        "sqlite_zip_sha256": sqlite["hashes"]["sha256"], "sqlite_zip_sha3_256": sqlite["hashes"]["sha3_256"],
-        "sqlite_dll_sha256": spec["sqlite_dll"]["sha256"], "sqlite_dll_path": spec["sqlite_dll"]["path"],
-        "python_url": python["url"], "sqlite_url": sqlite["url"],
-    }
-
-
 def _pinned_runtime():
-    """The private runtime the tests run on, when the installer would accept it (installed copy, owner's sandbox).
+    """The private runtime the tests run on, when the installer itself accepts it (installed copy, owner's sandbox).
 
-    Removal re-checks the private Python with Test-RuntimeOk: versions, SQLite and the whole runtime-info.json
-    passport against runtime-versions.json. The same passport check is made here, so an older environment
-    (passport without schema or with other addresses) skips the test instead of failing it; CI's Python is another build."""
-    if os.name != "nt":
+    Removal re-checks the private Python with Test-RuntimeOk (versions, SQLite and the runtime-info.json passport
+    against runtime-versions.json). The same functions are asked here, so the test is run only on a runtime that
+    check passes, and a change of the passport format needs no edit of the test; CI's Python is another build."""
+    shell = _shell()
+    if os.name != "nt" or not shell:
         return None
-    spec = json.loads((INSTALL_ROOT / "runtime-versions.json").read_text(encoding="utf-8"))
-    expected = _runtime_identity(spec)
     base = Path(sys.base_prefix)
-    if not (platform.python_version() == expected["python"] and sqlite3.sqlite_version == expected["sqlite"]
-            and (base / "python.exe").is_file()):
-        return None
+    command = ("$ErrorActionPreference = 'Stop'; Import-Module $env:RT_MODULE; "
+               "$spec = Read-RuntimeSpec $env:RT_SPEC; "
+               "if (Test-RuntimeOk $env:RT_DIR $spec) { exit 0 } else { exit 3 }")
+    env = dict(os.environ, RT_MODULE=str(INSTALL_ROOT / "install-runtime.psm1"),
+               RT_SPEC=str(INSTALL_ROOT / "runtime-versions.json"), RT_DIR=str(base))
     try:
-        info = json.loads((base / "runtime-info.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+                                stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    if not isinstance(info, dict) or type(info.get("schema")) is not int:
-        return None
-    if any(info.get(name) != value for name, value in expected.items()):
-        return None
-    return base
+    return base if result.returncode == 0 else None
 
 
 @unittest.skipUnless(_shell(), "PowerShell не найден")
