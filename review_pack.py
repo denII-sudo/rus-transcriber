@@ -415,7 +415,14 @@ def _card(T, data, it, q, context):
     if automation_diagnostic:
         manifest_item["diagnostic_id"] = automation_diagnostic["id"]
         manifest_item["automation_diagnostic"] = automation_diagnostic
-    return manifest_item, (t1, t2, _clip_end(t2, target_words))
+    # конец звука — по словам места; у пропуска и «модели расходятся» / сбоя прохода — и по словам всего интервала
+    # прослушивания (как кнопка прослушивания), а не одной реплики _find_span (T363-1)
+    clip_words = list(target_words)
+    if gap:
+        clip_words += [w for _si, _k, w in T.pause_words(data, *gap)]
+    elif listen:
+        clip_words += T._interval_words(data, *listen)
+    return manifest_item, (t1, t2, _clip_end(t2, clip_words))
 
 
 def _clip_end(t2, words):

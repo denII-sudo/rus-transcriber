@@ -74,6 +74,25 @@ class ClipCoversPlaceWords(unittest.TestCase):
         _card, calls = self.build(_data(10.3, review=gap))
         self.assertEqual(calls, [(20.0, 22.0)])
 
+    def test_interval_of_two_replies_ends_after_the_other_speakers_long_word(self):
+        """T363-1: у пропуска и «модели расходятся» конец звука — по словам всего интервала, не одной реплики."""
+        segments = [{"speaker": "S", "start": 20.5, "end": 20.8, "text": "да",
+                     "words": [{"w": "да", "s": 20.5, "e": 20.8}]},
+                    {"speaker": "T", "start": 21.5, "end": 24.0, "text": "длинное",
+                     "words": [{"w": "длинное", "s": 21.5, "e": 24.0}]}]
+        places = {"пропуск": {"reasons": ["missed"], "text": ""},
+                  "модели расходятся": {"reasons": ["asr"], "text": "да",
+                                        "asr_problem": {"model": "whisper", "state": "disagreement",
+                                                        "words_from": []}}}
+        for label, extra in places.items():
+            with self.subTest(label):
+                data = _data(10.3, review=[{"id": "r1", "t": 20.0, "t1": 20.0, "t2": 22.0, "gap": [20.0, 22.0],
+                                            "speaker": "S", **extra}])
+                data["segments"] += segments
+                card, calls = self.build(data)
+                self.assertEqual(calls, [(20.0, 24.0)])
+                self.assertEqual((card["t1"], card["t2"]), (20.0, 22.0))
+
 
 class ClipEnd(unittest.TestCase):
     def test_ignores_bad_ends(self):
