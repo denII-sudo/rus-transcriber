@@ -358,6 +358,17 @@ if (-not $Target) {
 }
 try { $Target = Get-CanonicalInstallPath $Target }
 catch { Fail $_.Exception.Message }
+# До любой записи, замка и восстановления прерванной установки: на слишком длинном пути pip падает
+# (без длинных путей Windows) или библиотеки потом не загружаются (с ними). Удаление программы не ограничено.
+if (-not $Uninstall -and -not $AcceptanceCopyOnly) {
+    $longPaths = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled -eq 1
+    $pathLimit = Get-TargetPathLimit $longPaths
+    if ($Target.Length -gt $pathLimit) {
+        Fail ("Путь к папке программы слишком длинный: $($Target.Length) знаков, можно не больше $pathLimit.`n" +
+              "Иначе библиотеки программы внутри неё получат пути длиннее 259 знаков, и Windows их не загрузит. Ничего не изменено.`n" +
+              "Выберите путь короче, например:  .\install.ps1 -Target C:\rus-transcriber")
+    }
+}
 $AppDir = Join-Path $Target "app"
 $passportPath = Join-Path $Target "build-info.json"
 $operationPath = Join-Path $Target "install-operation.json"
@@ -865,14 +876,6 @@ if (HasNonAscii $Target) {
     Fail ("В пути есть кириллица или другие не-латинские символы: $Target`n" +
           "Часть библиотек (OpenVINO, PyTorch) с такими путями работает ненадёжно.`n" +
           "Запустите с латинским путём, например:  .\install.ps1 -Target C:\rus-transcriber")
-}
-# До скачивания пакетов: на слишком длинном пути pip падает (без длинных путей Windows) или библиотеки потом не загружаются (с ними).
-$longPaths = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled -eq 1
-$pathLimit = Get-TargetPathLimit $longPaths
-if ($Target.Length -gt $pathLimit) {
-    Fail ("Путь к папке программы слишком длинный: $($Target.Length) знаков, можно не больше $pathLimit.`n" +
-          "Иначе библиотеки программы внутри неё получат пути длиннее 259 знаков, и Windows их не загрузит. Ничего не изменено.`n" +
-          "Выберите путь короче, например:  .\install.ps1 -Target C:\rus-transcriber")
 }
 foreach ($od in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) {
     if ($od -and $Target.StartsWith($od, [StringComparison]::OrdinalIgnoreCase)) {

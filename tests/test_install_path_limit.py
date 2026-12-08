@@ -75,10 +75,15 @@ class TargetPathLimitTests(unittest.TestCase):
         for limit in (self.with_long_paths, self.without_long_paths):
             self.assertLessEqual(len(DEFAULT_TARGET) + 20, limit, "путь по умолчанию — без запаса")
 
-    def test_check_runs_always_before_downloads(self):
+    def test_check_runs_always_before_any_write(self):
+        # T361-1: прерванная установка на длинном пути не должна восстанавливаться до отказа «Ничего не изменено»
         text = SCRIPT.read_text(encoding="utf-8-sig")
+        self.assertEqual(text.count("$Target.Length -gt $pathLimit"), 1)
         check = text.index("if ($Target.Length -gt $pathLimit)")
-        self.assertLess(check, text.index('Step "2/11"'))
+        self.assertLess(text.index("$Target = Get-CanonicalInstallPath $Target"), check)
+        for later in ("Open-InstallLock $Target", "Restore-PreviousRuntimePair $Target",
+                      "Remove-InterruptedEnvironment $Target", 'Step "1/11"'):
+            self.assertLess(check, text.index(later), later)
         self.assertNotRegex(text, re.compile(r"LongPathsEnabled\)?\s*-ne\s*1"))
 
     @unittest.skipIf(sys.prefix == sys.base_prefix, "тест запущен не из .venv: сверять глубину не с чем")
