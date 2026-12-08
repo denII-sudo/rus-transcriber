@@ -33,7 +33,8 @@ import re
 
 import transcript as T
 
-# окно ответа — запас звука карточки (manifest pad, П2-9); у карточек без pad (пакеты до П2-9) — их прежний клип
+# окно ответа — границы клипа карточки (manifest clip_span: человек пишет то, что услышал, T369-3); у карточек
+# без clip_span (пакеты до П2-9) — их прежний клип: 3,5 с до места и 1,5 с после
 PAD_BEFORE, PAD_AFTER, SLACK = 3.5, 1.5, 1.0
 GROW, MAX_GROW = 4.0, 2          # расширение окна, если ответ шире него (с), и сколько раз
 DUP_SEC = 2.0                    # повтор: то же слово модели не дальше этого от вставки
@@ -345,9 +346,9 @@ def split_replies(text, names):
 
 
 # ---------- 3–4. окно и выравнивание ----------
-def window(words, t1, t2, pad=None):
-    before, after = pad if isinstance(pad, (list, tuple)) and len(pad) == 2 else (PAD_BEFORE, PAD_AFTER)
-    a, b = t1 - before - SLACK, t2 + after + SLACK
+def window(words, t1, t2, span=None):
+    """Слова окна ответа: span — границы клипа в записи (уже с расширением окна), иначе t1/t2 с прежним запасом."""
+    a, b = (span[0] - SLACK, span[1] + SLACK) if span else (t1 - PAD_BEFORE - SLACK, t2 + PAD_AFTER + SLACK)
     return [w for w in words if a <= w["s"] <= b]
 
 
@@ -597,7 +598,12 @@ def card_edits(item, answer, words, names, corpus=frozenset(), vocab_words=froze
     target_times = {round(w["s"], 2) for w in place} if target_ids else set()
 
     def card_window(a, b):
-        return [w for w in window(words, a, b, item.get("pad")) if not target_ids or
+        span = item.get("clip_span")
+        ok = isinstance(span, (list, tuple)) and len(span) == 2 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) for x in span)
+        # расширение окна (a < t1, b > t2) раздвигает и границы клипа
+        span = [span[0] - (item["t1"] - a), span[1] + (b - item["t2"])] if ok else None
+        return [w for w in window(words, a, b, span) if not target_ids or
                 round(w["s"], 2) not in target_times or w.get("word_id") in target_ids]
 
     win = card_window(item["t1"], item["t2"])

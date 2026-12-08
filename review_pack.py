@@ -10,8 +10,8 @@
 
 Элемент manifest:
     id, rev (редакция карточки, с 1), t (чч:мм:сс), t1/t2 (время места в записи), clip (null — без звука),
-    clip_t1/clip_t2 (место внутри клипа), pad (запас до и после места, с), listen_with (места других карточек
-    той же сборки в этом клипе: [{id, t1, t2}] внутри клипа), history (прежние редакции с их ответами),
+    clip_t1/clip_t2 (место внутри клипа), clip_span (начало и конец клипа в записи), listen_with (места других
+    карточек той же сборки в этом клипе: [{id, rev, t1, t2 — конец звучания места}] внутри клипа), history (прежние редакции с их ответами),
     speaker, text, reply (реплика с ⟦…⟧), before/after, reasons, voices,
     question, options [{label, decision: {speaker | text | status, note}}], recommended (номер варианта).
 Ответ:
@@ -130,11 +130,10 @@ from review_answers import (  # noqa: F401
 )
 
 # П2-9 (владелец 08.12: «больше после слова — меньше до», «по контексту»; числа — по пробной песочнице, PR):
-# запас звука до места и после конца его звучания — по причинам места. Шум у мест программа не мерит.
-PAD_CLEAN = (1.0, 3.0)      # «модель не уверена», «модели распознали по-разному» без наложения: чистая речь
-PAD_DEFAULT = (1.5, 3.5)    # пропуск, род глагола, противоречие, сбой прохода и прочие
+# запас звука до места и после конца его звучания — по причинам места. Короткого звука «чистой речи» нет: шум и
+# наложение программа у мест не мерит, а «говорят одновременно» ставится не всегда (T369-5)
+PAD_DEFAULT = (1.5, 3.5)
 PAD_OVERLAP = (3.0, 4.0)    # «говорят одновременно», «голоса близки»: нужно слышать и кто говорил до места
-CLEAN_REASONS = frozenset({"conf", "asr"})
 OVERLAP_REASONS = frozenset({"overlap", "voice"})
 # край клипа посреди слова сдвигается к границе этого слова, если до неё не дальше 1 с: слово слышно целиком
 SNAP_MAX = 1.0
@@ -438,21 +437,14 @@ def _card(T, data, it, q, context):
         clip_words += [w for _si, _k, w in T.pause_words(data, *gap)]
     elif listen:
         clip_words += T._interval_words(data, *listen)
-    pad = place_pads(it)
-    manifest_item["pad"] = list(pad)
     end = _clip_end(t2, clip_words)
-    return manifest_item, (t1, t2, *_clip_range(data, t1, end, pad), end)
+    return manifest_item, (t1, t2, *_clip_range(data, t1, end, place_pads(it)), end)
 
 
 def place_pads(it):
-    """Запас звука (до, после) места по его причинам (П2-9): наложение или близкие голоса — больше и до места,
-    чистая речь («не уверена», «распознали по-разному») — короче, остальное — PAD_DEFAULT. После — всегда больше."""
-    reasons = set(it.get("reasons") or [])
-    if reasons & OVERLAP_REASONS:
-        return PAD_OVERLAP
-    if reasons and reasons <= CLEAN_REASONS and not it.get("asr_problem") and not it.get("contradiction"):
-        return PAD_CLEAN
-    return PAD_DEFAULT
+    """Запас звука (до, после) места (П2-9): наложение или близкие голоса — больше и до места, остальное —
+    PAD_DEFAULT. После — всегда больше, чем до."""
+    return PAD_OVERLAP if set(it.get("reasons") or []) & OVERLAP_REASONS else PAD_DEFAULT
 
 
 def _timed_words(data):
@@ -504,8 +496,10 @@ def _listen_groups(data, parts):
         for m in g:
             item, (t1, t2, _start, _stop, end) = parts[m]
             out[m] = (t1, t2, start, stop, end)
-            item["listen_with"] = [{"id": parts[o][0]["id"], "t1": round(parts[o][1][0] - max(0.0, start), 2),
-                                    "t2": round(parts[o][1][1] - max(0.0, start), 2)} for o in g if o != m]
+            # t2 соседа — конец звучания его места (T369-1): у места из одного слова t2 — начало слова
+            item["listen_with"] = [{"id": parts[o][0]["id"], "rev": card_rev(parts[o][0]),
+                                    "t1": round(parts[o][1][0] - max(0.0, start), 2),
+                                    "t2": round(parts[o][1][4] - max(0.0, start), 2)} for o in g if o != m]
     return out
 
 
@@ -530,7 +524,8 @@ def _attach_clip(item, times, src, clip, pd, strict):
             raise
         Path(clip).unlink(missing_ok=True)
         return item
-    item.update(clip=Path(clip).relative_to(pd).as_posix(), clip_t1=round(t1 - s0, 2), clip_t2=round(t2 - s0, 2))
+    item.update(clip=Path(clip).relative_to(pd).as_posix(), clip_t1=round(t1 - s0, 2), clip_t2=round(t2 - s0, 2),
+                clip_span=[round(s0, 2), round(stop, 2)])
     if item.get("listen_with") and s0 != max(0.0, start):     # отметки соседей — от начала клипа, как clip_t1
         item["listen_with"] = [{**w, "t1": round(w["t1"] + max(0.0, start) - s0, 2),
                                 "t2": round(w["t2"] + max(0.0, start) - s0, 2)} for w in item["listen_with"]]
@@ -791,6 +786,25 @@ def _put_card(store, items, index, old, new, applied, why, rep, reverted=False):
     (store.get("undo_snapshots") or {}).pop(aid, None)
     items[index[aid]] = new
     rep["replaced"].append({"id": aid, "rev": new["rev"], "clip": bool(new["clip"])})
+
+
+def _relink(items, rep):
+    """Связи общего звука после записи карточек (T369-2): у записанных сейчас — только на записанных вместе с ними,
+    с их нынешней редакцией; у прежних карточек ссылки на заменённые снимаются (их клип слышал прежнюю редакцию)."""
+    written = {row["id"] for row in rep["added"] + rep["replaced"]}
+    revs = {it.get("id"): card_rev(it) for it in items}
+    for it in items:
+        links = it.get("listen_with")
+        if not links:
+            continue
+        if it.get("id") in written:
+            links = [{**w, "rev": revs[w["id"]]} for w in links if w.get("id") in written]
+        else:
+            links = [w for w in links if w.get("id") not in written]
+        if links:
+            it["listen_with"] = links
+        else:
+            it.pop("listen_with", None)
 
 
 # PR 17а: дописывание порции. Карточка, у которой ответ применить не удалось, получает новую редакцию (В-6);
@@ -1157,6 +1171,7 @@ def _append_locked(json_path, parts, skipped, clips_rel, pd, portion=None):
                 moved.append((final, tmp))
             new["clip"] = final.relative_to(pd).as_posix()
         _put_card(store, items, index, old, new, applied, "дописывание порции", rep)
+    _relink(items, rep)
     pack_rev = man.get("pack_rev", 0)
     if not rep["added"] and not rep["replaced"] and not rep.get("priority_updated"):
         _undo_moves(moved)
@@ -1232,6 +1247,7 @@ def _upsert_cards_locked(json_path, cards, why, only_if=None, reverted=frozenset
         folder.mkdir(parents=True, exist_ok=True)
         _attach_clip(new, times, src, _free_clip_name(folder, aid, new["rev"]), pd, strict=False)
         _put_card(store, items, index, old, new, applied, why, rep, aid in reverted)
+    _relink(items, rep)
     pack_rev = man.get("pack_rev", 0)
     if not rep["added"] and not rep["replaced"] and not rep.get("priority_updated"):
         return {"version": man["version"], "pack_rev": pack_rev, "written": False, **rep}

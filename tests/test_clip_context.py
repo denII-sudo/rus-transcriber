@@ -1,6 +1,7 @@
 """П2-9: звук карточки по контексту места — запас до и после по причинам места, края по границам слов,
 соседние места одной сборки слушаются одним звуком (listen_with) не длиннее MAX_SHARED_CLIP."""
 import atexit
+import copy
 import json
 import os
 import shutil
@@ -45,21 +46,17 @@ def _q(aid):
 
 class PlacePads(unittest.TestCase):
     def test_pads_follow_reasons_and_after_is_always_longer(self):
+        # короткого звука «чистой речи» нет: шум и наложение у мест не мерятся (T369-5)
         cases = {("overlap",): review_pack.PAD_OVERLAP, ("conf", "voice"): review_pack.PAD_OVERLAP,
-                 ("conf",): review_pack.PAD_CLEAN, ("asr", "conf"): review_pack.PAD_CLEAN,
-                 ("missed",): review_pack.PAD_DEFAULT, ("gender",): review_pack.PAD_DEFAULT,
-                 (): review_pack.PAD_DEFAULT}
+                 ("conf",): review_pack.PAD_DEFAULT, ("asr", "conf"): review_pack.PAD_DEFAULT,
+                 ("missed",): review_pack.PAD_DEFAULT, (): review_pack.PAD_DEFAULT}
         for reasons, pad in cases.items():
             with self.subTest(reasons):
                 self.assertEqual(review_pack.place_pads({"reasons": list(reasons)}), pad)
-        # «модели расходятся» и противоречие — не чистая речь, даже с причиной asr
-        self.assertEqual(review_pack.place_pads({"reasons": ["asr"], "asr_problem": {"state": "disagreement"}}),
-                         review_pack.PAD_DEFAULT)
-        self.assertEqual(review_pack.place_pads({"reasons": ["conf"], "contradiction": {"proposals": []}}), review_pack.PAD_DEFAULT)
-        for before, after in (review_pack.PAD_CLEAN, review_pack.PAD_DEFAULT, review_pack.PAD_OVERLAP):
+        self.assertEqual(review_pack.PAD_DEFAULT, (1.5, 3.5))
+        for before, after in (review_pack.PAD_DEFAULT, review_pack.PAD_OVERLAP):
             self.assertGreater(after, before)
         self.assertGreater(review_pack.PAD_OVERLAP[0], review_pack.PAD_DEFAULT[0])
-        self.assertLess(sum(review_pack.PAD_CLEAN), sum(review_pack.PAD_OVERLAP))
 
     def test_edges_move_to_word_boundaries_not_further_than_snap_max(self):
         data = {"segments": [{"words": [{"s": 8.6, "e": 9.3}, {"s": 13.0, "e": 13.8}, {"s": 20.0, "e": 23.0}]}]}
@@ -104,10 +101,30 @@ class SharedClip(unittest.TestCase):
         self.assertAlmostEqual(r1["clip_t1"], words[0]["s"] - start, places=2)
         self.assertAlmostEqual(r1["listen_with"][0]["t1"], r2["clip_t1"], places=2)
         self.assertAlmostEqual(r2["listen_with"][0]["t1"], r1["clip_t1"], places=2)
-        self.assertEqual(r1["pad"], list(review_pack.PAD_CLEAN))
-        self.assertEqual(r2["pad"], list(review_pack.PAD_OVERLAP))
+        self.assertEqual(r1["clip_span"], [start, stop])
+        # сосед — его редакция и конец звучания его места (T369-1), а не t2 = начало слова
+        self.assertEqual(r1["listen_with"][0]["rev"], 1)
+        self.assertAlmostEqual(r1["listen_with"][0]["t2"], words[3]["e"] - start, places=2)
         # отпечаток вопроса от общего звука не зависит
         self.assertNotIn("listen_with", review_pack._CARD_FP_FIELDS)
+
+    def test_replaced_card_loses_shared_sound_links(self):
+        """T369-2: замена одной карточки снимает связь общего звука у неё и у прежних соседей."""
+        words = _words(10.0, 60)
+        review = [_place("r1", words[0]), _place("r2", words[3]), _place("r3", words[5])]
+        with tempfile.TemporaryDirectory() as tmp:
+            jp, _md, _rid = DB.new_record(self, _data(words, review), Path(tmp), "clipctx")
+            cut = lambda _src, start, _stop, out: Path(out).write_bytes(b"x") and max(0.0, start)
+            with mock.patch.object(review_pack, "cut_clip", side_effect=cut):
+                review_pack.build(jp, [_q("r1"), _q("r2"), _q("r3")])
+                items = {it["id"]: it for it in review_pack.manifest(jp)["items"]}
+                self.assertEqual(sorted(w["id"] for w in items["r1"]["listen_with"]), ["r2", "r3"])
+                review_pack.upsert_cards(jp, [dict(_q("r2"), question="Другой вопрос?")], why="тест")
+            items = {it["id"]: it for it in review_pack.manifest(jp)["items"]}
+        self.assertEqual(items["r2"]["rev"], 2)
+        self.assertNotIn("listen_with", items["r2"])
+        self.assertEqual([w["id"] for w in items["r1"]["listen_with"]], ["r3"])
+        self.assertEqual([w["id"] for w in items["r3"]["listen_with"]], ["r1"])
 
     def test_four_words_apart_are_separate(self):
         words = _words(10.0, 30)
@@ -135,12 +152,24 @@ class SharedClip(unittest.TestCase):
 
 
 class FreeformWindow(unittest.TestCase):
-    def test_window_follows_card_pad_and_old_cards_keep_old_window(self):
-        words = [{"w": "a", "s": s} for s in (7.4, 7.6, 8.1, 10.0, 13.9, 14.1, 16.4, 16.6)]
-        got = lambda pad: [w["s"] for w in freeform.window(words, 10.0, 10.0, pad)]
-        self.assertEqual(got([1.0, 3.0]), [8.1, 10.0, 13.9])                 # 10 − 1 − 1 … 10 + 3 + 1
-        self.assertEqual(got(None), [7.4, 7.6, 8.1, 10.0])                      # пакеты до П2-9: 3,5 до и 1,5 после
-        self.assertEqual(got([3.0, 4.0]), [7.4, 7.6, 8.1, 10.0, 13.9, 14.1])
+    def test_window_follows_clip_bounds_and_old_cards_keep_old_window(self):
+        words = [{"w": "a", "s": s} for s in (5.4, 5.6, 8.1, 10.0, 13.9, 14.1, 16.4, 16.6)]
+        got = lambda span: [w["s"] for w in freeform.window(words, 10.0, 10.0, span)]
+        self.assertEqual(got([7.0, 14.0]), [8.1, 10.0, 13.9, 14.1])          # клип 7–14 с ± 1 с
+        self.assertEqual(got(None), [5.6, 8.1, 10.0])                        # пакеты до П2-9: 3,5 до и 1,5 после
+        self.assertEqual(got([4.5, 15.5]), [5.4, 5.6, 8.1, 10.0, 13.9, 14.1, 16.4])  # общий звук — шире
+
+    def test_card_window_uses_clip_span_of_the_card(self):
+        words = [{"w": w, "s": s, "e": s + 0.3, "word_id": f"w{n}", "_spk": "S"}
+                 for n, (w, s) in enumerate([("раз", 6.0), ("два", 10.0), ("три", 14.5)])]
+        item = {"id": "r1", "t1": 10.0, "t2": 10.0, "word_ids": ["w1"], "text": "два", "clip_span": [5.5, 15.0]}
+        with mock.patch.object(freeform, "window", wraps=freeform.window) as spy:
+            freeform.card_edits(item, {"text": "раз два три"}, copy.deepcopy(words), [])
+        self.assertEqual(spy.call_args_list[0].args[3], [5.5, 15.0])
+        del item["clip_span"]                                                # пакеты до П2-9 — прежнее окно
+        with mock.patch.object(freeform, "window", wraps=freeform.window) as spy:
+            freeform.card_edits(item, {"text": "раз два три"}, copy.deepcopy(words), [])
+        self.assertIsNone(spy.call_args_list[0].args[3])
 
 
 ITEM = {"rev": 1, "t": "00:00:10", "speaker": "S", "text": "", "reply": "S: начало", "question": "Что здесь?",
@@ -151,32 +180,38 @@ ITEM = {"rev": 1, "t": "00:00:10", "speaker": "S", "text": "", "reply": "S: на
 @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
 class Page(unittest.TestCase):
     def test_partner_place_played_in_shared_sound_counts_there(self):
+        # место соседа из одного слова: t1 == t2 — начало слова, в связи t2 — конец его звучания (T369-1)
         a = dict(ITEM, id="r1", t1=10.0, t2=10.5, clip="clips/r1.r1.mp3", clip_t1=1.5, clip_t2=2.0,
-                 listen_with=[{"id": "r2", "t1": 3.0, "t2": 3.5}])
-        b = dict(ITEM, id="r2", t1=11.5, t2=12.0, clip="clips/r2.r1.mp3", clip_t1=3.0, clip_t2=3.5,
-                 listen_with=[{"id": "r1", "t1": 1.5, "t2": 2.0}])
+                 listen_with=[{"id": "r2", "rev": 1, "t1": 3.0, "t2": 3.6}])
+        b = dict(ITEM, id="r2", t1=11.5, t2=11.5, clip="clips/r2.r1.mp3", clip_t1=3.0, clip_t2=3.0,
+                 listen_with=[{"id": "r1", "rev": 1, "t1": 1.5, "t2": 2.0}])
         moved = dict(b, id="r3", t1=30.0, t2=30.5)          # место соседа сдвинулось: связь не показывается
-        far = dict(a, id="r4", listen_with=[{"id": "r3", "t1": 3.0, "t2": 3.5}])
+        far = dict(a, id="r4", listen_with=[{"id": "r3", "rev": 1, "t1": 3.0, "t2": 3.5}])
+        newer = dict(b, id="r5", rev=2)                     # T369-2: звук нарезан для прежней редакции соседа
+        old_link = dict(a, id="r6", listen_with=[{"id": "r5", "rev": 1, "t1": 3.0, "t2": 3.6}])
         body = r'''
 const events = [];
 api = {voiceMode: null, async event(e) { events.push(e); return {}; }, async answer() { return {}; }};
 man = {version: "v1", items: %s, heard_ids: []};
-const [A, B, , D] = man.items;
-const cA = card(A), cB = card(B), cD = card(D);
+const [A, B, , D, , F] = man.items;
+const cA = card(A), cB = card(B), cD = card(D), cF = card(F);
 document.querySelectorAll = () => [cA, cB];
 const text = (c) => (c.querySelector(".listen-with") || {}).textContent || "";
 if (!text(cA).startsWith("Слушается вместе с карточкой №2")) throw Error("A: " + text(cA));
 if (!text(cB).startsWith("Слушается вместе с карточкой №1")) throw Error("B: " + text(cB));
 if (text(cD)) throw Error("сдвинутое место показано соседом: " + text(cD));
+if (text(cF)) throw Error("другая редакция соседа показана соседом: " + text(cF));
 const listen = (c) => c.querySelectorAll("button.opt").filter(x => "listen" in x.dataset)[0];
 const au = cA.querySelector("audio");
 au.played = {length: 1, start: () => 1.4, end: () => 2.1}; au.fire("timeupdate");
 if (listen(cA).disabled || !listen(cB).disabled) throw Error("своё место открыло соседа раньше времени");
+au.played = {length: 1, start: () => 0, end: () => 3.3}; au.fire("timeupdate");
+if (!listen(cB).disabled) throw Error("засчитано начало однословного места соседа");
 au.played = {length: 1, start: () => 0, end: () => 4.0}; au.fire("timeupdate");
 if (listen(cB).disabled) throw Error("место соседа проиграно, а его кнопка закрыта");
 const heard = events.filter(e => e.type === "place_heard").map(e => e.id || e.card || JSON.stringify(e));
 if (heard.length !== 2) throw Error("place_heard: " + JSON.stringify(events));
-''' % json.dumps([a, b, moved, far], ensure_ascii=False)
+''' % json.dumps([a, b, moved, far, newer, old_link], ensure_ascii=False)
         out = card_page(body)
         self.assertEqual(out.returncode, 0, out.stderr)
 

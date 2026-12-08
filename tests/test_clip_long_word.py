@@ -51,20 +51,20 @@ class ClipCoversPlaceWords(unittest.TestCase):
 
     def test_long_single_word_is_cut_to_its_end(self):
         card, calls = self.build(_data(13.56))
-        # «модели распознали по-разному» без наложения — PAD_CLEAN: 1 с до места, 3 с после конца слова
-        self.assertEqual(calls, [(9.0, 16.56)])
+        # без наложения — PAD_DEFAULT: 1,5 с до места, 3,5 с после конца слова
+        self.assertEqual(calls, [(8.5, 17.06)])
         # место в манифесте прежнее: начало слова; положение места внутри клипа — от начала клипа
         self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
-        self.assertEqual((card["clip_t1"], card["clip_t2"]), (1.0, 1.0))
+        self.assertEqual((card["clip_t1"], card["clip_t2"]), (1.5, 1.5))
 
     def test_short_word_clip_ends_at_its_end(self):
         card, calls = self.build(_data(10.3))
-        self.assertEqual(calls, [(9.0, 13.3)])
+        self.assertEqual(calls, [(8.5, 13.8)])
         self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
 
     def test_word_end_60_seconds_later_is_capped(self):
         card, calls = self.build(_data(70.0))
-        self.assertEqual(calls, [(9.0, 10.0 + review_pack.MAX_WORD_TAIL + 3.0)])
+        self.assertEqual(calls, [(8.5, 10.0 + review_pack.MAX_WORD_TAIL + 3.5)])
         self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
 
     def test_card_fingerprint_does_not_depend_on_word_end(self):

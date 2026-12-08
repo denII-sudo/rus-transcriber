@@ -201,11 +201,12 @@ audio{width:100%;height:36px}
     c.querySelectorAll("button.opt[data-listen]").forEach(b => { b.disabled = false; b.title = ""; });
     const h = c.querySelector(".listen-hint"); if (h) h.remove();
   }
-  // место соседней карточки в общем звуке (listen_with) — та же карточка, если её место не сдвинулось
-  // с тех пор, как звук нарезан (сверка по времени места в записи)
+  // место соседней карточки в общем звуке (listen_with: t1 — начало места, t2 — конец его звучания) — только та
+  // редакция соседа, для которой звук нарезан, и место не сдвинулось (сверка по началу места в записи)
   const listenPartners = (it) => (it.listen_with || []).map(w => {
     const p = (man.items || []).find(x => x.id === w.id), base = Number(it.t1) - Number(it.clip_t1);
-    const same = p && Math.abs(base + Number(w.t1) - Number(p.t1)) < 0.05 && Math.abs(base + Number(w.t2) - Number(p.t2)) < 0.05;
+    const same = p && revOf(p) === Number(w.rev) && Math.abs(base + Number(w.t1) - Number(p.t1)) < 0.05 &&
+      Number(w.t2) >= Number(w.t1);
     return same ? {w, p} : null;
   }).filter(Boolean);
   const listenNo = (id) => (man.items || []).findIndex(x => x.id === id) + 1;   // номер карточки, как в шапке
