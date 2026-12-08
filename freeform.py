@@ -885,13 +885,13 @@ def card_edits(item, answer, words, names, corpus=frozenset(), vocab_words=froze
 
 
 # ---------- 7. несколько карточек ----------
-def plan(manifest, answers, data, vocab_words=()):
+def plan(manifest, answers, data, vocab_words=(), numbers=None):
     """manifest — пакет; answers — {id: ответ} со свободным текстом (kind free/text) или «только имя».
     data — стенограмма. -> (правки слов, отчёт по карточкам, закрытые места {id: через}, конфликты)."""
     # Н-9, П1: у слова — открытое место, в которое оно входит (предупреждение о дубле называет его карточку)
-    # T366-2: человек видит номер карточки №N (review_answers.card_order), не id места; место вне пакета не называется
-    from review_answers import card_order
-    numbers = card_order(manifest)
+    # T366-2: человек видит номер карточки №N (numbers — review_answers.card_order от вызывающего: импорт был бы кругом),
+    # не id места; место вне пакета не называется
+    numbers = numbers or {}
     card_of = {wid: r["id"] for r in data.get("review") or [] if T.place_open(r) and r["id"] in numbers
                for wid in r.get("word_ids") or []}
     words = []
