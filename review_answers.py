@@ -1206,22 +1206,16 @@ def card_order(man):
     return {it.get("id"): n for n, it in enumerate((man or {}).get("items") or [], 1)}
 
 
-_CARD_ID_IN_TEXT = re.compile(r"(?<![\w(№])(r\d+)\b")
+# id карточки, названный в тексте программы («карточка r2»); часть имени файла (clips/r1.r2.mp3) — не id
+_CARD_ID_IN_TEXT = re.compile(r"(?<![\w./\\])(r\d+)\b(?!\.\w)")
 
 
 def numbered(obj, man):
     """Ответ агенту о карточках пакета man — с номером каждой карточки, видимым человеку на странице: словарь с id
-    карточки получает первым поле card_no (№N); текст, где карточка названа id, — «№N (rN)»; голый id (его агент
-    передаёт программе обратно) остаётся как есть. Ответ-словарь получает card_numbers {id: N} всех названных карточек.
-    Так агент называет человеку карточку только номером со страницы."""
+    карточки получает первым поле card_no (№N); ответ-словарь — card_numbers {id: N} всех карточек, названных в нём
+    id (в полях, ключах или тексте). Строки не переписываются (T366-1: пути клипов, слова стенограммы и тексты
+    возвращаются байт в байт). Так агент называет человеку карточку только номером со страницы."""
     nums, seen = card_order(man), {}
-
-    def name(m):
-        n = nums.get(m.group(1))
-        if n is None:
-            return m.group(0)
-        seen[m.group(1)] = n
-        return f"№{n} ({m.group(1)})"
 
     def walk(x):
         if isinstance(x, dict):
@@ -1237,10 +1231,9 @@ def numbered(obj, man):
         if isinstance(x, (list, tuple)):
             return [walk(v) for v in x]
         if isinstance(x, str):
-            if x in nums:
-                seen[x] = nums[x]
-                return x
-            return _CARD_ID_IN_TEXT.sub(name, x)
+            for aid in _CARD_ID_IN_TEXT.findall(x):
+                if aid in nums:
+                    seen[aid] = nums[aid]
         return x
 
     res = walk(obj)

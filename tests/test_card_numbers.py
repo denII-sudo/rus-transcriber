@@ -130,12 +130,17 @@ class AgentAnswersNumbered(unittest.TestCase):
         self.assertEqual(missed, [])
 
     def test_rt_commands_about_cards_go_through_card_numbered(self):
+        """T366-3: каждый вызов о карточках в rt.py — сразу внутри card_numbered, в out(...) или в переменную."""
         tree = ast.parse((PROJECT / "rt.py").read_text(encoding="utf-8"))
-        bare = []
-        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "out"):
-            inner = _calls(call) - {"out"}
-            if inner & CARD_CALLS and "card_numbered" not in inner:
+        parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        bare, found = [], 0
+        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call) and _calls(n) & CARD_CALLS
+                     and (n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)) in CARD_CALLS):
+            found += 1
+            up = parent.get(call)
+            if not (isinstance(up, ast.Call) and "card_numbered" == getattr(up.func, "attr", getattr(up.func, "id", None))):
                 bare.append(call.lineno)
+        self.assertGreaterEqual(found, 5)
         self.assertEqual(bare, [])
 
     def test_instructions_tell_agent_to_name_cards_by_number(self):
@@ -175,21 +180,27 @@ class NumberedReport(six.Case):
             for d in dicts:
                 self.assertEqual(next(iter(d)), "card_no", d)
                 self.assertEqual(d["card_no"], nums[d["id"]], d)
-            for text in texts:
-                for rid in re.findall(r"\b(r\d+)\b", text):
+            for text in texts:                            # id, названный в тексте, — в сводке с номером
+                for rid in re.findall(r"(?<![\w./])(r\d+)\b", text):
                     if rid in nums:
-                        self.assertIn(f"№{nums[rid]} ({rid})", text)
+                        self.assertEqual(rep["card_numbers"].get(rid), nums[rid], text)
             self.assertEqual(rep["card_numbers"]["r4"], 1)
 
-    def test_numbered_keeps_bare_ids_and_names_ids_in_text(self):
-        man = {"items": [{"id": "r9"}, {"id": "r2"}]}
-        out = review_pack.numbered({"changed": ["r2"], "text": "карточкой r2 и r9; r77 чужая",
-                                    "rows": [{"id": "r9", "card": "added"}]}, man)
+    def test_numbered_keeps_strings_and_lists_named_ids(self):
+        """T366-1: строки не переписываются — путь клипа, слова стенограммы и тексты байт в байт; номер — card_no
+        у карточки и card_numbers для id, названных в тексте (часть имени файла — не id)."""
+        man = {"items": [{"id": "r9"}, {"id": "r2"}, {"id": "r1"}]}
+        src = {"changed": ["r2"], "text": "карточкой r2 и r9; r77 чужая",
+               "rows": [{"id": "r9", "card": "added", "clip": "clips/r1.r2.mp3", "words": "сказал r2 вслух"}]}
+        raw = json.dumps(src, ensure_ascii=False)
+        out = review_pack.numbered(src, man)
+        self.assertEqual(json.dumps(src, ensure_ascii=False), raw, "numbered изменил исходный ответ")
         self.assertEqual(out["changed"], ["r2"])
-        self.assertEqual(out["text"], "карточкой №2 (r2) и №1 (r9); r77 чужая")
-        self.assertEqual(out["rows"], [{"card_no": 1, "id": "r9", "card": "added"}])
+        self.assertEqual(out["text"], "карточкой r2 и r9; r77 чужая")
+        self.assertEqual(out["rows"], [{"card_no": 1, "id": "r9", "card": "added", "clip": "clips/r1.r2.mp3",
+                                        "words": "сказал r2 вслух"}])
         self.assertEqual(out["card_numbers"], {"r9": 1, "r2": 2})
-        self.assertEqual(review_pack.numbered("отказ: карточка №2 (r2)", man), "отказ: карточка №2 (r2)")
+        self.assertEqual(review_pack.numbered("путь clips/r1.r2.mp3", man), "путь clips/r1.r2.mp3")
 
 
 if __name__ == "__main__":
