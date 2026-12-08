@@ -1198,7 +1198,7 @@ def outcome_cause(remembered, stale):
     return SOURCE_UNAVAILABLE_CAUSE if stale else None
 
 
-def card_numbers(man):
+def card_order(man):
     """{id карточки: номер} — единственный источник номера карточки (слово владельца 08.12.2026: «ВСЕГДА НУМЕРОВАТЬ
     КАРТОЧКИ»): место карточки в items пакета с 1. Тот же номер «№N» страница (cards.html, cardNo) ставит первым в
     шапке карточки. Список items только дополняется: заменённая карточка остаётся на своём месте, новая — в конец
@@ -1214,7 +1214,7 @@ def numbered(obj, man):
     карточки получает первым поле card_no (№N); текст, где карточка названа id, — «№N (rN)»; голый id (его агент
     передаёт программе обратно) остаётся как есть. Ответ-словарь получает card_numbers {id: N} всех названных карточек.
     Так агент называет человеку карточку только номером со страницы."""
-    nums, seen = card_numbers(man), {}
+    nums, seen = card_order(man), {}
 
     def name(m):
         n = nums.get(m.group(1))
@@ -1259,7 +1259,7 @@ def answer_states_of(store, man, outcome_details=True, stale=None):
     events = store.get("application_events") or []
     snapshots = store.get("undo_snapshots") or {}
     items = {it.get("id"): it for it in (man or {}).get("items") or []}
-    cards = card_numbers(man)
+    cards = card_order(man)
     rejected_keeps = {r.get("id"): r for r in store.get("rejected") or [] if r.get("kind") == "keep"}
     out = {}
     for aid, answer in (store.get("answers") or {}).items():

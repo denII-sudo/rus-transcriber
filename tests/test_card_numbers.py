@@ -1,6 +1,6 @@
 """Сторож номера карточки (слово владельца 08.12.2026: «ВСЕГДА НУМЕРОВАТЬ КАРТОЧКИ», «НОМЕРА ДЛЯ ВАС А НЕ ДЛЯ МЕНЯ»).
 
-Номер карточки №N — место карточки в пакете с 1, одна функция: `review_answers.card_numbers` в программе и `cardNo` на
+Номер карточки №N — место карточки в пакете с 1, одна функция: `review_answers.card_order` в программе и `cardNo` на
 странице. Тест падает, если:
 - на странице хоть одна карточка отрисована без номера первым в шапке — при обоих фильтрах и во всех состояниях;
 - номер на странице расходится с отчётом «Применить» или списком перед ним;
@@ -82,7 +82,7 @@ class PageNumbers(unittest.TestCase):
 
 
 class OneSourceOfNumber(unittest.TestCase):
-    """Номер карточки считается только в card_numbers (программа) и cardNo (страница)."""
+    """Номер карточки считается только в card_order (программа) и cardNo (страница)."""
 
     def test_page_counts_number_only_in_card_no(self):
         script = HTML.split("<script>", 1)[1]
@@ -90,7 +90,7 @@ class OneSourceOfNumber(unittest.TestCase):
                 if re.search(r"(indexOf|findIndex)\([^;]*\)\s*\+\s*1|\.card\s*\|\|", line)]
         self.assertEqual([r for r in rows if not r.startswith("const cardNo = ")], [])
 
-    def test_program_counts_number_only_in_card_numbers(self):
+    def test_program_counts_number_only_in_card_order(self):
         rows = []
         for path in sorted(PROJECT.glob("*.py")):
             lines = path.read_text(encoding="utf-8").splitlines() + [""]
@@ -152,7 +152,7 @@ class NumberedReport(six.Case):
         qs[0] = {"id": "r4", "question": "Проверьте", "options": [AS_IS, {"label": "Заменить", "decision": {"text": "тот"}}]}
         with files(qs=qs) as (jp, md, version):
             man = review_pack.manifest(jp)
-            nums = review_pack.card_numbers(man)
+            nums = review_pack.card_order(man)
             self.assertEqual(nums, {"r4": 1, "r3": 2, "r2": 3, "r1": 4})
             self.press(jp, version, "Заменить", "r4")
             self.press(jp, version, "Оставить как есть", "r2")
