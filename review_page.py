@@ -454,10 +454,14 @@ def recut_clip(json_path, rel):
     if rel is None or not _cut_elsewhere(json_path, man):
         return None
     items = [it for it in man.get("items") or [] if isinstance(it, dict) and it.get("clip") == rel]
-    pd = P.pack_dir(json_path)
-    out = pd / rel
-    if not items or (pd / "clips").resolve() not in out.resolve().parents:
+    if not items:
         return None
+    # путь — из manifest (ссылка карточки), не из адреса запроса; и он только внутри <папка пакета>/clips
+    clips = os.path.realpath(P.pack_dir(json_path) / "clips")
+    out = os.path.realpath(os.path.join(clips, *PurePosixPath(items[0]["clip"]).parts[1:]))
+    if not out.startswith(clips + os.sep):
+        return None
+    out = Path(out)
     import transcript as T
     data = T.load(json_path)
     src, found = _audio(data)
