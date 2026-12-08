@@ -377,8 +377,8 @@ class CloudTests(Case):
 
 
     def test_cloud_manifest_keeps_page_marks_without_paths(self):
-        """Различимость страниц (PD‑5): ключ цвета и длительность записи уходят в облачный manifest; ключ — хэш, не путь;
-        имя папки данных (метка установки) остаётся на ноутбуке."""
+        """Различимость страниц (PD‑5): номер цвета и длительность записи уходят в облачный manifest; ключ (хэш пути,
+        O367-3) и имя папки данных (метка установки) остаются на ноутбуке."""
         with files() as (jp, md, version):
             man = review_pack.manifest(jp)
             self.assertRegex(man["page_key"], r"^[0-9a-f]{12}$")
@@ -387,8 +387,10 @@ class CloudTests(Case):
             bundle = review_pack.cloud_bundle(jp)
             raw = (review_pack.pack_dir(jp) / bundle["files"]["manifest.json"]).read_text(encoding="utf-8")
             cloud = json.loads(raw)
-            self.assertEqual((cloud["page_key"], cloud["duration"]), (man["page_key"], "00:00:30"))
+            self.assertEqual((cloud["page_color"], cloud["duration"]), (man["page_color"], "00:00:30"))
             self.assertNotIn("install_label", cloud)
+            self.assertNotIn("page_key", cloud)
+            self.assertNotIn(man["page_key"], raw)
             self.assertNotIn(settings.paths.DATA_DIR.name, raw)
             self.assertIn(cloud["page_color"], range(review_pack.PAGE_COLORS))
             review_pack.upsert_cards(jp, [question("r2", "дальнейшем")], why="тест")

@@ -192,6 +192,11 @@ class PageKey(unittest.TestCase):
             self.assertEqual(review_pack.page_color({}, "key6"), got[0])
             (data_dir / review_pack.PAGE_COLORS_FILE).write_text("не json", encoding="utf-8")
             self.assertEqual(review_pack.page_color({}, "key7"), 0, "испорченный список — как пустой")
+            # O367-1: битый UTF-8 и сбой записи сборку не роняют
+            (data_dir / review_pack.PAGE_COLORS_FILE).write_bytes(bytes([0xFF, 0xFE, 0x5B, 0x80]))
+            self.assertEqual(review_pack.page_color({}, "key8"), 0, "битый UTF-8 — как пустой список")
+            with mock.patch.object(review_pack, "_write", side_effect=PermissionError("занято")):
+                self.assertIsNone(review_pack.page_color({}, "key9"), "сбой записи — без номера, цвет по ключу")
 
     def test_date_and_duration_only_when_known(self):
         pd = pathlib.Path(_TMP) / "job.review"

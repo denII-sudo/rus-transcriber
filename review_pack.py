@@ -576,24 +576,32 @@ def page_color(old_man, page_key):
     """AL367-3: номер цвета страницы (0…PAGE_COLORS-1) — при сборке пакета, чтобы рядом открытые страницы не совпали
     цветом. Пересборка того же пакета — прежний номер (из прежнего manifest или из списка выданных по ключу).
     Новый пакет — первый номер, не занятый последними PAGE_COLORS пакетами этой папки данных (если заняты все —
-    номер самого давнего из них). Список выданных — paths.DATA_DIR/PAGE_COLORS_FILE; его не прочесть — None:
-    страница возьмёт цвет по ключу, как у старого пакета."""
+    номер самого давнего из них). Список выданных — paths.DATA_DIR/PAGE_COLORS_FILE. O367-1: цвет никогда не мешает
+    сборке — любой сбой чтения или записи списка (в том числе битый UTF-8) — None: страница возьмёт цвет по ключу."""
     old = (old_man or {}).get("page_color")
     if isinstance(old, int) and 0 <= old < PAGE_COLORS:
         return old
+    try:
+        return _next_page_color(page_key)
+    except Exception:
+        return None
+
+
+def _next_page_color(page_key):
     import paths
     path = paths.DATA_DIR / PAGE_COLORS_FILE
-    recent = [r for r in (_read(path, []) if path.exists() else []) if isinstance(r, list) and len(r) == 2
-              and isinstance(r[1], int) and 0 <= r[1] < PAGE_COLORS]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    except (OSError, ValueError):                # ValueError: и битый JSON, и битый UTF-8
+        raw = []
+    recent = [r for r in raw if isinstance(r, list) and len(r) == 2
+              and isinstance(r[1], int) and 0 <= r[1] < PAGE_COLORS] if isinstance(raw, list) else []
     known = [c for k, c in recent if k == page_key]
     if known:
         return known[-1]
     last = [c for _, c in recent[-PAGE_COLORS:]]
     color = next((c for c in range(PAGE_COLORS) if c not in last), last[0] if last else 0)
-    try:
-        _write(path, (recent + [[page_key, color]])[-PAGE_COLORS * 4:])
-    except (OSError, RuntimeError):
-        return None
+    _write(path, (recent + [[page_key, color]])[-PAGE_COLORS * 4:])
     return color
 
 
@@ -636,9 +644,6 @@ def _build_write(json_path, data, pd, clips_dir, out, skipped, version, man):
     if guard["waiting"]:
         raise RebuildRefused(guard["waiting"])
     old = ans.get("manifest") or {}
-    color = page_color(old, man.get("page_key"))
-    if color is not None:
-        man["page_color"] = color
     if man.get("portion") and old.get("recording_id") == data.get("recording_id"):
         why = portion_gate(ans, old, data)
         if why:
@@ -648,6 +653,9 @@ def _build_write(json_path, data, pd, clips_dir, out, skipped, version, man):
             "review_revision": data.get("review_revision")}:
         import storage
         raise storage.Conflict("recording changed while building review pack")
+    color = page_color(old, man.get("page_key"))   # O367-4: после проверок — когда сборка точно идёт
+    if color is not None:
+        man["page_color"] = color
     if ans.get("version") != version:          # прежние ответы — к прежним вопросам; храним для истории
         expected_versions = ans.get("_expected_versions")
         # прослушанные отрезки — факт о звуке записи, не о вопросах: переходят в новый пакет (раздел 10)
@@ -1438,7 +1446,8 @@ def cloud_bundle(json_path, artifact_url=None):
                heard_ids=heard_ids(store, man))
     out.pop("job_json", None)                        # пути ноутбука в облако не нужны
     out.pop("audio_sha256", None)                    # отпечаток звука нужен только ноутбуку
-    out.pop("install_label", None)                   # имя папки данных — примета ноутбука; цвет облаку даёт page_key
+    out.pop("install_label", None)                   # имя папки данных — примета ноутбука
+    out.pop("page_key", None)                        # O367-3: хэш пути — тоже; облаку цвет даёт page_color
     cd = pd / "cloud"
     cd.mkdir(exist_ok=True)
     _write(cd / "manifest.json", out)
