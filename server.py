@@ -1239,7 +1239,8 @@ def _local_voice_tool():
 @mcp.tool()
 def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: bool = False,
                       minutes: float | str | None = None) -> str:
-    """Собирает пакет разбора сомнительных мест: клипы (3,5 с до места, 1,5 с после) (mp3 моно 64 кбит/с).
+    """Собирает пакет разбора сомнительных мест: клипы (mp3 моно 64 кбит/с) с запасом до и после места по его
+    причинам; соседние места сборки — общий звук до 15 с (docs/guide-cards.md, «Звук карточки»).
     Manifest хранится в файле для legacy или в SQLite для SQLite-записи. Целиком запись никуда не уходит.
 
     items — вопросы клиента по местам из review_items, в переданном порядке; без items — нейтральные вопросы

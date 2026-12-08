@@ -2,14 +2,16 @@
 хранятся в базе записей.
 
 Папка пакета: <подпапка результатов>/<имя записи>[.tag].review/
-    clips/r5.mp3    клип места: 3,5 с до и 1,5 с после (mp3, моно, 64 кбит/с — играет везде, и на iPhone);
+    clips/r5.mp3    клип места: запас до и после по причинам места, соседние места — общий звук (place_pads,
+                    _listen_groups; mp3, моно, 64 кбит/с — играет везде, и на iPhone);
                     заменённая или дописанная карточка — clips/r5.r2.mp3 (upsert_cards)
     voice/          голосовые ответы (локальная страница и перенесённые из облака)
     cards.html      страница карточек (та же, что публикуется в облако)
 
 Элемент manifest:
     id, rev (редакция карточки, с 1), t (чч:мм:сс), t1/t2 (время места в записи), clip (null — без звука),
-    clip_t1/clip_t2 (место внутри клипа), history (прежние редакции с их ответами),
+    clip_t1/clip_t2 (место внутри клипа), pad (запас до и после места, с), listen_with (места других карточек
+    той же сборки в этом клипе: [{id, t1, t2}] внутри клипа), history (прежние редакции с их ответами),
     speaker, text, reply (реплика с ⟦…⟧), before/after, reasons, voices,
     question, options [{label, decision: {speaker | text | status, note}}], recommended (номер варианта).
 Ответ:
@@ -127,8 +129,19 @@ from review_answers import (  # noqa: F401
     undo_unavailable_text,
 )
 
-PAD_BEFORE = 3.5     # клип начинается за 3,5 с до места (было 1,5)
-PAD_AFTER = 1.5
+# П2-9 (владелец 08.12: «больше после слова — меньше до», «по контексту»; числа — по пробной песочнице, PR):
+# запас звука до места и после конца его звучания — по причинам места. Шум у мест программа не мерит.
+PAD_CLEAN = (1.0, 3.0)      # «модель не уверена», «модели распознали по-разному» без наложения: чистая речь
+PAD_DEFAULT = (1.5, 3.5)    # пропуск, род глагола, противоречие, сбой прохода и прочие
+PAD_OVERLAP = (3.0, 4.0)    # «говорят одновременно», «голоса близки»: нужно слышать и кто говорил до места
+CLEAN_REASONS = frozenset({"conf", "asr"})
+OVERLAP_REASONS = frozenset({"overlap", "voice"})
+# край клипа посреди слова сдвигается к границе этого слова, если до неё не дальше 1 с: слово слышно целиком
+SNAP_MAX = 1.0
+# соседние места карточек одной сборки — общий звук: между ними не больше 3 слов и 3 с, а клип не длиннее 15 с
+JOIN_WORDS = 3
+JOIN_GAP = 3.0
+MAX_SHARED_CLIP = 15.0
 # конец звука места не дальше t2 + 5 с: слово до 5 с слышно целиком (самое длинное в пробной песочнице — 3,56 с),
 # а ошибочный конец слова не растянет клип на десятки секунд (O363-1)
 MAX_WORD_TAIL = 5.0
@@ -196,10 +209,10 @@ def _ffmpeg():
     return exe
 
 
-def cut_clip(src, t1, t2, out):
-    """Клип от t1 − PAD_BEFORE до t2 + PAD_AFTER; t2 здесь — конец звучания места (_clip_end), не t2 карточки."""
-    s = max(0.0, t1 - PAD_BEFORE)
-    subprocess.run([_ffmpeg(), "-y", "-loglevel", "error", "-ss", f"{s:.2f}", "-to", f"{t2 + PAD_AFTER:.2f}",
+def cut_clip(src, start, stop, out):
+    """Клип записи от start до stop (с запасом уже: _clip_range, _listen_groups). -> начало клипа в записи."""
+    s = max(0.0, start)
+    subprocess.run([_ffmpeg(), "-y", "-loglevel", "error", "-ss", f"{s:.2f}", "-to", f"{stop:.2f}",
                     "-i", str(src), "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "64k", str(out)],
                    check=True)
     return s
@@ -337,7 +350,7 @@ def contradiction_cards(json_path, ids, why="противоречие"):
 
 def _card(T, data, it, q, context):
     """Карточка пакета для места it по вопросу q — без клипа; одна для build и upsert_cards.
-    -> (карточка, (t1, t2, конец звука места)) или (None, причина пропуска)."""
+    -> (карточка, (t1, t2, начало и конец клипа места, конец звучания места)) или (None, причина пропуска)."""
     from priority import card_priority
 
     opts = q.get("options") or []
@@ -425,12 +438,80 @@ def _card(T, data, it, q, context):
         clip_words += [w for _si, _k, w in T.pause_words(data, *gap)]
     elif listen:
         clip_words += T._interval_words(data, *listen)
-    return manifest_item, (t1, t2, _clip_end(t2, clip_words))
+    pad = place_pads(it)
+    manifest_item["pad"] = list(pad)
+    end = _clip_end(t2, clip_words)
+    return manifest_item, (t1, t2, *_clip_range(data, t1, end, pad), end)
+
+
+def place_pads(it):
+    """Запас звука (до, после) места по его причинам (П2-9): наложение или близкие голоса — больше и до места,
+    чистая речь («не уверена», «распознали по-разному») — короче, остальное — PAD_DEFAULT. После — всегда больше."""
+    reasons = set(it.get("reasons") or [])
+    if reasons & OVERLAP_REASONS:
+        return PAD_OVERLAP
+    if reasons and reasons <= CLEAN_REASONS and not it.get("asr_problem") and not it.get("contradiction"):
+        return PAD_CLEAN
+    return PAD_DEFAULT
+
+
+def _timed_words(data):
+    out = []
+    for seg in data.get("segments") or []:
+        for w in seg.get("words") or []:
+            s, e = w.get("s"), w.get("e")
+            if all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in (s, e)):
+                out.append((float(s), float(e)))
+    return out
+
+
+def _clip_range(data, t1, end, pad):
+    """Отрезок клипа места: t1 − до … end + после; край посреди слова — к границе слова, не дальше SNAP_MAX."""
+    start, stop = max(0.0, t1 - pad[0]), end + pad[1]
+    for s, e in _timed_words(data):
+        if s < start < e and start - s <= SNAP_MAX:
+            start = s
+        if s < stop < e and e - stop <= SNAP_MAX:
+            stop = e
+    return round(start, 2), round(stop, 2)
+
+
+def _listen_groups(data, parts):
+    """П2-9: соседние места карточек одной сборки слушаются одним звуком. parts — [(карточка, times)].
+    Места соседние, если между концом звучания одного и началом другого не больше JOIN_WORDS слов и JOIN_GAP с;
+    общий клип группы — от начала первого до конца последнего, не длиннее MAX_SHARED_CLIP (иначе новая группа).
+    -> times для нарезки по порядку parts; карточкам группы пишется listen_with (места других внутри клипа)."""
+    words = _timed_words(data)
+    order = sorted(range(len(parts)), key=lambda n: (parts[n][1][0], parts[n][1][1]))
+    groups = []
+    for n in order:
+        t1 = parts[n][1][0]
+        if groups:
+            g = groups[-1]
+            sound_end = max(parts[m][1][4] for m in g)       # конец звучания мест группы (_clip_end)
+            between = sum(1 for s, e in words if s >= sound_end - 0.01 and e <= t1 + 0.01)
+            span = max(parts[m][1][3] for m in g + [n]) - min(parts[m][1][2] for m in g + [n])
+            if between <= JOIN_WORDS and t1 - sound_end <= JOIN_GAP and span <= MAX_SHARED_CLIP:
+                g.append(n)
+                continue
+        groups.append([n])
+    out = [times for _item, times in parts]
+    for g in groups:
+        if len(g) < 2:
+            continue
+        start = min(parts[m][1][2] for m in g)
+        stop = max(parts[m][1][3] for m in g)
+        for m in g:
+            item, (t1, t2, _start, _stop, end) = parts[m]
+            out[m] = (t1, t2, start, stop, end)
+            item["listen_with"] = [{"id": parts[o][0]["id"], "t1": round(parts[o][1][0] - max(0.0, start), 2),
+                                    "t2": round(parts[o][1][1] - max(0.0, start), 2)} for o in g if o != m]
+    return out
 
 
 def _clip_end(t2, words):
     """Конец звучания места для нарезки клипа: t2 или конец последнего слова места, что позже. У места из одного
-    слова t2 — начало слова, и слово длиннее PAD_AFTER иначе обрезалось бы (П2-4). t1/t2 карточки и её отпечаток
+    слова t2 — начало слова, и слово длиннее запаса после места иначе обрезалось бы (П2-4). t1/t2 карточки и её отпечаток
     от этого не меняются. Место без слов (пауза без слов) — t2, как раньше. Не дальше t2 + MAX_WORD_TAIL."""
     ends = [w.get("e") for w in words]
     ends = [float(e) for e in ends if isinstance(e, (int, float)) and not isinstance(e, bool) and math.isfinite(e)]
@@ -439,17 +520,20 @@ def _clip_end(t2, words):
 
 def _attach_clip(item, times, src, clip, pd, strict):
     """Нарезать клип карточки. strict (build) — ошибка наружу, как раньше; иначе карточка остаётся без звука."""
-    t1, t2, end = times
+    t1, t2, start, stop, _end = times
     try:
         if not src.is_file():
             raise RuntimeError(f"исходная запись не найдена: {src}")
-        s0 = cut_clip(src, t1, end, clip)
+        s0 = cut_clip(src, start, stop, clip)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         if strict:
             raise
         Path(clip).unlink(missing_ok=True)
         return item
     item.update(clip=Path(clip).relative_to(pd).as_posix(), clip_t1=round(t1 - s0, 2), clip_t2=round(t2 - s0, 2))
+    if item.get("listen_with") and s0 != max(0.0, start):     # отметки соседей — от начала клипа, как clip_t1
+        item["listen_with"] = [{**w, "t1": round(w["t1"] + max(0.0, start) - s0, 2),
+                                "t2": round(w["t2"] + max(0.0, start) - s0, 2)} for w in item["listen_with"]]
     return item
 
 
@@ -545,7 +629,7 @@ def build(json_path, items, base_url_note=None, portion=None):
 def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=None):
     import vocab
     context = vocab.priority_context(data)
-    out, skipped = [], []
+    out, skipped, parts = [], [], []
     listed = {q.get("id") for q in items}
     items = list(items) + [{"id": i["id"]} for i in data.get("review") or []
                            if T.contradiction_pending(i) and i.get("id") not in listed]
@@ -558,8 +642,9 @@ def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=N
         if manifest_item is None:
             skipped.append({"id": it["id"], "why": times})
             continue
-        clip = clips_dir / f"{len(out)}.mp3"
-        out.append(_attach_clip(manifest_item, times, src, clip, pd, strict=True))
+        parts.append((manifest_item, times))
+    for n, ((manifest_item, _own), times) in enumerate(zip(parts, _listen_groups(data, parts))):
+        out.append(_attach_clip(manifest_item, times, src, clips_dir / f"{n}.mp3", pd, strict=True))
     body = json.dumps(out, ensure_ascii=False, sort_keys=True)
     version = time.strftime("%Y%m%d%H%M%S-") + hashlib.sha1(body.encode()).hexdigest()[:6]
     man = {"version": version, "pack_rev": 0, "job_json": str(json_path), "audio": src.name,
@@ -934,7 +1019,7 @@ def _source_refresh(T, place, state, aid, stale):
 
 def _append_plan(T, data, man, store, cards, only=None, stale=frozenset()):
     """Какие карточки дописать или обновить. stale — карточки без версии стенограммы в базе (В-2).
-    -> ([(вопрос, карточка, (t1, t2, конец звука места))], skipped)."""
+    -> ([(вопрос, карточка, times как у _card)], skipped)."""
     import vocab
     context = vocab.priority_context(data)
     review = {it["id"]: it for it in data.get("review") or []}
@@ -1003,10 +1088,11 @@ def append_cards(json_path, cards, *, actor="model", only=None, portion=None):
                                  stale=source_unavailable_ids(man, transcript_revisions(json_path)))
     parts = []
     try:
-        for q, new, times in plan:
+        shared = _listen_groups(data, [(new, times) for _q, new, times in plan])
+        for (q, new, times), clip_times in zip(plan, shared):
             folder.mkdir(parents=True, exist_ok=True)
             tmp = folder / f"{new['id']}.{uuid.uuid4().hex}.part.mp3"
-            parts.append((q, _attach_clip(new, times, src, tmp, pd, strict=False), times, tmp))
+            parts.append((q, _attach_clip(new, clip_times, src, tmp, pd, strict=False), times, tmp))
         with recordings.operation_for_document(json_path, actor):
             with _answers_lock(json_path):
                 try:
