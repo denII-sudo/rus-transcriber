@@ -56,9 +56,15 @@ class ClipCoversPlaceWords(unittest.TestCase):
         self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
         self.assertEqual((card["clip_t1"], card["clip_t2"]), (3.5, 3.5))
 
-    def test_short_word_ends_after_its_end_plus_pad(self):
+    def test_short_word_clip_ends_at_its_end(self):
+        # cut_clip получает конец слова; PAD_AFTER добавляет он сам
         card, calls = self.build(_data(10.3))
         self.assertEqual(calls, [(10.0, 10.3)])
+        self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
+
+    def test_word_end_60_seconds_later_is_capped(self):
+        card, calls = self.build(_data(70.0))
+        self.assertEqual(calls, [(10.0, 10.0 + review_pack.MAX_WORD_TAIL)])
         self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
 
     def test_card_fingerprint_does_not_depend_on_word_end(self):
@@ -100,6 +106,11 @@ class ClipEnd(unittest.TestCase):
         self.assertEqual(review_pack._clip_end(1.0, words), 1.0)
         self.assertEqual(review_pack._clip_end(1.0, [{"s": 1.0, "e": 4.2}]), 4.2)
         self.assertEqual(review_pack._clip_end(5.0, [{"s": 1.0, "e": 4.2}]), 5.0)
+
+    def test_wrong_word_end_is_capped(self):
+        """O363-1: ошибочный конец слова (+60 с) не растягивает клип: не дальше t2 + MAX_WORD_TAIL."""
+        self.assertEqual(review_pack._clip_end(10.0, [{"s": 10.0, "e": 70.0}]), 10.0 + review_pack.MAX_WORD_TAIL)
+        self.assertEqual(review_pack._clip_end(10.0, [{"s": 10.0, "e": 14.9}]), 14.9)
 
 
 if __name__ == "__main__":

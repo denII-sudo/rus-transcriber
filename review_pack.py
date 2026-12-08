@@ -129,6 +129,9 @@ from review_answers import (  # noqa: F401
 
 PAD_BEFORE = 3.5     # клип начинается за 3,5 с до места (было 1,5)
 PAD_AFTER = 1.5
+# конец звука места не дальше t2 + 5 с: слово до 5 с слышно целиком (самое длинное в пробной песочнице — 3,56 с),
+# а ошибочный конец слова не растянет клип на десятки секунд (O363-1)
+MAX_WORD_TAIL = 5.0
 SR = 16000
 HERE = Path(__file__).resolve().parent
 
@@ -428,10 +431,10 @@ def _card(T, data, it, q, context):
 def _clip_end(t2, words):
     """Конец звучания места для нарезки клипа: t2 или конец последнего слова места, что позже. У места из одного
     слова t2 — начало слова, и слово длиннее PAD_AFTER иначе обрезалось бы (П2-4). t1/t2 карточки и её отпечаток
-    от этого не меняются. Место без слов (пауза без слов) — t2, как раньше."""
+    от этого не меняются. Место без слов (пауза без слов) — t2, как раньше. Не дальше t2 + MAX_WORD_TAIL."""
     ends = [w.get("e") for w in words]
     ends = [float(e) for e in ends if isinstance(e, (int, float)) and not isinstance(e, bool) and math.isfinite(e)]
-    return max([t2, *ends])
+    return min(max([t2, *ends]), t2 + MAX_WORD_TAIL)
 
 
 def _attach_clip(item, times, src, clip, pd, strict):
@@ -931,7 +934,7 @@ def _source_refresh(T, place, state, aid, stale):
 
 def _append_plan(T, data, man, store, cards, only=None, stale=frozenset()):
     """Какие карточки дописать или обновить. stale — карточки без версии стенограммы в базе (В-2).
-    -> ([(вопрос, карточка, (t1, t2))], skipped)."""
+    -> ([(вопрос, карточка, (t1, t2, конец звука места))], skipped)."""
     import vocab
     context = vocab.priority_context(data)
     review = {it["id"]: it for it in data.get("review") or []}
