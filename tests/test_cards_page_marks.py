@@ -1,0 +1,146 @@
+"""Различимость страниц карточек (08.12.2026, ops research/2026-12-08-pages-distinct, вариант «В», PD‑1…PD‑5).
+
+Заголовок вкладки «ч.N · запись · K без ответа», строка под заголовком без версии пакета, цвет страницы из ключа пакета
+(хэш папки пакета, без путей; старый пакет без ключа — по имени записи), метка установки — имя нестандартной папки
+данных. Страница — в Node.js с заглушкой документа; данные синтетические.
+"""
+import atexit
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+_TMP = tempfile.mkdtemp(prefix="rt-pagemarks-")
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
+if "paths" not in sys.modules:
+    os.environ["RUS_TRANSCRIBER_DATA"] = _TMP
+PROJECT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT))
+
+import paths  # noqa: E402
+import review_pack  # noqa: E402
+
+HTML = (PROJECT / "cards.html").read_text(encoding="utf-8")
+# header() и функции различимости страниц — до reloadManifest
+MARKS_SRC = "function header() {" + HTML.split("  function header() {", 1)[1].split("  async function reloadManifest(", 1)[0]
+
+
+def run_page(body):
+    stubs = r'''
+      const els = {};
+      const el = () => ({textContent: "", title: "", hidden: false, href: ""});
+      const $ = (id) => els[id] || (els[id] = el());
+      const vars = {};
+      global.document = {title: "", documentElement: {style: {setProperty: (k, v) => { vars[k] = v; }}}};
+      let LOCAL = true, man = null;
+    '''
+    wrapped = "(() => {\n" + body + "\n})();\n"
+    return subprocess.run([shutil.which("node")], input=stubs + MARKS_SRC + wrapped,
+                          capture_output=True, text=True, encoding="utf-8")
+
+
+@unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+class PageMarks(unittest.TestCase):
+    def check(self, body):
+        result = run_page(body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tab_title(self):
+        """PD‑2: порция первой, затем запись и сколько без ответа; без порции — запись первой."""
+        self.check(r'''
+          man = {audio: "встреча-5.m4a", version: "v1", items: [{id: "r1"}, {id: "r2"}, {id: "r3"}], portion: {number: 2}};
+          markPage(2);
+          if (document.title !== "ч.2 · встреча-5 · 2 без ответа") throw Error(document.title);
+          man.portion = undefined; markPage(0);
+          if (document.title !== "встреча-5 · 0 без ответа") throw Error(document.title);
+          if (!$("pin-text").textContent.startsWith("встреча-5")) throw Error($("pin-text").textContent);
+        ''')
+
+    def test_render_updates_tab_counter(self):
+        """Счётчик «без ответа» во вкладке обновляет render(), а не только загрузка страницы."""
+        render = HTML.split("  function render() {\n", 1)[1].split("\n  }\n", 1)[0]
+        self.assertIn("markPage(man.items.length - done)", render)
+
+    def test_sub_line_and_version_in_tooltip(self):
+        """Строка под заголовком: дата · длительность · порция · мест · метка установки; версия — только в подсказке."""
+        self.check(r'''
+          man = {audio: "a.wav", version: "20261208-abc", pack_rev: 2, items: [{id: "r1"}, {id: "r2"}],
+                 portion: {number: 3}, recorded_at: "2026-12-05", duration: "01:04:40", install_label: "data-pr2"};
+          header();
+          const t = $("sub").textContent;
+          if (t !== "05.12.2026 · 1 ч 05 мин · ч.3 · 2 мест · data-pr2") throw Error(t);
+          if (!$("sub").title.includes("20261208-abc") || !$("sub").title.includes("обновлялись: 2")) throw Error($("sub").title);
+          man = {audio: "a.wav", version: "v", items: [{id: "r1"}]};
+          header();
+          if ($("sub").textContent !== "1 мест") throw Error("нет даты и длительности — не показывать: " + $("sub").textContent);
+        ''')
+
+    def test_color_from_key_and_old_manifest_by_name(self):
+        """PD‑5: цвет из page_key; у старого пакета без ключа — по имени записи, одинаково при каждом открытии."""
+        self.check(r'''
+          man = {audio: "one.wav", items: [], page_key: "0123456789ab"};
+          const a = pageColor(); man.page_key = "ba9876543210"; const b = pageColor();
+          if (!PAGE_COLORS.includes(a) || !PAGE_COLORS.includes(b)) throw Error("цвет вне палитры");
+          const keys = new Set(); for (let i = 0; i < 64; i++) { man.page_key = i.toString(16).padStart(12, "0"); keys.add(pageColor()); }
+          if (keys.size < 6) throw Error("ключи почти не различаются цветом: " + keys.size);
+          delete man.page_key; const old1 = pageColor(), old2 = pageColor();
+          if (old1 !== old2 || !PAGE_COLORS.includes(old1)) throw Error("старый пакет без ключа");
+          markPage(0);
+          if (vars["--page"] !== old1) throw Error("цвет страницы не задан");
+          if (!$("page-icon").href.startsWith("data:image/svg+xml,") || !decodeURIComponent($("page-icon").href).includes(">O</text>"))
+            throw Error("значок вкладки: " + $("page-icon").href);
+        ''')
+
+    def test_palette_far_from_state_colors(self):
+        """Цвет — только метка: палитра 8 цветов, не совпадает с цветами состояний и не трогает рамки карточек."""
+        palette = json.loads(HTML.split("const PAGE_COLORS = ", 1)[1].split(";", 1)[0])
+        self.assertEqual(len(set(palette)), 8)
+        for state in ("#2f7d3a", "#a15c00", "#c0392b", "#0d6e5b", "#2c5aa0"):
+            self.assertNotIn(state, palette)
+        self.assertNotRegex(HTML, r"\.card[^{]*\{[^}]*var\(--page")
+
+    def test_pin_one_line_and_cards_clear_it(self):
+        """PD‑3: полоса — одна строка с многоточием, не выше 32 px; переход к карточке учитывает её высоту."""
+        pin = HTML.split(".pin{", 1)[1].split("}", 1)[0]
+        self.assertIn("position:fixed", pin)
+        self.assertLessEqual(int(pin.split("top:", 1)[1].split("px", 1)[0]) + int(pin.split("height:", 1)[1].split("px", 1)[0]), 32)
+        span = HTML.split(".pin span{", 1)[1].split("}", 1)[0]
+        for rule in ("white-space:nowrap", "overflow:hidden", "text-overflow:ellipsis"):
+            self.assertIn(rule, span)
+        self.assertRegex(HTML, r"\.card\{scroll-margin-top:(3[2-9]|[4-9]\d)px\}")
+
+
+class PageKey(unittest.TestCase):
+    def test_key_is_hash_without_path(self):
+        """Ключ цвета — хэш папки пакета: в нём нет частей пути; разные папки — разные ключи, одна папка — один."""
+        pd = pathlib.Path(_TMP) / "secret-user" / "job.review"
+        marks = review_pack.page_marks({}, pd)
+        self.assertRegex(marks["page_key"], r"^[0-9a-f]{12}$")
+        self.assertNotIn("secret-user", json.dumps(marks))
+        self.assertEqual(review_pack.page_marks({}, pd)["page_key"], marks["page_key"])
+        self.assertNotEqual(review_pack.page_marks({}, pd.parent / "other.review")["page_key"], marks["page_key"])
+
+    def test_install_label_only_for_non_standard_data_dir(self):
+        """PD‑1: метка установки — имя нестандартной папки данных; у стандартной — нет."""
+        pd = pathlib.Path(_TMP) / "job.review"
+        with mock.patch.object(paths, "DATA_DIR", pathlib.Path(_TMP) / "data-pr2"):
+            self.assertEqual(review_pack.page_marks({}, pd)["install_label"], "data-pr2")
+        with mock.patch.object(paths, "DATA_DIR", pathlib.Path(_TMP) / "rus-transcriber-data"):
+            self.assertNotIn("install_label", review_pack.page_marks({}, pd))
+
+    def test_date_and_duration_only_when_known(self):
+        pd = pathlib.Path(_TMP) / "job.review"
+        marks = review_pack.page_marks({"recorded_at": "2026-12-05T10:00:00+03:00", "duration": "00:52:10"}, pd)
+        self.assertEqual((marks["recorded_at"], marks["duration"]), ("2026-12-05", "00:52:10"))
+        marks = review_pack.page_marks({"recorded_at": "не знаю", "duration": None}, pd)
+        self.assertNotIn("recorded_at", marks)
+        self.assertNotIn("duration", marks)
+
+
+if __name__ == "__main__":
+    unittest.main()

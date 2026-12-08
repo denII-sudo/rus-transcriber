@@ -544,6 +544,28 @@ def build(json_path, items, base_url_note=None, portion=None):
         raise
 
 
+STANDARD_DATA_DIR = "rus-transcriber-data"
+
+
+def page_marks(data, pd):
+    """Различимость страниц карточек (08.12.2026, ops research/2026-12-08-pages-distinct, PD‑1, PD‑5) -> поля manifest:
+    page_key — ключ цвета страницы: хэш папки пакета (запись и установка), самого пути в manifest нет;
+    install_label — имя папки данных, если она не стандартная (две установки одной записи различимы текстом);
+    recorded_at (ГГГГ-ММ-ДД) и duration (ЧЧ:ММ:СС) — только если они уже есть в стенограмме, звук не читается."""
+    import paths
+    out = {"page_key": hashlib.sha256(os.path.normcase(str(Path(pd).resolve())).encode("utf-8")).hexdigest()[:12]}
+    label = paths.DATA_DIR.name
+    if label and label.lower() != STANDARD_DATA_DIR:
+        out["install_label"] = label
+    recorded = data.get("recorded_at")
+    if isinstance(recorded, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", recorded.strip()[:10]):
+        out["recorded_at"] = recorded.strip()[:10]
+    duration = data.get("duration")
+    if isinstance(duration, str) and re.fullmatch(r"\d{1,3}:\d{2}:\d{2}", duration.strip()):
+        out["duration"] = duration.strip()
+    return out
+
+
 def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=None):
     import vocab
     context = vocab.priority_context(data)
@@ -568,7 +590,7 @@ def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=N
            "audio_sha256": data.get("audio_sha256"),
            "recording_id": data.get("recording_id"), "source_revision": data.get("source_revision"),
            "speakers": data.get("speakers"), "created": _now(),
-           "clips_dir": clips_dir.relative_to(pd).as_posix(), "items": out}
+           "clips_dir": clips_dir.relative_to(pd).as_posix(), "items": out, **page_marks(data, pd)}
     if portion:
         man["portion"] = portion
     # в базе состояние пакета читается, проверяется и пишется под замком ответов: ответ, сохранённый страницей
@@ -1382,6 +1404,7 @@ def cloud_bundle(json_path, artifact_url=None):
                heard_ids=heard_ids(store, man))
     out.pop("job_json", None)                        # пути ноутбука в облако не нужны
     out.pop("audio_sha256", None)                    # отпечаток звука нужен только ноутбуку
+    out.pop("install_label", None)                   # имя папки данных — примета ноутбука; цвет облаку даёт page_key
     cd = pd / "cloud"
     cd.mkdir(exist_ok=True)
     _write(cd / "manifest.json", out)
