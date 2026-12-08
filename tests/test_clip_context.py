@@ -105,6 +105,9 @@ class SharedClip(unittest.TestCase):
         self.assertEqual(r1["answer_span"], [8.5, 13.9])     # 10,3 + 3,5 = 13,8 — внутри слова 13,6–13,9: до его конца
         self.assertEqual(r2["answer_span"], [start, stop])
         self.assertAlmostEqual(r1["clip_heard_to"], words[0]["e"] - start, places=2)
+        # по clip_t1 и clip_len клип режется заново тем же отрезком (review_page.recut_clip)
+        self.assertEqual((round(r1["t1"] - r1["clip_t1"], 2), round(r1["t1"] - r1["clip_t1"] + r1["clip_len"], 2)),
+                         (start, stop))
         # сосед — его редакция и конец звучания его места (T369-1), а не t2 = начало слова
         self.assertEqual(r1["listen_with"][0]["rev"], 1)
         self.assertAlmostEqual(r1["listen_with"][0]["t2"], words[3]["e"] - start, places=2)

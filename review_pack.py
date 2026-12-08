@@ -10,7 +10,7 @@
 
 Элемент manifest:
     id, rev (редакция карточки, с 1), t (чч:мм:сс), t1/t2 (время места в записи), clip (null — без звука),
-    clip_t1/clip_t2 (место внутри клипа), clip_heard_to (конец звучания места внутри клипа: до него место
+    clip_t1/clip_t2 (место внутри клипа), clip_len (длина клипа, с: по ней клип режется заново), clip_heard_to (конец звучания места внутри клипа: до него место
     прослушивается), answer_span (собственный отрезок звука места в записи, без соседей: окно своего ответа),
     listen_with (места других карточек той же сборки в этом клипе: [{id, rev, t1, t2 — конец звучания места}]
     внутри клипа), history (прежние редакции с их ответами),
@@ -532,7 +532,7 @@ def _attach_clip(item, times, src, clip, pd, strict):
         Path(clip).unlink(missing_ok=True)
         return item
     item.update(clip=Path(clip).relative_to(pd).as_posix(), clip_t1=round(t1 - s0, 2), clip_t2=round(t2 - s0, 2),
-                clip_heard_to=round(max(t2, end) - s0, 2))
+                clip_heard_to=round(max(t2, end) - s0, 2), clip_len=round(stop - s0, 2))
     if item.get("listen_with") and s0 != max(0.0, start):     # отметки соседей — от начала клипа, как clip_t1
         item["listen_with"] = [{**w, "t1": round(w["t1"] + max(0.0, start) - s0, 2),
                                 "t2": round(w["t2"] + max(0.0, start) - s0, 2)} for w in item["listen_with"]]
