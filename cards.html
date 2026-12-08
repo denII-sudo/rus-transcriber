@@ -230,7 +230,7 @@ audio{width:100%;height:36px}
   // Номер карточки — один для шапки, списка перед «Применить», отчёта и отказов пересборки: место в man.items с 1
   // (как card у answer_states_of). Список только дополняется (заменённая карточка — на своём месте, новая — в конец),
   // поэтому номер не меняется ни от фильтра, ни от обновления вопроса. Неизвестная карточка — её id.
-  const cardNo = (id) => { const i = ((man && man.items) || []).findIndex(x => x.id === id); return i >= 0 ? i + 1 : id; };
+  const cardNo = (id, items = man && man.items) => { const i = (items || []).findIndex(x => x.id === id); return i >= 0 ? i + 1 : id; };
   const whyOf = (it) => ((man.answer_states || {})[it.id] || {}).why || "";
   const detailOf = (it) => ((man.answer_states || {})[it.id] || {}).detail || "";
   // В-1: у внесённого ответа нет снимка — со страницы его не отменить и не заменить
@@ -455,9 +455,9 @@ audio{width:100%;height:36px}
   // карточки, с причиной и шагом программы. Пустой список — применять было нечего.
   function reportLines(rep, items) {
     const lines = [], action = [];
-    const cardName = (id, n) => { const it = items.find(x => x.id === id); n = n || (items.indexOf(it) + 1);
-      return `Карточка ${n || id}` + (it && it.t ? ` (${it.t})` : ""); };
-    const num = (o) => o.card || (items.findIndex(x => x.id === o.id) + 1) || o.id;
+    const cardName = (id) => { const it = items.find(x => x.id === id);
+      return `Карточка ${cardNo(id, items)}` + (it && it.t ? ` (${it.t})` : ""); };
+    const num = (o) => cardNo(o.id, items);
     // К-14: ответ, внесённый раньше и не изменившийся, — «без изменений»; исходы, где решать человеку, — всегда в действиях
     const same = new Set(rep.unchanged || []), rows = rep.outcomes || [];
     const DONE = ["applied", "reverted", "kept_previous"], QUIET = ["skipped", "already_decided"];
@@ -465,7 +465,7 @@ audio{width:100%;height:36px}
     const quiet = rows.filter(o => QUIET.includes(o.outcome) || (DONE.includes(o.outcome) && same.has(o.id)));
     if (now.length) lines.push(`Применено сейчас: ${now.length} (карточки ${now.map(num).join(", ")})`);
     // уточнение к внесённому (например, В-1: со страницы его не отменить) — строкой под группой
-    now.filter(o => o.detail).forEach(o => lines.push(`${cardName(o.id, o.card)}: ${o.detail}`));
+    now.filter(o => o.detail).forEach(o => lines.push(`${cardName(o.id)}: ${o.detail}`));
     // «было → стало» без видимой разницы (was_now показывает не всю замену) — сама замена
     const shown = (c) => c.was_now && !/^(.*) → \1$/.test(c.was_now) ? c.was_now : (c.applied || []).join("; ");
     if (rep.free_text) (rep.free_text.cards || []).forEach(c => { if (shown(c)) lines.push(`${cardName(c.id)}: ${shown(c)}`); });
@@ -473,7 +473,7 @@ audio{width:100%;height:36px}
     if (quiet.length) lines.push(`Без изменений: ${quiet.length} — применены раньше или пропущены (карточки ${quiet.map(num).join(", ")})`);
     // apply_conflict: уточнение программы (версия стенограммы, слова вне места) полнее общей причины — без повтора
     rows.filter(o => !DONE.includes(o.outcome) && !QUIET.includes(o.outcome)).forEach(o =>
-      action.push(`${cardName(o.id, o.card)}: ` +
+      action.push(`${cardName(o.id)}: ` +
         // Н-9, PR В: по месту уже новая редакция карточки (core._refresh_unapplicable_cards) — шаг один: ответить
         ((rep.refreshed_cards || []).includes(o.id) ? "слова места изменились, ваш ответ не внесён и перенесён в историю карточки — по этому месту новая карточка, ответьте на неё" :
         o.outcome === "apply_conflict" && o.detail ? `не применён: ${o.detail}` :
@@ -1361,7 +1361,7 @@ audio{width:100%;height:36px}
     const it = man.items.find(x => x.id === row.id); if (!it) return null;
     const a = answers[row.id], el = document.createElement("div"); el.className = "row";
     const tc = document.createElement("span"); tc.className = "tc"; tc.textContent = it.t || "";
-    const pid = document.createElement("span"); pid.className = "pid"; pid.textContent = `№${cardNo(it.id)}`; tc.append(pid);
+    const pid = document.createElement("span"); pid.className = "pid"; pid.textContent = `№${cardNo(it.id)} (${it.id})`; tc.append(pid);
     const what = document.createElement("span");
     const res = document.createElement("button"); res.type = "button"; res.className = "res";
     res.title = "Перейти к карточке"; res.textContent = planResult(it, a, row); res.onclick = () => goToCard(it.id, false);
@@ -1377,13 +1377,13 @@ audio{width:100%;height:36px}
     const line = (cls, text) => { const x = document.createElement("span"); x.className = cls; x.textContent = text; el.append(x); return x; };
     if (row.context) {
       // К29-1: соседние слова — из текста до «Применить»; если их меняет другая карточка списка, строка так и говорит
-      const near = (row.near || []).length ? ` (соседние слова показаны до применения ${row.near.length > 1 ? "карточек" : "карточки"} ${row.near.map(cardNo).join(", ")})` : "";
+      const near = (row.near || []).length ? ` (соседние слова показаны до применения ${row.near.length > 1 ? "карточек" : "карточки"} ${row.near.map(x => cardNo(x)).join(", ")})` : "";
       const c = line("ctx", "в тексте будет" + near + ": …" + (row.context.before ? row.context.before + " " : ""));
       const m = document.createElement("mark"); m.textContent = row.context.center || "∅"; c.append(m, (row.context.after ? " " + row.context.after : "") + "…");
     }
     (row.warnings || []).forEach(w => line("warn", "⚠ " + w));
     if (row.group === "refresh") line("warn", `Слова места изменились (${row.why}). После «Применить» по этому месту появится новая карточка с тем же номером — ответьте на неё заново.`);
-    if (row.partners) line("warn", `Ответы карточек ${[row.id, ...row.partners].map(cardNo).join(" и ")} правят одни и те же слова — не впишется ни один. Измените один из ответов.`);
+    if (row.partners) line("warn", `Ответы карточек ${[row.id, ...row.partners].map(x => cardNo(x)).join(" и ")} правят одни и те же слова — не впишется ни один. Измените один из ответов.`);
     else if (row.group === "blocked" && row.why) line("warn", `Не впишется: ${row.why}.`);
     return el;
   }

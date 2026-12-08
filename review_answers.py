@@ -1198,6 +1198,57 @@ def outcome_cause(remembered, stale):
     return SOURCE_UNAVAILABLE_CAUSE if stale else None
 
 
+def card_numbers(man):
+    """{id карточки: номер} — единственный источник номера карточки (слово владельца 08.12.2026: «ВСЕГДА НУМЕРОВАТЬ
+    КАРТОЧКИ»): место карточки в items пакета с 1. Тот же номер «№N» страница (cards.html, cardNo) ставит первым в
+    шапке карточки. Список items только дополняется: заменённая карточка остаётся на своём месте, новая — в конец
+    (review_pack._put_card), поэтому номер не меняется от новой редакции, фильтра или порции."""
+    return {it.get("id"): n for n, it in enumerate((man or {}).get("items") or [], 1)}
+
+
+_CARD_ID_IN_TEXT = re.compile(r"(?<![\w(№])(r\d+)\b")
+
+
+def numbered(obj, man):
+    """Ответ агенту о карточках пакета man — с номером каждой карточки, видимым человеку на странице: словарь с id
+    карточки получает первым поле card_no (№N); текст, где карточка названа id, — «№N (rN)»; голый id (его агент
+    передаёт программе обратно) остаётся как есть. Ответ-словарь получает card_numbers {id: N} всех названных карточек.
+    Так агент называет человеку карточку только номером со страницы."""
+    nums, seen = card_numbers(man), {}
+
+    def name(m):
+        n = nums.get(m.group(1))
+        if n is None:
+            return m.group(0)
+        seen[m.group(1)] = n
+        return f"№{n} ({m.group(1)})"
+
+    def walk(x):
+        if isinstance(x, dict):
+            out, aid = {}, x.get("id")
+            if isinstance(aid, str) and aid in nums:
+                out["card_no"] = seen[aid] = nums[aid]
+            for k, v in x.items():
+                if k in nums:
+                    seen[k] = nums[k]
+                if k != "card_no":
+                    out[k] = v if k == "id" else walk(v)
+            return out
+        if isinstance(x, (list, tuple)):
+            return [walk(v) for v in x]
+        if isinstance(x, str):
+            if x in nums:
+                seen[x] = nums[x]
+                return x
+            return _CARD_ID_IN_TEXT.sub(name, x)
+        return x
+
+    res = walk(obj)
+    if isinstance(res, dict) and seen:
+        res["card_numbers"] = dict(sorted(seen.items(), key=lambda kv: kv[1]))
+    return res
+
+
 def answer_states_of(store, man, outcome_details=True, stale=None):
     """{id: {state, why, card, ts, source}} по сохранённому состоянию пакета — то, что показывает страница.
     outcome_details — добавлять уточнения последнего «Применить» (К-22); облако их не получает: в них слова
@@ -1208,7 +1259,7 @@ def answer_states_of(store, man, outcome_details=True, stale=None):
     events = store.get("application_events") or []
     snapshots = store.get("undo_snapshots") or {}
     items = {it.get("id"): it for it in (man or {}).get("items") or []}
-    cards = {aid: n for n, aid in enumerate(items, 1)}
+    cards = card_numbers(man)
     rejected_keeps = {r.get("id"): r for r in store.get("rejected") or [] if r.get("kind") == "keep"}
     out = {}
     for aid, answer in (store.get("answers") or {}).items():
