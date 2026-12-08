@@ -428,10 +428,9 @@ def _cut_elsewhere(json_path, man):
     return isinstance(built, str) and bool(built) and norm(built) != norm(json_path)
 
 
-def _audio(json_path):
-    """Нынешний путь к аудио записи (по её месту аудио в базе) и есть ли там файл."""
-    import transcript as T
-    src = (T.load(json_path).get("file") or "")
+def _audio(data):
+    """Нынешний путь к аудио записи (по её месту аудио в базе; "" — не указан) и есть ли там файл."""
+    src = data.get("file") or ""
     return src, bool(src) and Path(src).is_absolute() and Path(src).is_file()
 
 
@@ -454,8 +453,8 @@ def recut_clip(json_path, rel):
         return None
     import transcript as T
     data = T.load(json_path)
-    src = Path(data.get("file") or "")
-    if not (src.is_absolute() and src.is_file()):
+    src, found = _audio(data)
+    if not found:
         return None
     words = [w for seg in data.get("segments") or [] for w in seg.get("words") or []
              if isinstance(w.get("s"), (int, float)) and isinstance(w.get("e"), (int, float))]
@@ -497,7 +496,8 @@ def clip_notes(json_path, man):
               and not (pd / str(it["clip"])).is_file() and legacy_clip(json_path, it["clip"], man) is None]
     if not absent:
         return {}
-    src, found = _audio(json_path)
+    import transcript as T
+    src, found = _audio(T.load(json_path))
     if found:
         return {}
     where = f" — «{src}»" if src and Path(src).is_absolute() else " (у записи не указано место аудио)"
