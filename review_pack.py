@@ -544,19 +544,21 @@ def build(json_path, items, base_url_note=None, portion=None):
         raise
 
 
-STANDARD_DATA_DIR = "rus-transcriber-data"
+def _same_dir(a, b):
+    return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
 
 
 def page_marks(data, pd):
     """Различимость страниц карточек (08.12.2026, ops research/2026-12-08-pages-distinct, PD‑1, PD‑5) -> поля manifest:
     page_key — ключ цвета страницы: хэш папки пакета (запись и установка), самого пути в manifest нет;
-    install_label — имя папки данных, если она не стандартная (две установки одной записи различимы текстом);
+    install_label — имя папки данных, если это не стандартная папка по фактическому пути (T367-1: нестандартная папка
+    с тем же именем тоже получает метку); две установки одной записи различимы текстом;
     recorded_at (ГГГГ-ММ-ДД) и duration (ЧЧ:ММ:СС) — только если они уже есть в стенограмме, звук не читается."""
+    import buildinfo
     import paths
     out = {"page_key": hashlib.sha256(os.path.normcase(str(Path(pd).resolve())).encode("utf-8")).hexdigest()[:12]}
-    label = paths.DATA_DIR.name
-    if label and label.lower() != STANDARD_DATA_DIR:
-        out["install_label"] = label
+    if paths.DATA_DIR.name and not _same_dir(paths.DATA_DIR, buildinfo.standard_data_directory()):
+        out["install_label"] = paths.DATA_DIR.name
     recorded = data.get("recorded_at")
     if isinstance(recorded, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", recorded.strip()[:10]):
         out["recorded_at"] = recorded.strip()[:10]

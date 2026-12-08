@@ -60,6 +60,18 @@ class PageMarks(unittest.TestCase):
           man.portion = undefined; markPage(0);
           if (document.title !== "встреча-5 · 0 без ответа") throw Error(document.title);
           if (!$("pin-text").textContent.startsWith("встреча-5")) throw Error($("pin-text").textContent);
+          // T367-2: метка папки данных — во вкладке; в полосе метка и счётчик отдельно от обрезаемого названия
+          man.audio = "очень-длинное-название-записи-".repeat(5) + ".wav"; man.install_label = "data-pr2"; markPage(4);
+          if (!document.title.endsWith(" · data-pr2 · 4 без ответа")) throw Error(document.title);
+          if ($("pin-rest").textContent !== " · data-pr2 · 4 без ответа") throw Error($("pin-rest").textContent);
+          if ($("pin-text").textContent.includes("data-pr2") || $("pin-text").textContent.includes("без ответа")) throw Error($("pin-text").textContent);
+        ''')
+
+    def test_duration_rounds_total_minutes(self):
+        """T367-3: округляется общее число минут — 1:59:40 это «2 ч 00 мин», не «1 ч 60 мин»."""
+        self.check(r'''
+          const want = {"01:59:40": "2 ч 00 мин", "01:59:20": "1 ч 59 мин", "00:59:30": "1 ч 00 мин", "00:00:10": "1 мин", "00:52:10": "52 мин"};
+          for (const [d, t] of Object.entries(want)) if (durationText(d) !== t) throw Error(d + ": " + durationText(d));
         ''')
 
     def test_render_updates_tab_counter(self):
@@ -129,9 +141,14 @@ class PageMarks(unittest.TestCase):
         pin = HTML.split(".pin{", 1)[1].split("}", 1)[0]
         self.assertIn("position:fixed", pin)
         self.assertLessEqual(int(pin.split("top:", 1)[1].split("px", 1)[0]) + int(pin.split("height:", 1)[1].split("px", 1)[0]), 32)
-        span = HTML.split(".pin span{", 1)[1].split("}", 1)[0]
+        name = HTML.split(".pin .name{", 1)[1].split("}", 1)[0]
         for rule in ("white-space:nowrap", "overflow:hidden", "text-overflow:ellipsis"):
-            self.assertIn(rule, span)
+            self.assertIn(rule, name)
+        # T367-2: метка и счётчик — вне обрезаемого названия и не сжимаются
+        rest = HTML.split(".pin .rest{", 1)[1].split("}", 1)[0]
+        self.assertIn("flex:none", rest)
+        self.assertNotIn("overflow:hidden", rest)
+        self.assertIn('<span class="name" id="pin-text"></span><span class="rest" id="pin-rest"></span>', HTML)
         self.assertRegex(HTML, r"\.card\{scroll-margin-top:(3[2-9]|[4-9]\d)px\}")
 
 
@@ -146,12 +163,18 @@ class PageKey(unittest.TestCase):
         self.assertNotEqual(review_pack.page_marks({}, pd.parent / "other.review")["page_key"], marks["page_key"])
 
     def test_install_label_only_for_non_standard_data_dir(self):
-        """PD‑1: метка установки — имя нестандартной папки данных; у стандартной — нет."""
+        """PD‑1, T367-1: метка установки — имя папки данных, если это не стандартная папка по фактическому пути:
+        папка с именем rus-transcriber-data в другом месте метку получает, стандартная — нет."""
+        import buildinfo
         pd = pathlib.Path(_TMP) / "job.review"
-        with mock.patch.object(paths, "DATA_DIR", pathlib.Path(_TMP) / "data-pr2"):
-            self.assertEqual(review_pack.page_marks({}, pd)["install_label"], "data-pr2")
-        with mock.patch.object(paths, "DATA_DIR", pathlib.Path(_TMP) / "rus-transcriber-data"):
-            self.assertNotIn("install_label", review_pack.page_marks({}, pd))
+        standard = pathlib.Path(_TMP) / "home" / "rus-transcriber-data"
+        with mock.patch.object(buildinfo, "standard_data_directory", return_value=standard):
+            with mock.patch.object(paths, "DATA_DIR", pathlib.Path(_TMP) / "data-pr2"):
+                self.assertEqual(review_pack.page_marks({}, pd)["install_label"], "data-pr2")
+            with mock.patch.object(paths, "DATA_DIR", pathlib.Path(_TMP) / "other" / "rus-transcriber-data"):
+                self.assertEqual(review_pack.page_marks({}, pd)["install_label"], "rus-transcriber-data")
+            with mock.patch.object(paths, "DATA_DIR", standard):
+                self.assertNotIn("install_label", review_pack.page_marks({}, pd))
 
     def test_date_and_duration_only_when_known(self):
         pd = pathlib.Path(_TMP) / "job.review"
