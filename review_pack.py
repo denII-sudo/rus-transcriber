@@ -25,6 +25,7 @@
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -193,6 +194,7 @@ def _ffmpeg():
 
 
 def cut_clip(src, t1, t2, out):
+    """Клип от t1 − PAD_BEFORE до t2 + PAD_AFTER; t2 здесь — конец звучания места (_clip_end), не t2 карточки."""
     s = max(0.0, t1 - PAD_BEFORE)
     subprocess.run([_ffmpeg(), "-y", "-loglevel", "error", "-ss", f"{s:.2f}", "-to", f"{t2 + PAD_AFTER:.2f}",
                     "-i", str(src), "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "64k", str(out)],
@@ -332,7 +334,7 @@ def contradiction_cards(json_path, ids, why="противоречие"):
 
 def _card(T, data, it, q, context):
     """Карточка пакета для места it по вопросу q — без клипа; одна для build и upsert_cards.
-    -> (карточка, (t1, t2)) или (None, причина пропуска)."""
+    -> (карточка, (t1, t2, конец звука места)) или (None, причина пропуска)."""
     from priority import card_priority
 
     opts = q.get("options") or []
@@ -413,16 +415,25 @@ def _card(T, data, it, q, context):
     if automation_diagnostic:
         manifest_item["diagnostic_id"] = automation_diagnostic["id"]
         manifest_item["automation_diagnostic"] = automation_diagnostic
-    return manifest_item, (t1, t2)
+    return manifest_item, (t1, t2, _clip_end(t2, target_words))
+
+
+def _clip_end(t2, words):
+    """Конец звучания места для нарезки клипа: t2 или конец последнего слова места, что позже. У места из одного
+    слова t2 — начало слова, и слово длиннее PAD_AFTER иначе обрезалось бы (П2-4). t1/t2 карточки и её отпечаток
+    от этого не меняются. Место без слов (пауза без слов) — t2, как раньше."""
+    ends = [w.get("e") for w in words]
+    ends = [float(e) for e in ends if isinstance(e, (int, float)) and not isinstance(e, bool) and math.isfinite(e)]
+    return max([t2, *ends])
 
 
 def _attach_clip(item, times, src, clip, pd, strict):
     """Нарезать клип карточки. strict (build) — ошибка наружу, как раньше; иначе карточка остаётся без звука."""
-    t1, t2 = times
+    t1, t2, end = times
     try:
         if not src.is_file():
             raise RuntimeError(f"исходная запись не найдена: {src}")
-        s0 = cut_clip(src, t1, t2, clip)
+        s0 = cut_clip(src, t1, end, clip)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         if strict:
             raise
