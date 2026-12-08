@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import hashlib
 import tempfile
 import unittest
 import uuid
@@ -33,6 +34,7 @@ def change(path, *statements):
     db = sqlite3.connect(path, isolation_level=None)
     try:
         db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("PRAGMA ignore_check_constraints=ON")   # испорченная копия: обходит и CHECK схемы
         for sql, *args in statements:
             db.execute(sql, *args)
     finally:
@@ -119,9 +121,11 @@ class ReviewTables(unittest.TestCase):
         for table in TABLES:
             with self.subTest(table=table):
                 path = self.copy((f"DROP TABLE {table}",))
+                before = hashlib.sha256(path.read_bytes()).hexdigest()
                 with self.assertRaises(storage.UnsupportedSchema) as caught:
                     storage.open_store(path).close()
                 self.assertEqual(str(caught.exception), storage.SCHEMA_PARTS_MISSING)
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
 
     def test_missing_column_is_refused_too(self):
         path = self.copy(("ALTER TABLE review_answers DROP COLUMN note",))
@@ -183,6 +187,9 @@ class ReviewTables(unittest.TestCase):
                                                          "place_uid": self.u1, "answer_ids": [], "outcome": {},
                                                          "result_review_revision": 2,
                                                          "restored_from_revision": 1}, self.op)
+            with self.assertRaises(ValueError), store._transaction():      # без места — только restored
+                store._insert_review_decision(self.rid, {"kind": "applied", "answer_ids": [], "outcome": {}},
+                                              self.op)
         finally:
             store.close()
 
@@ -209,6 +216,17 @@ class ReviewTables(unittest.TestCase):
         for message, statements in cases.items():
             with self.subTest(message=message):
                 self.refused(message, *statements)
+
+    def test_only_restored_decision_is_without_place(self):
+        self.refused("restored decision mismatch",
+                     ("UPDATE review_decisions SET place_key=NULL, place_uid=NULL WHERE decision_id=?", (self.applied,)))
+        db = sqlite3.connect(self.copy())                  # и CHECK схемы не даёт записать такую строку
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE review_decisions SET place_key=NULL, place_uid=NULL WHERE decision_id=?",
+                           (self.applied,))
+        finally:
+            db.close()
 
     def test_base_without_workspace_is_refused(self):
         path = Path(tempfile.mkdtemp(prefix="empty-", dir=_TMP)) / "state.sqlite3"
@@ -244,6 +262,17 @@ class ReviewTables(unittest.TestCase):
             with self.subTest(pack=pack):
                 path = self.copy()
                 snapshot(pack)
+        with self.subTest("decisions not in seq order"):
+            path = self.copy()
+            store = storage.open_store(path)
+            try:
+                with store._transaction():
+                    kept = store._insert_review_decision(self.rid, {
+                        "kind": "kept", "place_key": "r1", "place_uid": self.u1, "answer_ids": [self.a3],
+                        "outcome": {}, "supersedes_decision_id": self.applied}, self.op)["decision_id"]
+            finally:
+                store.close()
+            snapshot({"decisions": [kept, self.applied], "in_force": {"r1": self.applied}})
 
 
     # автоматический резерв (TR-7)
@@ -259,9 +288,8 @@ class ReviewTables(unittest.TestCase):
                 db.close()
 
         current = summary(self.copy())
-        self.assertEqual((current["counts"]["review_answers"], current["counts"]["review_decisions"]), (3, 3))
-        old = dict(current, counts={k: v for k, v in current["counts"].items()
-                                    if k not in ("review_answers", "review_decisions")})
+        self.assertEqual([current["counts"][table] for table in TABLES], [1, 3, 3])
+        old = dict(current, counts={k: v for k, v in current["counts"].items() if k not in TABLES})
         self.assertFalse(autobackup.suspicious(old, current))          # опись до блока Р и новая копия
         lost = summary(self.copy(("DELETE FROM review_answers WHERE answer_id=?", (self.a3,))))
         self.assertTrue(autobackup.suspicious(current, lost))           # пропала строка ответа

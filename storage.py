@@ -125,6 +125,7 @@ REVIEW_DECISIONS_DDL = """CREATE TABLE review_decisions (
             supersedes_decision_id TEXT REFERENCES review_decisions(decision_id),
             created_at TEXT NOT NULL,
             CHECK((place_key IS NULL) = (place_uid IS NULL)),
+            CHECK((place_key IS NULL) = (kind = 'restored')),
             UNIQUE(recording_id, seq),
             FOREIGN KEY(recording_id, result_review_revision)
                 REFERENCES review_revisions(recording_id, revision) DEFERRABLE INITIALLY DEFERRED,
@@ -1238,18 +1239,24 @@ def _decision_row(item):
         _text(row["place_key"], "place_key")
         _uuid(row["place_uid"])
     _id_list(row["answer_ids"])
-    if row["answer_ids"] and row["place_uid"] is None:
-        raise ValueError("answers belong to a place")
     if not isinstance(row["outcome"], dict):
         raise ValueError("outcome must be an object")
     _revision_number(row["result_review_revision"], "result_review_revision")
     _revision_number(row["restored_from_revision"], "restored_from_revision")
     if row["supersedes_decision_id"] is not None:
         _uuid(row["supersedes_decision_id"])
-    if row["kind"] == "restored" and (row["place_uid"] is not None or row["answer_ids"] or
-                                      row["result_review_revision"] is None or row["restored_from_revision"] is None):
-        raise ValueError("restored decision: no place and answers, both revisions")
+    if not _restored_rule(row["kind"], row["place_uid"], row["answer_ids"], row["result_review_revision"],
+                          row["restored_from_revision"]):
+        raise ValueError("only restored decision is without place; it has no answers and both revisions")
     return row
+
+
+def _restored_rule(kind, place_uid, answer_ids, result_revision, restored_from):
+    """Без места — только строка restored (возврат версии касается всей записи); у неё нет ответов и указаны обе
+    ревизии. Остальные решения — всегда у места."""
+    if kind != "restored":
+        return place_uid is not None
+    return place_uid is None and not answer_ids and result_revision is not None and restored_from is not None
 
 
 def _check_review_rows(db, checker):
@@ -1300,9 +1307,8 @@ def _check_review_rows(db, checker):
                 _loads(row["undo_snapshot"])
         except (ValueError, TypeError, StorageError) as exc:
             raise StorageError("review decision is malformed") from exc
-        if row["kind"] == "restored" and (row["place_uid"] is not None or answer_ids or
-                                          row["result_review_revision"] is None or
-                                          row["restored_from_revision"] is None):
+        if not _restored_rule(row["kind"], row["place_uid"], answer_ids, row["result_review_revision"],
+                              row["restored_from_revision"]):
             raise StorageError("restored decision mismatch")
         for ident in answer_ids:
             linked(answers.get(ident), row, "review decision reference mismatch")
@@ -1320,13 +1326,13 @@ def _check_review_rows(db, checker):
                 raise ValueError("in_force must be an object")
         except (ValueError, TypeError, StorageError) as exc:
             raise StorageError("review snapshot decisions mismatch") from exc
-        last = {}
+        last, previous = {}, 0
         for ident in listed:
             row = decisions.get(ident)
             if (row is None or row["recording_id"] != item["recording_id"] or
-                    row["kind"] in DECISIONS_OUTSIDE_SNAPSHOT or row["place_key"] is None):
+                    row["kind"] in DECISIONS_OUTSIDE_SNAPSHOT or row["seq"] <= previous):
                 raise StorageError("review snapshot decisions mismatch")
-            last[row["place_key"]] = ident
+            last[row["place_key"]], previous = ident, row["seq"]
         for place_key, ident in in_force.items():
             if last.get(place_key) != ident:
                 raise StorageError("review snapshot decisions mismatch")
