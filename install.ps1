@@ -89,12 +89,16 @@ function Get-InstallFileHash([string]$path) {
     finally { $hash.Dispose(); $stream.Dispose() }
 }
 function HasNonAscii($s) { return $s -match '[^\x00-\x7F]' }
-# Предел длины папки программы (знаков), считается от самых длинных путей внутри неё — в .venv:
-# загрузка DLL и .pyd ограничена 259 знаками (MAX_PATH) и при включённых длинных путях Windows: самая длинная — 117 знаков
-# (sklearn у PyTorch 2.15), берём 125; без длинных путей (LongPathsEnabled) не создаётся и любой файл длиннее 259 знаков:
-# самый длинный — файл PyTorch, 154 знака, берём 170.
+# Глубина самых длинных путей среды внутри папки программы (знаков от неё, вида "runtime\…" и ".venv\…"), с запасом:
+# Dll — самая длинная .dll/.pyd: их загрузка ограничена 259 знаками (MAX_PATH) и при включённых длинных путях Windows;
+# File — самый длинный файл вообще: без длинных путей (LongPathsEnabled) не создаётся и он.
+# Замер 07.12.2026 (Python из NuGet, PyTorch 2.15): Dll 117 (.pyd sklearn в .venv), File 154 (файл PyTorch в .venv).
+# При другой раскладке среды (другой источник Python, новые пакеты) пересчитать по установленной копии;
+# tests/test_install_path_limit.py сверяет эти числа со средой, в которой запущен.
+function Get-InstallPathDepth { return @{ Dll = 125; File = 170 } }
 function Get-TargetPathLimit([bool]$LongPathsEnabled) {
-    $deepestInside = if ($LongPathsEnabled) { 125 } else { 170 }
+    $depth = Get-InstallPathDepth
+    $deepestInside = if ($LongPathsEnabled) { $depth.Dll } else { $depth.File }
     return 259 - 1 - $deepestInside
 }
 function WriteUtf8NoBom($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
