@@ -1020,7 +1020,7 @@ def job_json(job_id):
     return s["json"], s.get("markdown")
 
 
-def card_numbered(job_id, obj):
+def with_card_order(job_id, obj):
     """Что программа отдаёт агенту о карточках (MCP и rt.py), — с номером каждой карточки №N, видимым человеку на
     странице (review_pack.numbered). Пакета нет или запись не найдена — obj без изменений."""
     import review_pack
