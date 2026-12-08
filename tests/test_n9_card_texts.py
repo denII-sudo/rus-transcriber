@@ -576,5 +576,23 @@ class T257cPlanTests(six.Case):
             self.assertFalse(transcript.place_unresolved(self.place_of(jp, "r1")))
 
 
+class P211ListenWordsPlanTests(six.Case):
+    def test_words_confirmed_by_listening_stay_in_the_plan_line(self):
+        """П2-11: у места «сбой прохода» нет word_ids; «Я прослушал: слова в стенограмме верны» слова оставляет,
+        и строка «в тексте будет» показывает их, а не «∅». Показ совпадает с тем, что сделает «Применить»."""
+        asr = {"id": "r5", "status": "open", "t": 3.0, "t1": 3.0, "t2": 3.2, "gap": [3.0, 3.2],
+               "speaker": None, "text": "", "reasons": ["asr"],
+               "asr_problem": {"model": "whisper", "state": "empty_unknown", "words_from": []}}
+        with files(six.result(extra_review=[asr]), six.questions() + [{"id": "r5", "options": [six.AS_IS]}]) \
+                as (jp, md, version):
+            self.press(jp, version, "Я прослушал: слова в стенограмме верны", aid="r5")
+            row = plan_rows(jp, md)["r5"]
+            self.assertEqual(row["group"], "change")
+            self.assertEqual(row["context"], {"before": "начало вот дальше", "center": "та", "after": ""})
+            before = self.texts(jp)
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r5"), "applied")
+            self.assertEqual(self.texts(jp), before)              # слово осталось, как показал список
+
+
 if __name__ == "__main__":
     unittest.main()

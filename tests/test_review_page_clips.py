@@ -6,6 +6,8 @@
 показывается на карточке надписью. Данные синтетические, всё во временной папке.
 """
 import atexit
+import contextlib
+import io
 import http.client
 import json
 import os
@@ -221,7 +223,128 @@ class LegacyClipRules(unittest.TestCase):
         self.assertIs(review_page.byte_range("bytes=0-", 0), False)
 
 
+class RecutAfterRestore(unittest.TestCase):
+    """П2-10 (пробная установка ПР-2, 08.12): после восстановления базы в новые корни у пакета нет клипов, а прежней
+    папки может не быть. Клип режется заново из аудио записи по её месту аудио; нет аудио — карточка говорит
+    словами, что звука нет и что делать."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="review_page_recut_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        folder = root / "audio2"
+        folder.mkdir()
+        words = [{"word_id": "w1", "w": "думаю", "s": 4.0, "e": 5.2}]
+        data = dict(DB.EMPTY, segments=[{"start": 4.0, "end": 5.2, "speaker": "Анна", "text": "думаю",
+                                         "words": words}],
+                    review=[{"id": "r1", "t": 4.0, "t1": 4.0, "t2": 4.5, "speaker": None, "text": "",
+                             "status": "open", "reasons": ["asr"]}])
+        self.jp, _, _ = DB.new_record(self, data, folder, "встреча")
+        self.audio = folder / "встреча.wav"
+        self.rel = "clips/b1/0.mp3"
+        self.item = dict(item("r1", self.rel), t1=4.0, t2=4.5, clip_t1=3.5, clip_t2=4.0)
+        self.manifest = {"version": "v1", "job_json": str(root / "audio" / "встреча.transcript.json"),
+                         "audio": "встреча.wav", "clips_dir": "clips/b1", "items": [self.item]}
+        DB.set_pack(self.jp, self.manifest)
+        self.pd = review_page.P.pack_dir(self.jp)
+        self.calls = []
+
+    def ffmpeg(self, args, **_kw):
+        self.calls.append(args)
+        Path(args[-1]).write_bytes(b"recut " + args[args.index("-ss") + 1].encode() + b"-" +
+                                   args[args.index("-to") + 1].encode())
+
+    def recut(self, rel=None, run=None):
+        with mock.patch.object(review_page.P, "_ffmpeg", return_value="ffmpeg"), \
+                mock.patch.object(review_page.subprocess, "run", side_effect=run or self.ffmpeg):
+            return review_page.recut_clip(self.jp, rel or self.rel)
+
+    def test_clip_is_recut_from_the_audio_at_its_new_place(self):
+        f = self.recut()
+        self.assertEqual(f, (self.pd / self.rel).resolve())
+        # начало — то же, что у прежнего клипа (t1 − clip_t1), конец — конец слова места и запас после него
+        self.assertEqual(f.read_bytes(), f"recut 0.50-{5.2 + review_page.P.PAD_AFTER:.2f}".encode())
+        self.assertEqual(self.calls[0][self.calls[0].index("-i") + 1], str(self.audio))
+        self.assertEqual([p.name for p in f.parent.iterdir()], ["0.mp3"])     # временный файл не остался
+        self.assertEqual(self.recut(), f)
+        self.assertEqual(len(self.calls), 1, "готовый клип второй раз не режется")
+
+    def test_pad_of_the_card_is_used_when_present(self):
+        DB.set_pack(self.jp, dict(self.manifest, items=[dict(self.item, pad=[1.0, 3.0])]))
+        self.assertEqual(self.recut().read_bytes(), b"recut 0.50-8.20")
+
+    def test_pack_whose_clips_were_dropped_here_is_not_recut(self):
+        """Клипы удалены на этом же месте (apply_answers drop_audio) — заново не режутся."""
+        DB.set_pack(self.jp, dict(self.manifest, job_json=str(self.jp)))
+        self.assertIsNone(self.recut())
+        self.assertEqual(self.calls, [])
+
+    def test_refusals(self):
+        for rel in ("clips/b1/1.mp3", "clips/../b1/0.mp3", "clips\\b1\\0.mp3", "answers.json"):
+            with self.subTest(rel=rel):
+                self.assertIsNone(self.recut(rel))
+        self.assertEqual(self.calls, [])
+
+    def test_failed_cut_leaves_nothing(self):
+        def fail(args, **_kw):
+            Path(args[-1]).write_bytes(b"half")
+            raise subprocess.CalledProcessError(1, args)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.recut(run=fail))
+        self.assertEqual(list((self.pd / "clips").rglob("*")), [Path(self.pd / "clips" / "b1")])
+
+    def test_no_audio_no_recut_and_the_card_says_why(self):
+        self.assertEqual(review_page.clip_notes(self.jp, review_pack_manifest(self.jp)), {})
+        self.audio.unlink()
+        self.assertIsNone(self.recut())
+        notes = review_page.clip_notes(self.jp, review_pack_manifest(self.jp))
+        self.assertEqual(list(notes), ["r1"])
+        self.assertIn("Звука этого места нет", notes["r1"])
+        self.assertIn(str(self.audio), notes["r1"])
+        self.assertIn("Положите запись туда под прежним именем", notes["r1"])
+
+    def test_note_only_for_cards_whose_clip_is_absent(self):
+        self.audio.unlink()
+        (self.pd / "clips" / "b1").mkdir(parents=True)
+        (self.pd / self.rel).write_bytes(b"clip")
+        self.assertEqual(review_page.clip_notes(self.jp, review_pack_manifest(self.jp)), {})
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "нужен ffmpeg")
+    def test_real_ffmpeg_recut(self):
+        subprocess.run([shutil.which("ffmpeg"), "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=8", str(self.audio)], check=True)
+        f = review_page.recut_clip(self.jp, self.rel)
+        self.assertTrue(f and f.stat().st_size > 1000, f)
+
+
+def review_pack_manifest(jp):
+    return review_page.P.manifest(jp)
+
+
 class ClipErrorOnPage(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+    def test_missing_audio_note_replaces_the_player(self):
+        """П2-10: clip_missing от программы — вместо плеера надпись программы; кнопок прослушивания нет."""
+        html = (PROJECT / "cards.html").read_text(encoding="utf-8")
+        self.assertIn("!it.clip_missing && !clipFailed.has(listenKey)", html)
+        consts = "\n".join(line for line in html.splitlines()
+                           if line.strip().startswith(("const CLIP_FAILED", "const clipFailed", "const clipFailedNote")))
+        start = "    const listenKey = `${it.id}#${revOf(it)}`;\n"
+        block = start + html.split(start, 1)[1].split("      c.append(au);\n    }\n", 1)[0] + "      c.append(au);\n    }\n"
+        script = r"""
+          const document = {createElement: tag => ({tag, addEventListener() {}})};
+          const c = {children: [], append(x) { this.children.push(x); }};
+          const man = {}, it = {id: "r1", clip: "clips/r1.mp3", clip_missing: "Звука этого места нет: …"};
+          const sendInteraction = () => {}, trackPlayed = () => {}, revOf = () => 1, render = () => {};
+        """ + consts + block + r"""
+          if (c.children.length !== 1 || c.children[0].tag !== "p" || c.children[0].textContent !== it.clip_missing)
+            throw Error("вместо надписи программы — плеер или другой текст");
+        """
+        result = subprocess.run([shutil.which("node")], input="(() => {" + script + "})();", capture_output=True,
+                                text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
     @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
     def test_failed_clip_is_replaced_by_a_note(self):
         """Ошибка загрузки звука: вместо молча посеревшего плеера на карточке надпись (cards.html); карточка

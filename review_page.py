@@ -10,9 +10,11 @@
 import argparse
 import json
 import mimetypes
+import os
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -195,6 +197,23 @@ def _context(data, item, center):
     return {"before": " ".join(w["w"] for w in before), "center": center, "after": " ".join(w["w"] for w in after)}
 
 
+def _middle(data, item):
+    """Слова нынешней стенограммы между окнами _window: то, что стоит в тексте на месте, текстом ("" — слов нет).
+
+    П2-11: у места «модели расходятся» и сбоя прохода нет word_ids, и _words для него пуст, а кнопка
+    прослушивания слова оставляет — без этого строка показывала бы «∅» вместо остающихся слов."""
+    import transcript as T
+    times = T._place_time(item)
+    if times is None:
+        return ""
+    t1, t2 = times
+    own = set(item.get("word_ids") or []) if not T.is_gap_place(item) else set()
+    words = sorted((w for seg in data.get("segments") or [] for w in seg.get("words") or []
+                    if isinstance(w.get("s"), (int, float))), key=lambda w: w["s"])
+    return " ".join(str(w.get("w", "")) for w in words if w.get("word_id") in own or not (
+        w["s"] < t1 - 0.005 or (w["s"] >= t2 - 0.005 and w["s"] > t1)))
+
+
 def _words(data, place):
     """Слова места текстом; у пропуска — слова паузы (transcript.place_words), а не word_ids пакета."""
     import transcript as T
@@ -344,7 +363,8 @@ def apply_plan(json_path, markdown):
         if decision is None:                      # ответ не меняет стенограмму (отрицание, «оставить как есть»)
             rows.append({**row, "group": "keep", "kind": "kept"})
             continue
-        center = decision.get("text") or _words(view, spot)
+        # решение без текста слова места не меняет: в строке — то, что останется (П2-11)
+        center = decision.get("text") or _words(view, spot) or _middle(view, spot)
         rows.append({**row, "group": "change", "context": context(aid, view, spot, center)})
     # К29-1: соседние слова строки взяты из текста до «Применить»; если их место меняет другая карточка списка,
     # строка называет её номер — страница не обещает «в тексте будет» без оговорки
@@ -357,18 +377,26 @@ def apply_plan(json_path, markdown):
     return {"rows": rows}
 
 
-def legacy_clip(json_path, rel):
+def _clip_rel(rel):
+    """Ссылка на клип из адреса страницы: clips/….mp3 без «..», обратной косой черты и корня, или None."""
+    rel = unquote(rel)
+    p = PurePosixPath(rel)
+    if "\\" in rel or p.is_absolute() or ".." in p.parts or p.suffix.lower() != ".mp3" or p.parts[:1] != ("clips",):
+        return None
+    return rel
+
+
+def legacy_clip(json_path, rel, man=None):
     """Клип карточки пакета, перенесённого П7, из прежней папки пакета (рядом со старой стенограммой) или None.
 
     Перенос клипы не копирует (Р-3): у перенесённых карточек ссылка clips/<id>.mp3 указывает в новую папку пакета,
     а файл остался в прежней. Только чтение: путь должен быть клипом карточки или её истории в текущем manifest,
     .mp3 без «..», и после resolve() — внутри <прежняя папка пакета>/clips. Прежняя папка — только по
     legacy_job_json из manifest."""
-    rel = unquote(rel)
-    p = PurePosixPath(rel)
-    if "\\" in rel or p.is_absolute() or ".." in p.parts or p.suffix.lower() != ".mp3" or p.parts[:1] != ("clips",):
+    rel = _clip_rel(rel)
+    if rel is None:
         return None
-    man = P.manifest(json_path) or {}
+    man = (P.manifest(json_path) or {}) if man is None else man
     legacy = man.get("legacy_job_json")
     if not isinstance(legacy, str) or not legacy:
         return None
@@ -381,6 +409,99 @@ def legacy_clip(json_path, rel):
     old = P.pack_dir(legacy)
     f = (old / rel).resolve()
     return f if (old / "clips").resolve() in f.parents and f.is_file() else None
+
+
+# П2-10: звука места нет — что видит человек на карточке вместо плеера
+NO_AUDIO = ("Звука этого места нет: файл записи не найден{where}. Положите запись туда под прежним именем и обновите "
+            "страницу — звук появится; до этого можно ответить своим текстом.")
+_RECUT = threading.Lock()
+
+
+def _cut_elsewhere(json_path, man):
+    """Клипы пакета резали в другом месте: пакет перенесён П7 (legacy_job_json) или стенограмма записи теперь
+    в другой папке, чем при сборке (восстановление базы из резерва в новые корни, П2-10). Пакет, чьи клипы
+    удалены здесь же (apply_answers drop_audio), сюда не попадает: удалённое заново не режется."""
+    built = man.get("job_json")
+    if man.get("legacy_job_json"):
+        return True
+    norm = lambda x: os.path.normcase(os.path.abspath(str(x)))   # noqa: E731
+    return isinstance(built, str) and bool(built) and norm(built) != norm(json_path)
+
+
+def _audio(json_path):
+    """Нынешний путь к аудио записи (по её месту аудио в базе) и есть ли там файл."""
+    import transcript as T
+    src = (T.load(json_path).get("file") or "")
+    return src, bool(src) and Path(src).is_absolute() and Path(src).is_file()
+
+
+def recut_clip(json_path, rel):
+    """П2-10: клип карточки, нарезанный заново из нынешнего аудио записи, или None.
+
+    Клип — производное звука записи. После переноса П7 или восстановления базы в новые корни файла клипа в папке
+    пакета нет, а прежней папки может не быть (другой компьютер). Тогда клип режется заново из аудио, найденного
+    по месту аудио записи, с тем же началом (clip_t1/clip_t2 карточки остаются верны): до конца звучания места
+    (слова, начатые в нём, не дальше MAX_WORD_TAIL) и запаса после. Только клип карточки текущего manifest; файл
+    пишется во временный и переименовывается, чтобы страница не отдала недорезанный."""
+    rel = _clip_rel(rel)
+    man = P.manifest(json_path) or {}
+    if rel is None or not _cut_elsewhere(json_path, man):
+        return None
+    items = [it for it in man.get("items") or [] if isinstance(it, dict) and it.get("clip") == rel]
+    pd = P.pack_dir(json_path)
+    out = pd / rel
+    if not items or (pd / "clips").resolve() not in out.resolve().parents:
+        return None
+    import transcript as T
+    data = T.load(json_path)
+    src = Path(data.get("file") or "")
+    if not (src.is_absolute() and src.is_file()):
+        return None
+    words = [w for seg in data.get("segments") or [] for w in seg.get("words") or []
+             if isinstance(w.get("s"), (int, float)) and isinstance(w.get("e"), (int, float))]
+    tail = getattr(P, "MAX_WORD_TAIL", 5.0)
+    try:
+        start = max(0.0, min(float(it["t1"]) - float(it["clip_t1"]) for it in items))
+        stops = []
+        for it in items:
+            t1, t2 = float(it["t1"]), float(it["t2"])
+            sound = max([t2] + [w["e"] for w in words if t1 - 0.005 <= w["s"] <= t2 + 0.005])
+            pad = it.get("pad")
+            after = float(pad[1]) if isinstance(pad, (list, tuple)) and len(pad) == 2 else getattr(P, "PAD_AFTER", 1.5)
+            stops.append(min(sound, t2 + tail) + after)
+    except (KeyError, TypeError, ValueError):
+        return None
+    with _RECUT:
+        if out.is_file():
+            return out.resolve()
+        tmp = out.with_name(f"{out.stem}.{uuid.uuid4().hex}.part.mp3")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([P._ffmpeg(), "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{max(stops):.2f}",
+                            "-i", str(src), "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "64k", str(tmp)],
+                           check=True, capture_output=True, timeout=120)
+            os.replace(tmp, out)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            print("[page] клип не нарезан заново из записи", file=sys.stderr, flush=True)
+            Path(tmp).unlink(missing_ok=True)
+            return None
+    return out.resolve()
+
+
+def clip_notes(json_path, man):
+    """П2-10: {id карточки: надпись} для карточек, у которых файла клипа нет ни в папке пакета, ни в прежней (П7),
+    и нарезать его не из чего — файла записи нет по её месту аудио. Пусто, если запись на месте: клип найдётся
+    или нарежется при прослушивании."""
+    pd = P.pack_dir(json_path)
+    absent = [it["id"] for it in man.get("items") or [] if isinstance(it, dict) and it.get("clip")
+              and not (pd / str(it["clip"])).is_file() and legacy_clip(json_path, it["clip"], man) is None]
+    if not absent:
+        return {}
+    src, found = _audio(json_path)
+    if found:
+        return {}
+    where = f" — «{src}»" if src and Path(src).is_absolute() else " (у записи не указано место аудио)"
+    return dict.fromkeys(absent, NO_AUDIO.format(where=where))
 
 
 def byte_range(header, size):
@@ -507,6 +628,11 @@ def main():
                     manifest = P.manifest(a.json_path)
                     if manifest is None:
                         return self._send(404, {"error": "пакет разбора не найден"})
+                    notes = clip_notes(a.json_path, manifest)
+                    if notes:       # П2-10: на карточке без звука — что случилось и что делать, а не немой плеер
+                        manifest = dict(manifest, items=[dict(it, clip_missing=notes[it["id"]])
+                                                         if isinstance(it, dict) and it.get("id") in notes else it
+                                                         for it in manifest.get("items") or []])
                     return self._send(200, manifest)
                 f = (pd / u).resolve()
                 if pd.resolve() in f.parents and f.is_file() and (f.parent == pd.resolve() or
@@ -515,6 +641,8 @@ def main():
                     return self._send_file(f)
                 # клип старой карточки перенесённого пакета — из прежней папки пакета, только чтение (Р-3)
                 f = legacy_clip(a.json_path, u)
+                if f is None:           # П2-10: клипа нет и в прежней папке — нарезать заново из записи
+                    f = recut_clip(a.json_path, u)
                 if f is not None:
                     return self._send_file(f)
                 self._send(404, {"error": "не найдено"})
