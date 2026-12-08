@@ -62,8 +62,11 @@ $cases = @(
     @{ name = "quoted python"; line = '"C:\test\program\.venv\Scripts\python.exe"'; found = $true },
     @{ name = "path at end"; line = 'python C:\test\program'; found = $true },
     @{ name = "path in quotes"; line = 'python "C:\test\program" --option'; found = $true },
-    @{ name = "space is not a boundary"; line = 'python C:\test\program other'; found = $false },
+    @{ name = "space is a boundary"; line = 'python tool.py C:\test\program --option'; found = $true },
+    @{ name = "tab is a boundary"; line = "python C:\test\program`t--option"; found = $true },
     @{ name = "forward slash and case"; line = 'python c:\TEST\PROGRAM/server.py'; found = $true },
+    @{ name = "forward slashes"; line = 'python C:/test/program/server.py'; found = $true },
+    @{ name = "forward slashes, neighbor"; line = 'python C:/test/program-b/pip.py'; found = $false },
     @{ name = "later valid occurrence"; line = 'python C:\test\program-old C:\test\program\server.py'; found = $true }
 )
 foreach ($case in $cases) {
