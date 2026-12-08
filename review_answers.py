@@ -904,7 +904,7 @@ def _apply_free_locked(json_path, md_path, free, dry_run=False):
         vocab_words = list(vd.get("terms") or []) + [p.get("name") for p in vd.get("participants") or [] if p.get("name")]
     except Exception:
         pass
-    edits, reports, closed, conflicts = F.plan(man, valid_free, data, vocab_words)
+    edits, reports, closed, conflicts = F.plan(man, valid_free, data, vocab_words, card_order(man))
     targets = {}
     for edit in edits:
         ids = list(edit.get("word_ids") or [])
