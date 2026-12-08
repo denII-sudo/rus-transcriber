@@ -1,4 +1,5 @@
 <title>Разбор расшифровки</title>
+<link rel="icon" id="page-icon" href="data:,">
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
 /* Лента карточек: сводка сверху, одна колонка мест; у каждого — клип, реплика с местом, вопрос, варианты. */
@@ -37,6 +38,8 @@ button.chip[aria-pressed="true"]{background:var(--fg);color:var(--bg);border-col
 .card[data-done="1"]{border-color:color-mix(in srgb,var(--ok) 45%,var(--line))}
 .head{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline}
 .tc{font:500 .95rem var(--f-mono);font-variant-numeric:tabular-nums}
+/* номер карточки — первым в шапке, всегда: по нему человек отмечает карточку и читает отчёт «Применить» */
+.head .no{font:700 1.1rem var(--f-mono);font-variant-numeric:tabular-nums}
 .who{font-weight:600}
 .reasons{display:flex;gap:4px;flex-wrap:wrap;margin-left:auto}
 .ctx{display:grid;gap:4px;font-size:.93rem;min-width:0}
@@ -102,9 +105,19 @@ audio{width:100%;height:36px}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 #list{display:grid;gap:12px}
 .empty{padding:28px 16px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:10px}
+/* Различимость страниц (08.12): цвет страницы — только метка (значок вкладки, полоска вверху, точка в полосе),
+   смысла не несёт; рамки карточек не трогает. Полоса после прокрутки — одна строка, не выше 32 px. */
+body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;background:var(--page,transparent);z-index:6}
+.pin{position:fixed;top:4px;left:0;right:0;z-index:5;height:28px;box-sizing:border-box;display:flex;align-items:center;gap:8px;padding:0 max(16px,env(safe-area-inset-left,0px));background:var(--surface);border-bottom:1px solid var(--line);font:500 .85rem/1 var(--f-body)}
+.pin[hidden]{display:none}
+.pin .dot{flex:none;width:10px;height:10px;border-radius:50%;background:var(--page,var(--muted))}
+.pin .name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pin .rest{flex:none;white-space:nowrap}
+.card{scroll-margin-top:44px}
 @media (prefers-reduced-motion: reduce){*{transition:none!important}}
 </style>
 
+<div class="pin" id="pin" hidden><i class="dot"></i><span class="name" id="pin-text"></span><span class="rest" id="pin-rest"></span></div>
 <div class="wrap">
   <header>
     <h1 id="title">Разбор расшифровки</h1>
@@ -183,7 +196,8 @@ audio{width:100%;height:36px}
   const CLIP_FAILED = "Звук места не загрузился: файла клипа нет или он не открывается.";
   // шаг А: звук места не загрузился в этой сессии страницы («id#редакция») — кнопок прослушивания нет, как без клипа
   const clipFailed = new Set();
-  const clipFailedNote = () => Object.assign(document.createElement("p"), {className: "side clip-failed", textContent: CLIP_FAILED});
+  // clip_missing — звука нет и нарезать его не из чего (файла записи нет): надпись программы, что делать
+  const clipFailedNote = (text) => Object.assign(document.createElement("p"), {className: "side clip-failed", textContent: text || CLIP_FAILED});
   const playedSpans = {};          // «id#редакция» → слитые проигранные куски клипа в этой сессии страницы
   const heardHere = new Set();     // «id#редакция»: отрезок места проигран целиком в этой сессии
   const isListen = (o) => !!(o && o.decision && o.decision.listened);
@@ -225,6 +239,10 @@ audio{width:100%;height:36px}
     const k = ((man.answer_states || {})[a.id] || {}).keep;
     return kindOf(a) === "keep" && !!k && k.ts === a.ts && k.source === a.source;
   };
+  // Номер карточки — один для шапки, списка перед «Применить», отчёта и отказов пересборки: место в man.items с 1
+  // (как card у answer_states_of). Список только дополняется (заменённая карточка — на своём месте, новая — в конец),
+  // поэтому номер не меняется ни от фильтра, ни от обновления вопроса. Неизвестная карточка — её id.
+  const cardNo = (id, items = man && man.items) => { const i = (items || []).findIndex(x => x.id === id); return i >= 0 ? i + 1 : id; };
   const whyOf = (it) => ((man.answer_states || {})[it.id] || {}).why || "";
   const detailOf = (it) => ((man.answer_states || {})[it.id] || {}).detail || "";
   // В-1: у внесённого ответа нет снимка — со страницы его не отменить и не заменить
@@ -354,7 +372,7 @@ audio{width:100%;height:36px}
     if (cannotApply(it, a) && !ownRefusal(it, a)) return "";
     // В-1: рецепт замены через отмену у ответа без снимка не годится — вместо него «Вернуть как было»
     if (!cloud && state === "pending_new" && undoOf(it) === false) {
-      const n = ((man.answer_states || {})[it.id] || {}).card || ((man.items || []).indexOf(it) + 1) || "";
+      const n = cardNo(it.id);
       return `${PENDING_NO_UNDO}. Если внесённый ответ неверен — скажите Claude: «исправь место карточки ${n}»`;
     }
     // К-В3: отказ замены — уточнение программы («прежний ответ не заменён: …») само говорит причину и шаг;
@@ -449,9 +467,9 @@ audio{width:100%;height:36px}
   // карточки, с причиной и шагом программы. Пустой список — применять было нечего.
   function reportLines(rep, items) {
     const lines = [], action = [];
-    const cardName = (id, n) => { const it = items.find(x => x.id === id); n = n || (items.indexOf(it) + 1);
-      return `Карточка ${n || id}` + (it && it.t ? ` (${it.t})` : ""); };
-    const num = (o) => o.card || (items.findIndex(x => x.id === o.id) + 1) || o.id;
+    const cardName = (id) => { const it = items.find(x => x.id === id);
+      return `Карточка ${cardNo(id, items)}` + (it && it.t ? ` (${it.t})` : ""); };
+    const num = (o) => cardNo(o.id, items);
     // К-14: ответ, внесённый раньше и не изменившийся, — «без изменений»; исходы, где решать человеку, — всегда в действиях
     const same = new Set(rep.unchanged || []), rows = rep.outcomes || [];
     const DONE = ["applied", "reverted", "kept_previous"], QUIET = ["skipped", "already_decided"];
@@ -459,7 +477,7 @@ audio{width:100%;height:36px}
     const quiet = rows.filter(o => QUIET.includes(o.outcome) || (DONE.includes(o.outcome) && same.has(o.id)));
     if (now.length) lines.push(`Применено сейчас: ${now.length} (карточки ${now.map(num).join(", ")})`);
     // уточнение к внесённому (например, В-1: со страницы его не отменить) — строкой под группой
-    now.filter(o => o.detail).forEach(o => lines.push(`${cardName(o.id, o.card)}: ${o.detail}`));
+    now.filter(o => o.detail).forEach(o => lines.push(`${cardName(o.id)}: ${o.detail}`));
     // «было → стало» без видимой разницы (was_now показывает не всю замену) — сама замена
     const shown = (c) => c.was_now && !/^(.*) → \1$/.test(c.was_now) ? c.was_now : (c.applied || []).join("; ");
     if (rep.free_text) (rep.free_text.cards || []).forEach(c => { if (shown(c)) lines.push(`${cardName(c.id)}: ${shown(c)}`); });
@@ -467,7 +485,7 @@ audio{width:100%;height:36px}
     if (quiet.length) lines.push(`Без изменений: ${quiet.length} — применены раньше или пропущены (карточки ${quiet.map(num).join(", ")})`);
     // apply_conflict: уточнение программы (версия стенограммы, слова вне места) полнее общей причины — без повтора
     rows.filter(o => !DONE.includes(o.outcome) && !QUIET.includes(o.outcome)).forEach(o =>
-      action.push(`${cardName(o.id, o.card)}: ` +
+      action.push(`${cardName(o.id)}: ` +
         // Н-9, PR В: по месту уже новая редакция карточки (core._refresh_unapplicable_cards) — шаг один: ответить
         ((rep.refreshed_cards || []).includes(o.id) ? "слова места изменились, ваш ответ не внесён и перенесён в историю карточки — по этому месту новая карточка, ответьте на неё" :
         o.outcome === "apply_conflict" && o.detail ? `не применён: ${o.detail}` :
@@ -586,7 +604,7 @@ audio{width:100%;height:36px}
   const lostRecords = new Map();       // id карточки → {text, head, base: прежняя метка ответа, sent: отправленное, fresh}
   let lostBanner = "";
   function lostSync() {
-    const text = [...lostRecords].map(([id, r]) => `Карточка ${id}: ${r.text}`).join("\n");
+    const text = [...lostRecords].map(([id, r]) => `Карточка ${cardNo(id)}: ${r.text}`).join("\n");
     const n = $("mode-note");
     if (text) { if (n && n.style) n.style.whiteSpace = "pre-line"; note(text, "warn"); }
     else if (lostBanner && n && n.textContent === lostBanner) note("");
@@ -941,7 +959,7 @@ audio{width:100%;height:36px}
   const cardCache = new Map();
   const cardSig = (it) => JSON.stringify([man.version, revOf(it), answers[it.id] || null, (man.answer_states || {})[it.id] || null,
     editing.has(it.id), (man.conflicts || []).some(c => c.id === it.id), !!man.clips_removed, api && api.voiceMode, heardOf(it),
-    conditionOf(it), clipFailed.has(`${it.id}#${revOf(it)}`)]);
+    conditionOf(it), clipFailed.has(`${it.id}#${revOf(it)}`), cardNo(it.id)]);
   // Черновик — набранное в поле своего ответа и в примечании — хранится отдельно от элемента карточки (T280-1…4):
   // он не пропадает, пока поля на карточке нет (она стала неприменимой), и не переходит к другому месту после пересборки
   // пакета (ключ — id и версия пакета). Новая редакция того же места черновик получает: «ваш текст остался в поле» (К-17).
@@ -1076,7 +1094,7 @@ audio{width:100%;height:36px}
     keep.onclick = () => send(it, {kind: "skip", text: "пропущено"}, state);
     row.append(keep); box.append(row);
     add("span", STALE_KEEP, "side");
-    add("span", STALE_STEP[open].replace("{n}", String(man.items.indexOf(it) + 1)));
+    add("span", STALE_STEP[open].replace("{n}", String(cardNo(it.id))));
     return box;
   }
   function card(it) {
@@ -1084,7 +1102,8 @@ audio{width:100%;height:36px}
     const c = document.createElement("article");
     c.className = "card"; c.dataset.id = it.id; c.dataset.rev = String(revOf(it)); c.dataset.done = needsAnswer(it) ? "0" : "1"; c.dataset.applied = appliedCard(it, a) ? "1" : "0";
     const head = document.createElement("div"); head.className = "head";
-    head.innerHTML = `<span class="tc"></span><span class="who"></span><span class="reasons"></span>`;
+    head.innerHTML = `<span class="no"></span><span class="tc"></span><span class="who"></span><span class="reasons"></span>`;
+    head.querySelector(".no").textContent = `№${cardNo(it.id)}`;
     head.querySelector(".tc").textContent = it.t;
     head.querySelector(".who").textContent = it.speaker || "";
     (it.reasons || []).forEach(r => { const s = document.createElement("span"); s.className = "chip"; s.textContent = chipText(it, r); head.querySelector(".reasons").append(s); });
@@ -1092,7 +1111,7 @@ audio{width:100%;height:36px}
     c.append(head);
 
     const listenKey = `${it.id}#${revOf(it)}`;
-    if (!man.clips_removed && it.clip && clipFailed.has(listenKey)) c.append(clipFailedNote());
+    if (!man.clips_removed && it.clip && (it.clip_missing || clipFailed.has(listenKey))) c.append(clipFailedNote(it.clip_missing));
     else if (!man.clips_removed && it.clip) {    // карточка без звука: нет исходной записи или клип не нарезался
       const au = document.createElement("audio"); au.controls = true; au.preload = "none"; au.src = it.clip;
       au.addEventListener("play", () => sendInteraction(it, "audio_play"));
@@ -1138,7 +1157,7 @@ audio{width:100%;height:36px}
     const state = document.createElement("div"); state.className = "state";
     if (stale) { c.append(staleView(it, a, state), state); return c; }
     // нет звука места (или он не загрузился) и место не прослушано раньше — кнопок прослушивания нет (раздел 10)
-    const canHear = !man.clips_removed && !!it.clip && !clipFailed.has(listenKey), heardNow = heardOf(it);
+    const canHear = !man.clips_removed && !!it.clip && !it.clip_missing && !clipFailed.has(listenKey), heardNow = heardOf(it);
     if (holdsApplied(it, a)) {
       const er = document.createElement("div"); er.className = "edit-row";
       const st = stateOf(it, a), noUndo = undoOf(it) === false, acts = appliedActions(it, a);
@@ -1290,6 +1309,7 @@ audio{width:100%;height:36px}
     $("count").textContent = `${done} / ${man.items.length}`;
     $("apply").textContent = applyLabel();
     $("meter").style.width = `${man.items.length ? 100 * done / man.items.length : 0}%`;
+    if (typeof markPage === "function") markPage(man.items.length - done);
     const show = man.items.filter(it => showAll || needsAnswer(it));
     // фокус и позицию курсора возвращаем самому элементу (у поля примечания id нет, а замена узлов снимает фокус),
     // а если карточка пересобрана — элементу с тем же id
@@ -1354,7 +1374,7 @@ audio{width:100%;height:36px}
     const it = man.items.find(x => x.id === row.id); if (!it) return null;
     const a = answers[row.id], el = document.createElement("div"); el.className = "row";
     const tc = document.createElement("span"); tc.className = "tc"; tc.textContent = it.t || "";
-    const pid = document.createElement("span"); pid.className = "pid"; pid.textContent = it.id; tc.append(pid);
+    const pid = document.createElement("span"); pid.className = "pid"; pid.textContent = `№${cardNo(it.id)} (${it.id})`; tc.append(pid);
     const what = document.createElement("span");
     const res = document.createElement("button"); res.type = "button"; res.className = "res";
     res.title = "Перейти к карточке"; res.textContent = planResult(it, a, row); res.onclick = () => goToCard(it.id, false);
@@ -1370,13 +1390,13 @@ audio{width:100%;height:36px}
     const line = (cls, text) => { const x = document.createElement("span"); x.className = cls; x.textContent = text; el.append(x); return x; };
     if (row.context) {
       // К29-1: соседние слова — из текста до «Применить»; если их меняет другая карточка списка, строка так и говорит
-      const near = (row.near || []).length ? ` (соседние слова показаны до применения ${row.near.length > 1 ? "карточек" : "карточки"} ${row.near.join(", ")})` : "";
+      const near = (row.near || []).length ? ` (соседние слова показаны до применения ${row.near.length > 1 ? "карточек" : "карточки"} ${row.near.map(x => cardNo(x)).join(", ")})` : "";
       const c = line("ctx", "в тексте будет" + near + ": …" + (row.context.before ? row.context.before + " " : ""));
       const m = document.createElement("mark"); m.textContent = row.context.center || "∅"; c.append(m, (row.context.after ? " " + row.context.after : "") + "…");
     }
     (row.warnings || []).forEach(w => line("warn", "⚠ " + w));
     if (row.group === "refresh") line("warn", `Слова места изменились (${row.why}). После «Применить» по этому месту появится новая карточка с тем же номером — ответьте на неё заново.`);
-    if (row.partners) line("warn", `Ответы ${[row.id, ...row.partners].join(" и ")} правят одни и те же слова — не впишется ни один. Измените один из ответов.`);
+    if (row.partners) line("warn", `Ответы карточек ${[row.id, ...row.partners].map(x => cardNo(x)).join(" и ")} правят одни и те же слова — не впишется ни один. Измените один из ответов.`);
     else if (row.group === "blocked" && row.why) line("warn", `Не впишется: ${row.why}.`);
     return el;
   }
@@ -1410,9 +1430,56 @@ audio{width:100%;height:36px}
   }
 
   function header() {
-    $("title").textContent = "Разбор: " + (man.audio || "").replace(/\.[^.]+$/, "");
-    $("sub").textContent = `${man.items.length} мест · версия ${man.version}` + (man.pack_rev ? ` · карточки обновлялись: ${man.pack_rev}` : "") +
+    $("title").textContent = "Разбор: " + recordName();
+    const sub = $("sub");
+    sub.textContent = [man.recorded_at && man.recorded_at.split("-").reverse().join("."), durationText(man.duration), partLabel(),
+                       placesText(man.items.length), man.install_label].filter(Boolean).join(" · ");
+    sub.title = `Версия пакета ${man.version}` + (man.pack_rev ? ` · карточки обновлялись: ${man.pack_rev}` : "") +
       (LOCAL ? " · на этом компьютере" : " · облако");
+  }
+  // Различимость страниц (08.12, ops research/2026-12-08-pages-distinct, вариант «В», PD‑1…PD‑5): несколько открытых страниц
+  // различаются заголовком вкладки, строкой под заголовком, цветом-меткой и полосой после прокрутки. Цвет — номер page_color
+  // от сборщика пакета; без номера — из ключа пакета (page_key: хэш папки пакета, без путей); без ключа — по имени записи. AL367-1: шесть цветов, попарно далёких
+  // по тону (не меньше 40°), — две страницы различимы с одного взгляда; от цветов состояний тон отстоит не меньше чем на 15°.
+  const PAGE_COLORS = ["#8a7400", "#4a8c0f", "#0c8599", "#4c4cd6", "#9c36b5", "#d6336c"];
+  function placesText(n) {                    // AL367-2: «1 место», «3 места», «5 мест», «21 место»
+    const t = n % 100 >= 11 && n % 100 <= 14 ? "мест" : ["мест", "место", "места", "места", "места"][n % 10] || "мест";
+    return `${n} ${t}`;
+  }
+  function recordName() { return (man.audio || "").replace(/\.[^.]+$/, "") || "запись"; }
+  function partLabel() { return man.portion && man.portion.number ? `ч.${man.portion.number}` : ""; }
+  function durationText(d) {
+    const m = /^(\d+):(\d\d):(\d\d)$/.exec(d || "");
+    if (!m) return "";
+    const total = +m[1] * 60 + +m[2] + (+m[3] >= 30 ? 1 : 0), h = Math.floor(total / 60), min = total % 60;  // T367-3: 1:59:40 — «2 ч 00 мин»
+    return h ? `${h} ч ${String(min).padStart(2, "0")} мин` : `${Math.max(min, 1)} мин`;
+  }
+  function pageColor() {
+    // AL367-3: номер цвета выдаёт сборщик пакета — первый не занятый последними пакетами этой папки данных
+    if (Number.isInteger(man.page_color) && man.page_color >= 0) return PAGE_COLORS[man.page_color % PAGE_COLORS.length];
+    let h = 2166136261;                       // FNV-1a: один и тот же ключ — один и тот же цвет
+    for (const ch of String(man.page_key || recordName())) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }
+    return PAGE_COLORS[h % PAGE_COLORS.length];
+  }
+  function pageTitle(open) { return [partLabel(), recordName(), man.install_label, `${open} без ответа`].filter(Boolean).join(" · "); }
+  function markPage(open) {
+    document.title = pageTitle(open);
+    const color = pageColor();
+    if (document.documentElement && document.documentElement.style) document.documentElement.style.setProperty("--page", color);
+    const icon = $("page-icon"), letter = (recordName().match(/[\p{L}\p{N}]/u) || [""])[0].toUpperCase();
+    if (icon) icon.href = "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">`
+      + `<rect width="32" height="32" rx="7" fill="${color}"/><text x="16" y="22.5" font-family="Arial,sans-serif" font-size="19" `
+      + `font-weight="700" text-anchor="middle" fill="#fff">${letter}</text></svg>`);
+    // T367-2: обрезается только название записи; метка папки данных и счётчик видны всегда
+    const pin = $("pin-text"), rest = $("pin-rest");
+    if (pin) pin.textContent = [partLabel(), recordName()].filter(Boolean).join(" · ");
+    if (rest) rest.textContent = [man.install_label, `${open} без ответа`].filter(Boolean).map(s => " · " + s).join("");
+  }
+  // полоса появляется, когда строка записи под заголовком ушла за верх экрана
+  function watchPin() {
+    if (typeof IntersectionObserver !== "function" || !$("pin") || !$("sub")) return;
+    new IntersectionObserver(([e]) => { $("pin").hidden = e.isIntersecting || e.boundingClientRect.top > 0; },
+                             {rootMargin: "-32px 0px 0px 0px"}).observe($("sub"));
   }
   // Карточки заменены или дописаны в том же пакете (или пакет пересобран): новый manifest; render перерисует
   // только изменённые и новые карточки.
@@ -1481,6 +1548,7 @@ audio{width:100%;height:36px}
       api = {voiceMode: null, async load() { return merge(); }, async answer() { throw new Error("ответы сохранить негде"); }, subscribe() {}};
       if (!man.applied) note("Сохранение ответов недоступно в этом просмотре: откройте страницу под своей учётной записью.", "warn");
     }
+    if (typeof watchPin === "function") watchPin();
     render();
   }
   start();
