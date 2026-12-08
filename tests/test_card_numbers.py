@@ -5,7 +5,7 @@
 - на странице хоть одна карточка отрисована без номера первым в шапке — при обоих фильтрах и во всех состояниях;
 - номер на странице расходится с отчётом «Применить» или списком перед ним;
 - в коде появился другой способ посчитать номер карточки;
-- инструмент MCP или команда rt.py о карточках отдаёт агенту ответ мимо `card_numbered`;
+- инструмент MCP или команда rt.py о карточках отдаёт агенту ответ мимо `with_card_order`;
 - ответ программы о карточке (настоящий отчёт «Применить») после `numbered` называет карточку без её номера.
 Node.js для страницы; данные синтетические, во временной папке.
 """
@@ -104,7 +104,7 @@ class OneSourceOfNumber(unittest.TestCase):
         self.assertIn('return {it.get("id"): n for n, it in enumerate((man or {}).get("items") or [], 1)}', src)
 
 
-# Вызовы программы, ответ которых говорит агенту о карточках: такой ответ уходит агенту только через card_numbered.
+# Вызовы программы, ответ которых говорит агенту о карточках: такой ответ уходит агенту только через with_card_order.
 CARD_CALLS = {"build_review_pack", "apply_answers", "add_answers", "review_items", "reopen_review", "edit_span",
               "apply_review_files"}
 
@@ -115,7 +115,7 @@ def _calls(node):
 
 
 class AgentAnswersNumbered(unittest.TestCase):
-    def test_mcp_tools_about_cards_go_through_card_numbered(self):
+    def test_mcp_tools_about_cards_go_through_with_card_order(self):
         tree = ast.parse((PROJECT / "server.py").read_text(encoding="utf-8"))
         tools, missed = [], []
         for fn in tree.body:
@@ -124,13 +124,13 @@ class AgentAnswersNumbered(unittest.TestCase):
             calls = _calls(fn)
             if fn.name == "review_pack_info" or calls & CARD_CALLS:
                 tools.append(fn.name)
-                if not calls & {"card_numbered", "numbered"}:
+                if not calls & {"with_card_order", "numbered"}:
                     missed.append(fn.name)
         self.assertGreaterEqual(len(tools), 8, tools)
         self.assertEqual(missed, [])
 
-    def test_rt_commands_about_cards_go_through_card_numbered(self):
-        """T366-3: каждый вызов о карточках в rt.py — сразу внутри card_numbered, в out(...) или в переменную."""
+    def test_rt_commands_about_cards_go_through_with_card_order(self):
+        """T366-3: каждый вызов о карточках в rt.py — сразу внутри with_card_order, в out(...) или в переменную."""
         tree = ast.parse((PROJECT / "rt.py").read_text(encoding="utf-8"))
         parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
         bare, found = [], 0
@@ -138,7 +138,7 @@ class AgentAnswersNumbered(unittest.TestCase):
                      and (n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)) in CARD_CALLS):
             found += 1
             up = parent.get(call)
-            if not (isinstance(up, ast.Call) and "card_numbered" == getattr(up.func, "attr", getattr(up.func, "id", None))):
+            if not (isinstance(up, ast.Call) and "with_card_order" == getattr(up.func, "attr", getattr(up.func, "id", None))):
                 bare.append(call.lineno)
         self.assertGreaterEqual(found, 5)
         self.assertEqual(bare, [])

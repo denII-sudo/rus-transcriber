@@ -645,7 +645,7 @@ def review_items(job_id: str, offset: int = 0, limit: int = 40, reasons: str = "
     Много мест — сначала brief=True, потом подробно только нужные. Разбирать по смыслу (вопрос педагога —
     ответ ребёнка, обращение по имени, род глагола), выбирая из имеющихся вариантов; решения — apply_review."""
     try:
-        return json.dumps(core.card_numbered(job_id, core.review_items(job_id, offset, limit, reasons, min_sec, brief,
+        return json.dumps(core.with_card_order(job_id, core.review_items(job_id, offset, limit, reasons, min_sec, brief,
                                                                         status, order=order)),
                           ensure_ascii=False, indent=None if brief else 1)
     except core.CoreError as ex:
@@ -691,7 +691,7 @@ def edit_span(job_id: str, t1: float, t2: float, text: str, speaker: str = "", n
     try:
         if by == "human":
             return "Правку с авторством человека вносите через локальную карточку с подтверждением"
-        rep = core.card_numbered(job_id, core.edit_span(job_id, t1, t2, text, speaker, note, by))
+        rep = core.with_card_order(job_id, core.edit_span(job_id, t1, t2, text, speaker, note, by))
         body = json.dumps(rep, ensure_ascii=False, indent=1)
         # противоречие решению человека: первая строка прямо говорит, что ничего не записано (PR 13б)
         return rep["text"] + "\n" + body if rep.get("written") is False else body
@@ -704,7 +704,7 @@ def reopen_review(job_id: str, ids: str) -> str:
     """Снова открывает места разбора (решённые или оставленные человеку), например "r57,r88", — чтобы
     решить их заново через apply_review. Карточки пересобирать не нужно."""
     try:
-        return json.dumps(core.card_numbered(job_id, core.reopen_review(job_id, ids)), ensure_ascii=False, indent=1)
+        return json.dumps(core.with_card_order(job_id, core.reopen_review(job_id, ids)), ensure_ascii=False, indent=1)
     except (core.CoreError, storage.StorageError) as ex:      # запись ревизии: исход недописанного файла словами
         return core.say_error(ex)
 
@@ -729,7 +729,7 @@ def apply_review(job_id: str, decisions: list[dict]) -> str:
     if not s or s.get("state") != "done" or "json" not in s:
         return "Расшифровка не найдена или ещё не готова"
     report = core.apply_review_files(s["json"], s["markdown"], decisions)
-    return json.dumps(core.card_numbered(job_id, report), ensure_ascii=False, indent=2)
+    return json.dumps(core.with_card_order(job_id, report), ensure_ascii=False, indent=2)
 
 
 def _read_limited_text(path, limit):
@@ -1276,9 +1276,9 @@ def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: boo
     ответов на прежнюю и «Применить». Минуты — оценка труда, а не полнота: не говорите, что запись проверена."""
     try:
         rep = core.build_review_pack(job_id, items, rebuild, minutes)
-        return json.dumps(core.card_numbered(job_id, rep), ensure_ascii=False, indent=1)
+        return json.dumps(core.with_card_order(job_id, rep), ensure_ascii=False, indent=1)
     except (core.CoreError, storage.StorageError) as ex:      # состояние пакета пишется в запись
-        return core.card_numbered(job_id, core.say_error(ex))
+        return core.with_card_order(job_id, core.say_error(ex))
 
 
 @mcp.tool()
@@ -1529,7 +1529,7 @@ def import_answers(job_id: str, answers: list[dict], source: str = "cloud") -> s
     jp, _ = _job_json(job_id)
     if not jp:
         return "Расшифровка не найдена или ещё не готова"
-    return json.dumps(core.card_numbered(job_id, P.add_answers(jp, answers, source)), ensure_ascii=False, indent=1)
+    return json.dumps(core.with_card_order(job_id, P.add_answers(jp, answers, source)), ensure_ascii=False, indent=1)
 
 
 @mcp.tool()
@@ -1562,7 +1562,7 @@ def apply_answers(job_id: str, drop_audio: bool = False) -> str:
     rep = core.apply_answers(job_id)
     if drop_audio:
         rep["audio_removed"] = P.drop_audio(jp)
-    return json.dumps(core.card_numbered(job_id, rep), ensure_ascii=False, indent=1)
+    return json.dumps(core.with_card_order(job_id, rep), ensure_ascii=False, indent=1)
 
 
 def _speak(text):
