@@ -128,12 +128,14 @@ function Get-ProgramProcesses([string]$root) {
         $chain += [int]$cur.ParentProcessId
         $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$($cur.ParentProcessId)" -ErrorAction SilentlyContinue
     }
+    $root = $root.TrimEnd('\', '/')
     $prefix = $root + [IO.Path]::DirectorySeparatorChar
+    $commandPath = [regex]::Escape($root) + '(?=[\\/"'']|$)'
     return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         ($chain -notcontains [int]$_.ProcessId) -and (
             ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) -or
             ($_.Name -match '^(python|pythonw|opencode)' -and $_.CommandLine -and
-             $_.CommandLine.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0))
+             $_.CommandLine -match $commandPath))
     })
 }
 # Делит процессы программы на задачи (расшифровка, обучение голосов, тест скорости) и остальное (сервер и др.).
