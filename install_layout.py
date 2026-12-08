@@ -91,17 +91,38 @@ def retire_previous_application(target, old_files):
 
 
 
+def _not_needed_by_the_program(relative):
+    """Environment files the program never reads (proof: ops reports/2026-12/2026-12-08-install-size-plan.md).
+
+    In site-packages: folders named exactly "tests" (no working module imports them; test/testing stay, torch
+    imports torch.testing), ONNX conformance data, C++ headers and import libraries (only for building extensions
+    and torch.compile, which the program does not use). The pip cache: everything is installed by the time the
+    inventory is written. Lost: test APIs of the packages and building PyTorch extensions."""
+    pieces = relative.split("/")
+    if pieces[:2] == ["cache", "pip"]:
+        return True
+    if pieces[:3] != [".venv", "Lib", "site-packages"]:
+        return False
+    package = pieces[3:]
+    return ("tests" in package[:-1] or package[:4] == ["onnx", "backend", "test", "data"]
+            or package[:2] in (["torch", "include"], ["openvino", "include"])
+            or (package[:2] == ["torch", "lib"] and len(package) == 3 and package[2].lower().endswith(".lib")))
+
+
 def _record_environment(target, record, journal):
-    """Inventory of the private environment. Its hash enters the journal before the file appears, and the file
-    appears whole (link from a written temporary file): a recorded hash is the proof the file is ours, and a
-    retry after a break before the file appeared simply writes it again."""
+    """Inventory of the private environment, after removing what the program never reads.
+
+    The hash enters the journal before the file appears, and the file appears whole (link from a written
+    temporary file): a recorded hash is the proof the file is ours. A retry removes its own inventory and walks
+    the environment again: pip runs again on a retry and may have changed it. The whole environment is walked
+    and checked for links before anything is removed."""
     inventory = target / ENVIRONMENT_INVENTORY
     published = record.get("environment_inventory_sha256")
     if inventory.exists() or buildinfo.is_redirected_path(inventory):
         if (published is None or not buildinfo.is_regular_file(inventory)
                 or buildinfo.file_hash(inventory) != published):
             raise ValueError("Перечень частной среды не подтверждён записью операции; сохранён без изменений.")
-        return published
+        inventory.unlink()
     runtime, venv = target / "runtime", target / ".venv"
     present = [component for component in (runtime, venv) if component.exists() or buildinfo.is_redirected_path(component)]
     if not present:
@@ -118,17 +139,31 @@ def _record_environment(target, record, journal):
             raise ValueError("Штатная папка кэша является ссылкой.")
         if folder.is_dir():
             present.append(folder)
-    files = {}
+    found = []
     for component in present:
         for folder, dirs, names in os.walk(component, followlinks=False, onerror=read_error):
             parent = Path(folder)
             if any(buildinfo.is_redirected_path(parent / name) for name in (*dirs, *names)):
                 raise ValueError("В составе частной среды обнаружена ссылка.")
-            for name in names:
-                file = parent / name
-                if file == runtime / "runtime-info.json":
-                    continue
-                files[file.relative_to(target).as_posix()] = buildinfo.file_hash(file)
+            found.extend(parent / name for name in names if parent / name != runtime / "runtime-info.json")
+    files, emptied, checked = {}, set(), {target: True}
+
+    def ordinary(folder):
+        if folder not in checked:
+            checked[folder] = ordinary(folder.parent) and not buildinfo.is_redirected_path(folder)
+        return checked[folder]
+
+    for file in found:
+        relative = file.relative_to(target).as_posix()
+        if not _not_needed_by_the_program(relative):
+            files[relative] = buildinfo.file_hash(file)
+            continue
+        if not ordinary(file.parent) or not buildinfo.is_regular_file(file):
+            raise ValueError("В составе частной среды обнаружена ссылка.")
+        file.unlink()
+        emptied.add(file.parent)
+    for folder in sorted(emptied, key=lambda path: len(path.parts), reverse=True):
+        _remove_empty_parents(folder / "-", target / "cache" if folder.is_relative_to(target / "cache") else venv)
     content = json.dumps({"schema": 1, "files": files}).encode("utf-8")
     published = hashlib.sha256(content).hexdigest()
     record["environment_inventory_sha256"] = published
