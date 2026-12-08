@@ -195,7 +195,8 @@ def cmd_db_restore(a):
     else:
         for index, user in enumerate(users, 1):
             say(f"{index}. {user['display_name'] or '(без имени)'}")
-        choice = int(ask("Кому принадлежит восстановленная база? Введите номер: ")) - 1
+        answer = ask("Кому принадлежит восстановленная база? Введите номер: ")
+        choice = int(answer) - 1 if answer.isdecimal() else -1     # не число — отказ словами, не трассировка
         if not 0 <= choice < len(users):
             raise core.CoreError("некорректный номер пользователя")
         user_id = users[choice]["user_id"]

@@ -582,6 +582,24 @@ finally:
         human_ok.assert_not_called()
         self.assertFalse(destination.exists())
 
+    def test_wizard_refuses_a_user_number_that_is_not_a_number(self):
+        # Тот же вид, что П2-7: нечисловой ответ на вопрос о номере пользователя — отказ словами, без трассировки.
+        import rt
+        from types import SimpleNamespace
+
+        info = {"path": "резерв", "recordings": 0, "roots": [{"root_id": "r", "path": str(self.base), "kind": "documents"}],
+                "users": [{"user_id": "u1", "display_name": "Первый"}, {"user_id": "u2", "display_name": "Второй"}],
+                "restore_guard_locked": True, "warning": []}
+        args = SimpleNamespace(backup="резерв", dest=str(self.base / "restored.sqlite3"), root=[f"r={self.base}"])
+        for reply in ("два", "", "3", "²"):
+            with self.subTest(reply=reply), mock.patch.object(rt.core, "inspect_backup", return_value=info), \
+                    mock.patch.object(rt, "ask", return_value=reply), mock.patch.object(rt, "human_ok") as human_ok, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(rt.core.CoreError) as caught:
+                    rt.cmd_db_restore(args)
+                self.assertIn("некорректный номер пользователя", str(caught.exception))
+                human_ok.assert_not_called()
+
     def test_model_step_header_dates_audio_from_its_place(self):
         # F356-1: в снимке стенограммы только имя аудио; модельный шаг берёт полный путь из места аудио,
         # иначе шапка свёртки теряет дату файла аудио.
