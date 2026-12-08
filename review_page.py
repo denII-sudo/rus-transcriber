@@ -162,7 +162,8 @@ def preview_answer(json_path, markdown, aid, text):
         data = T.load(json_path)
         place = next((r for r in data.get("review") or [] if r.get("id") == aid), None)
         if place is not None:
-            result["context"] = _context(data, place, one["was_now"].split(" → ", 1)[1], _place_ids(data, place))
+            result["context"] = _context(data, place, one["was_now"].split(" → ", 1)[1], _place_ids(data, place),
+                                         dry=True)
     return result
 
 
@@ -204,13 +205,20 @@ def _window(data, item):
     return None if parts is None else (parts[0][-CONTEXT_WORDS:], parts[2][:CONTEXT_WORDS])
 
 
-def _context(data, item, center=None, ids=()):
+# окно «стало» пробного прогона своего ответа (transcript, журнал правки): слова любого говорящего с началом от
+# t1 − 0,01 до t2 + 0,01 (+0,05 для вставленных) правленых слов уже в нём
+DRY_BEFORE, DRY_AFTER = 0.01, 0.06
+
+
+def _context(data, item, center=None, ids=(), dry=False):
     """«в тексте будет»: по CONTEXT_WORDS слов нынешней стенограммы до и после места, между ними — слова на месте,
     где слова ids заменены на center (там, где стояло первое из них; ids пусто — все слова места; ids нет в тексте — center перед ними).
 
     center=None — ответ слов не меняет: на месте все его нынешние слова. П2-11: у места «модели расходятся» и сбоя
     прохода нет word_ids, а кнопка прослушивания слова оставляет — показ «∅» был неверен. T368-5: слова внутри
-    места, не входящие в ids (наложение другого говорящего), «Применить» не трогает — и показ их не теряет."""
+    места, не входящие в ids (наложение другого говорящего), «Применить» не трогает — и показ их не теряет.
+    dry — center взят из «стало» пробного прогона своего ответа: слова в его окне (DRY_*) уже в center, второй раз
+    их не добавлять (O368-1)."""
     ids = set(ids) if center is not None else set()
     parts = _split(data, item, ids)
     if parts is None:
@@ -218,6 +226,10 @@ def _context(data, item, center=None, ids=()):
     before, middle, after = parts
     if center is not None and not ids:      # слова места не названы — «Применить» ищет их по времени: заменяются все
         ids = {w.get("word_id") for w in middle}
+    starts = [w["s"] for w in middle if w.get("word_id") in ids]
+    if dry and starts:
+        lo, hi = min(starts) - DRY_BEFORE, max(starts) + DRY_AFTER
+        ids |= {w.get("word_id") for w in middle if lo <= w["s"] <= hi}
     shown, placed = [], False
     for w in middle:
         if w.get("word_id") in ids:
@@ -306,10 +318,10 @@ def apply_plan(json_path, markdown):
     rows = []
     windows = {}        # К29-1: id слов вокруг места у каждой строки «в тексте будет»
 
-    def context(aid, view, spot, center):
+    def context(aid, view, spot, center, dry=False):
         window = _window(view, spot)
         windows[aid] = {w.get("word_id") for part in window or () for w in part} - {None}
-        return _context(view, spot, center, _place_ids(view, spot))
+        return _context(view, spot, center, _place_ids(view, spot), dry)
     for aid in waiting:
         answer = store["answers"][aid]
         place = places.get(aid) or items[aid]
@@ -356,9 +368,10 @@ def apply_plan(json_path, markdown):
             if not was_now and aid in (dry.get("confirm_as_is") or []):
                 # T257c-2: ответ совпал со словами места — они остаются, место закрывается «как есть»
                 was_now = f"{_words(data, place)} → {_words(view, spot)}"
+            dry = " → " in (one.get("was_now") or "")       # «стало» пробного прогона, не слова места (T257c-2)
             center = was_now.split(" → ", 1)[1] if " → " in was_now else free[aid].get("text", "")
             rows.append({**row, "group": "change", "was_now": was_now, "warnings": one.get("warnings") or [],
-                         "context": context(aid, view, spot, center)})
+                         "context": context(aid, view, spot, center, dry)})
             continue
         decision = next((d for d in decisions if d.get("id") == aid), None)
         if decision is None and aid in drep.get("pending_new", []):
@@ -450,28 +463,40 @@ def legacy_clip(json_path, rel, man=None):
 NO_AUDIO = ("Звука этого места нет: файл записи не найден{where}. Положите запись туда под прежним именем и обновите "
             "страницу — звук появится; до этого можно ответить своим текстом.")
 # T368-3: по месту аудио лежит другая запись (или сверить её не с чем) — клип не режется: чужой звук хуже, чем никакого
-OTHER_AUDIO = ("Звука этого места нет: файл «{src}» — не та запись, по которой собраны карточки{why}. Положите на это "
+OTHER_AUDIO = ("Звука этого места нет: файл «{src}» — не та запись, по которой собраны карточки. Положите на это "
                "место исходную запись и обновите страницу — звук появится; до этого можно ответить своим текстом.")
+UNREADABLE_AUDIO = ("Звука этого места нет: файл записи «{src}» не удалось прочитать. Проверьте, что он доступен "
+                    "(не занят другой программой, есть права на чтение), и обновите страницу; до этого можно ответить "
+                    "своим текстом.")
+# O368-3: сверить запись не с чем — звук не восстановится, не обещать
+NO_FINGERPRINT = ("Звука этого места нет: клипа нет, а нарезать его заново нельзя — у записи нет отпечатка, по "
+                  "которому можно проверить, что файл записи тот же. Ответьте своим текстом.")
 _RECUT = threading.Lock()
 _DIGESTS = {}       # путь аудио → (размер, время изменения, SHA-256): страница не считает хэш большой записи заново
 
 
 def _audio(data, man):
     """Аудио записи для повторной нарезки: (путь, состояние). Состояние: "ok" — файл по месту аудио записи совпал
-    с отпечатком пакета (audio_sha256); "missing" — файла нет или место не указано; "other" — хэш другой;
-    "unverified" — у пакета и записи нет отпечатка, сверить не с чем."""
+    с отпечатком (audio_sha256 пакета или записи); "unverified" — отпечатка нет, сверить не с чем; "missing" — файла
+    нет или место не указано; "unreadable" — файл не прочитался (не кэшируется: может пройти); "other" — хэш другой."""
     src = data.get("file") or ""
-    if not (src and Path(src).is_absolute() and Path(src).is_file()):
-        return src, "missing"
     want = man.get("audio_sha256") or data.get("audio_sha256")
     if not want:
         return src, "unverified"
-    st = os.stat(src)
+    if not (src and Path(src).is_absolute() and Path(src).is_file()):
+        return src, "missing"
+    try:
+        st = os.stat(src)
+    except OSError:
+        return src, "unreadable"
     key = (st.st_size, st.st_mtime_ns)
     known = _DIGESTS.get(src)
     if not known or known[0] != key:
         import runinfo
-        known = _DIGESTS[src] = (key, runinfo.sha256_file(src))
+        digest = runinfo.sha256_file(src)
+        if digest is None:
+            return src, "unreadable"
+        known = _DIGESTS[src] = (key, digest)
     return src, "ok" if known[1] == want else "other"
 
 
@@ -543,13 +568,14 @@ def recut_clip(json_path, rel):
 
 
 def clip_notes(json_path, man):
-    """П2-10: {id карточки: надпись} для карточек, у которых файла клипа нет ни в папке пакета, ни в прежней,
-    и нарезать его не из чего: файла записи нет по её месту аудио или там другая запись (T368-3). Пусто, если
-    запись на месте и та же: клип найдётся или нарежется при прослушивании."""
+    """П2-10: {id карточки: надпись} для карточек, у которых файла клипа нет ни в папке пакета, ни в прежней, а
+    нарезка заново (recut_clip) сейчас невозможна — с тем, что сделать. Звук «появится» обещается, только если
+    нарезка станет возможной: пакет собран в другом месте и у записи есть отпечаток (O368-3, O368-4). Пакет,
+    собранный здесь (клипы удалены drop_audio), надписи не получает: страница скажет об ошибке загрузки звука."""
     pd = P.pack_dir(json_path)
     absent = [it["id"] for it in man.get("items") or [] if isinstance(it, dict) and it.get("clip")
               and not (pd / str(it["clip"])).is_file() and legacy_clip(json_path, it["clip"], man) is None]
-    if not absent:
+    if not absent or not _old_packs(json_path, man):
         return {}
     import transcript as T
     src, state = _audio(T.load(json_path), man)
@@ -558,9 +584,30 @@ def clip_notes(json_path, man):
     if state == "missing":
         where = f" — «{src}»" if src and Path(src).is_absolute() else " (у записи не указано место аудио)"
         text = NO_AUDIO.format(where=where)
+    elif state == "other":
+        text = OTHER_AUDIO.format(src=src)
+    elif state == "unreadable":
+        text = UNREADABLE_AUDIO.format(src=src)
     else:
-        text = OTHER_AUDIO.format(src=src, why=" (отпечатка записи для сверки нет)" if state == "unverified" else "")
+        text = NO_FINGERPRINT
     return dict.fromkeys(absent, text)
+
+
+def page_manifest(json_path):
+    """manifest.json страницы: manifest пакета, у карточек без звука — clip_missing (clip_notes) или None.
+    Сбой при сборке надписей страницу не ломает: manifest уходит без них (O368-6)."""
+    manifest = P.manifest(json_path)
+    if manifest is None:
+        return None
+    try:
+        notes = clip_notes(json_path, manifest)
+    except Exception as ex:
+        print(f"[page] надписи о звуке не собраны: {type(ex).__name__}", file=sys.stderr, flush=True)
+        notes = {}
+    if not notes:
+        return manifest
+    return dict(manifest, items=[dict(it, clip_missing=notes[it["id"]]) if isinstance(it, dict)
+                                 and it.get("id") in notes else it for it in manifest.get("items") or []])
 
 
 def byte_range(header, size):
@@ -684,14 +731,9 @@ def main():
                 if u == "api/answers":
                     return self._send(200, answers_payload(a.json_path))
                 if u == "manifest.json":
-                    manifest = P.manifest(a.json_path)
+                    manifest = page_manifest(a.json_path)
                     if manifest is None:
                         return self._send(404, {"error": "пакет разбора не найден"})
-                    notes = clip_notes(a.json_path, manifest)
-                    if notes:       # П2-10: на карточке без звука — что случилось и что делать, а не немой плеер
-                        manifest = dict(manifest, items=[dict(it, clip_missing=notes[it["id"]])
-                                                         if isinstance(it, dict) and it.get("id") in notes else it
-                                                         for it in manifest.get("items") or []])
                     return self._send(200, manifest)
                 f = (pd / u).resolve()
                 if pd.resolve() in f.parents and f.is_file() and (f.parent == pd.resolve() or

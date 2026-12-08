@@ -322,14 +322,46 @@ class RecutAfterRestore(unittest.TestCase):
         self.assertIn("не та запись, по которой собраны карточки", note)
         self.assertIn("Положите на это место исходную запись", note)
 
-    def test_no_fingerprint_no_cut(self):
-        DB.set_pack(self.jp, {k: v for k, v in self.manifest.items() if k != "audio_sha256"})
-        with mock.patch.object(review_page.P, "manifest", return_value=dict(
-                review_pack_manifest(self.jp), audio_sha256=None)),                 mock.patch("transcript.load", return_value={"file": str(self.audio), "segments": []}):
+    def no_fingerprint(self):
+        """manifest и запись без отпечатка аудио."""
+        man = dict(review_pack_manifest(self.jp), audio_sha256=None)
+        return mock.patch.object(review_page.P, "manifest", return_value=man),             mock.patch("transcript.load", return_value={"file": str(self.audio), "segments": []})
+
+    def test_no_fingerprint_no_cut_and_no_promise(self):
+        """O368-3: сверить запись не с чем — не режется, и надпись честно говорит, что звук не восстановится."""
+        p1, p2 = self.no_fingerprint()
+        with p1, p2:
             self.assertIsNone(self.recut())
             note = review_page.clip_notes(self.jp, review_page.P.manifest(self.jp))["r1"]
         self.assertEqual(self.calls, [])
-        self.assertIn("отпечатка записи для сверки нет", note)
+        self.assertIn("нет отпечатка", note)
+        self.assertNotIn("появится", note)
+
+    def test_unreadable_audio_is_said_and_not_cached(self):
+        """O368-3: файл записи не прочитался — своя надпись; итог не кэшируется: прочитался потом — режется."""
+        review_page._DIGESTS.clear()
+        with mock.patch("runinfo.sha256_file", return_value=None):
+            self.assertIsNone(self.recut())
+            note = review_page.clip_notes(self.jp, review_pack_manifest(self.jp))["r1"]
+        self.assertIn("не удалось прочитать", note)
+        self.assertEqual(self.calls, [])
+        self.assertIsNotNone(self.recut())
+
+    def test_pack_built_here_gets_no_promise(self):
+        """O368-4: пакет собран здесь (клипы удалены drop_audio), записи нет — нарезки не будет, надписи
+        «звук появится» тоже нет."""
+        DB.set_pack(self.jp, dict(self.manifest, job_json=str(self.jp)))
+        self.audio.unlink()
+        self.assertEqual(review_page.clip_notes(self.jp, review_pack_manifest(self.jp)), {})
+
+    def test_page_manifest_survives_a_failed_note(self):
+        """O368-6: сбой при сборке надписей — manifest.json всё равно отдаётся, без пометок."""
+        self.audio.unlink()
+        self.assertIn("clip_missing", review_page.page_manifest(self.jp)["items"][0])
+        with mock.patch.object(review_page, "clip_notes", side_effect=RuntimeError("сбой")),                 contextlib.redirect_stderr(io.StringIO()):
+            man = review_page.page_manifest(self.jp)
+        self.assertNotIn("clip_missing", man["items"][0])
+        self.assertEqual(man["items"][0]["clip"], self.rel)
 
     def test_clip_of_the_build_place_is_played_without_recut(self):
         """T368-2: восстановление (job_json другой, legacy_job_json нет): готовый клип прежней папки пакета

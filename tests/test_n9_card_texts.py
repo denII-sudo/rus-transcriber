@@ -594,12 +594,12 @@ class P211ListenWordsPlanTests(six.Case):
             self.assertEqual(self.texts(jp), before)              # слово осталось, как показал список
 
 
-def overlapped():
-    """Место r2 «вот» (2,0–2,2) с word_ids и слово другого говорящего «угу» (2,1) внутри его интервала."""
+def overlapped(at=2.1):
+    """Место r2 «вот» (2,0–2,2) с word_ids и слово другого говорящего «угу» (at) внутри его интервала."""
     data = six.result()
     data["review"][1].update(t2=2.2)
     data["segments"].append({"start": 2.1, "end": 2.3, "label": "speaker-2", "speaker": "Борис", "text": "угу",
-                             "words": [six.word("b1", "угу", 2.1, 2.3)]})
+                             "words": [six.word("b1", "угу", at, at + 0.2)]})
     data["speakers"], data["speaker_labels"] = ["Анна", "Борис"], ["speaker-1", "speaker-2"]
     return data
 
@@ -611,13 +611,20 @@ class T3685PlanMatchesApplyTests(six.Case):
                                  "options": [six.AS_IS, {"label": "«вон»", "decision": {"text": "вон"}}]}] \
         + six.questions()[2:]
 
+    @staticmethod
+    def plain(text):
+        """Строка без меток «Имя: » (их ставит «стало» своего ответа) — для сверки со словами результата."""
+        import re
+        return re.sub(r"(?:^|(?<=\s))[А-ЯЁA-Z][а-яёa-z]+: ", "", text)
+
     def line(self, row):
-        return " ".join(x for x in (row["context"]["before"], row["context"]["center"], row["context"]["after"]) if x)
+        return self.plain(" ".join(x for x in (row["context"]["before"], row["context"]["center"],
+                                               row["context"]["after"]) if x))
 
     def check(self, jp, md, want_center, outcome="applied"):
         row = plan_rows(jp, md)["r2"]
         self.assertEqual(row["group"], "change", row)
-        self.assertEqual(row["context"]["center"], want_center)
+        self.assertEqual(self.plain(row["context"]["center"]), want_center)
         shown = self.line(row)
         self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r2"), outcome)
         result = " ".join(w["w"] for w in sorted(self.flat(jp), key=lambda w: w["s"]))
@@ -635,6 +642,16 @@ class T3685PlanMatchesApplyTests(six.Case):
 
     def test_free_text(self):
         with files(overlapped(), self.QS) as (jp, md, version):
+            self.save(jp, version, aid="r2", text="вон")
+            self.check(jp, md, "вон угу")
+
+    def test_free_text_whose_result_window_holds_the_other_word(self):
+        """O368-1: слово другого говорящего в окне «стало» своего ответа (2,03 с) уже в нём — второй раз не
+        показывается ни в списке, ни в предпросмотре карточки."""
+        import review_page
+        with files(overlapped(at=2.03), self.QS) as (jp, md, version):
+            preview = review_page.preview_answer(jp, md, "r2", "вон")["context"]
+            self.assertEqual(self.plain(preview["center"]), "вон угу")
             self.save(jp, version, aid="r2", text="вон")
             self.check(jp, md, "вон угу")
 
