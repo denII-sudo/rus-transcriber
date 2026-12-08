@@ -211,7 +211,6 @@ audio{width:100%;height:36px}
       Number(w.t2) >= Number(w.t1);
     return same ? {w, p} : null;
   }).filter(Boolean);
-  const listenNo = (id) => (man.items || []).findIndex(x => x.id === id) + 1;   // номер карточки, как в шапке
   function trackPlayed(it, au, c) {
     const key = `${it.id}#${revOf(it)}`, r = au.played, add = [];
     for (let i = 0; i < r.length; i++) add.push([r.start(i), r.end(i)]);
@@ -1135,7 +1134,7 @@ audio{width:100%;height:36px}
     }
     // общий звук соседних мест: какие карточки слушаются вместе с этой
     const nos = !man.clips_removed && it.clip && !clipFailed.has(listenKey) ?
-      listenPartners(it).map(({p}) => listenNo(p.id)).filter(n => n > 0) : [];
+      listenPartners(it).map(({p}) => cardNo(p.id)) : [];
     if (nos.length) {
       const n = document.createElement("p"); n.className = "side listen-with";
       n.textContent = `Слушается вместе с ${nos.length > 1 ? "карточками" : "карточкой"} ${nos.map(x => "№" + x).join(", ")}: ` +
