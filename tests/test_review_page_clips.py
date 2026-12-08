@@ -7,6 +7,7 @@
 """
 import atexit
 import contextlib
+import hashlib
 import io
 import http.client
 import json
@@ -243,8 +244,10 @@ class RecutAfterRestore(unittest.TestCase):
         self.audio = folder / "встреча.wav"
         self.rel = "clips/b1/0.mp3"
         self.item = dict(item("r1", self.rel), t1=4.0, t2=4.5, clip_t1=3.5, clip_t2=4.0)
-        self.manifest = {"version": "v1", "job_json": str(root / "audio" / "встреча.transcript.json"),
-                         "audio": "встреча.wav", "clips_dir": "clips/b1", "items": [self.item]}
+        self.old_json = root / "audio" / "встреча.transcript.json"
+        self.manifest = {"version": "v1", "job_json": str(self.old_json), "audio": "встреча.wav",
+                         "audio_sha256": hashlib.sha256(self.audio.read_bytes()).hexdigest(),
+                         "clips_dir": "clips/b1", "items": [self.item]}
         DB.set_pack(self.jp, self.manifest)
         self.pd = review_page.P.pack_dir(self.jp)
         self.calls = []
@@ -309,10 +312,57 @@ class RecutAfterRestore(unittest.TestCase):
         (self.pd / self.rel).write_bytes(b"clip")
         self.assertEqual(review_page.clip_notes(self.jp, review_pack_manifest(self.jp)), {})
 
+    def test_other_recording_under_the_same_name_is_not_cut(self):
+        """T368-3: по месту аудио — другая запись (хэш не совпал с отпечатком пакета): чужой звук не режется,
+        карточка говорит, что запись не та и что делать."""
+        self.audio.write_bytes(b"another recording")
+        self.assertIsNone(self.recut())
+        self.assertEqual(self.calls, [])
+        note = review_page.clip_notes(self.jp, review_pack_manifest(self.jp))["r1"]
+        self.assertIn("не та запись, по которой собраны карточки", note)
+        self.assertIn("Положите на это место исходную запись", note)
+
+    def test_no_fingerprint_no_cut(self):
+        DB.set_pack(self.jp, {k: v for k, v in self.manifest.items() if k != "audio_sha256"})
+        with mock.patch.object(review_page.P, "manifest", return_value=dict(
+                review_pack_manifest(self.jp), audio_sha256=None)),                 mock.patch("transcript.load", return_value={"file": str(self.audio), "segments": []}):
+            self.assertIsNone(self.recut())
+            note = review_page.clip_notes(self.jp, review_page.P.manifest(self.jp))["r1"]
+        self.assertEqual(self.calls, [])
+        self.assertIn("отпечатка записи для сверки нет", note)
+
+    def test_clip_of_the_build_place_is_played_without_recut(self):
+        """T368-2: восстановление (job_json другой, legacy_job_json нет): готовый клип прежней папки пакета
+        отдаётся как есть, даже если записи на новом месте нет; нарезка не нужна, надписи нет."""
+        old = review_page.P.pack_dir(self.old_json) / "clips" / "b1"
+        old.mkdir(parents=True)
+        (old / "0.mp3").write_bytes(b"old clip")
+        self.audio.unlink()
+        self.assertEqual(review_page.legacy_clip(self.jp, self.rel).read_bytes(), b"old clip")
+        self.assertEqual(review_page.clip_notes(self.jp, review_pack_manifest(self.jp)), {})
+
+    def test_clips_link_out_of_the_pack_is_refused(self):
+        """T368-4: сама папка clips — ссылка (junction) наружу: новый клип туда не пишется."""
+        outside = Path(self.audio).parent / "outside"
+        outside.mkdir()
+        self.pd.mkdir(parents=True, exist_ok=True)
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(self.pd / "clips"))
+        except (ImportError, OSError):
+            try:
+                os.symlink(outside, self.pd / "clips", target_is_directory=True)
+            except OSError:
+                self.skipTest("ссылку на папку создать не удалось")
+        self.assertIsNone(self.recut())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(list(outside.iterdir()), [])
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "нужен ffmpeg")
     def test_real_ffmpeg_recut(self):
         subprocess.run([shutil.which("ffmpeg"), "-y", "-loglevel", "error", "-f", "lavfi", "-i",
                         "sine=frequency=440:duration=8", str(self.audio)], check=True)
+        DB.set_pack(self.jp, dict(self.manifest, audio_sha256=hashlib.sha256(self.audio.read_bytes()).hexdigest()))
         f = review_page.recut_clip(self.jp, self.rel)
         self.assertTrue(f and f.stat().st_size > 1000, f)
 

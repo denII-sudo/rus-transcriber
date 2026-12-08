@@ -594,5 +594,57 @@ class P211ListenWordsPlanTests(six.Case):
             self.assertEqual(self.texts(jp), before)              # слово осталось, как показал список
 
 
+def overlapped():
+    """Место r2 «вот» (2,0–2,2) с word_ids и слово другого говорящего «угу» (2,1) внутри его интервала."""
+    data = six.result()
+    data["review"][1].update(t2=2.2)
+    data["segments"].append({"start": 2.1, "end": 2.3, "label": "speaker-2", "speaker": "Борис", "text": "угу",
+                             "words": [six.word("b1", "угу", 2.1, 2.3)]})
+    data["speakers"], data["speaker_labels"] = ["Анна", "Борис"], ["speaker-1", "speaker-2"]
+    return data
+
+
+class T3685PlanMatchesApplyTests(six.Case):
+    """T368-5: строка «в тексте будет» совпадает с тем, что сделает «Применить», и при наложении: слово другого
+    говорящего внутри места ответ не трогает — показ его не теряет. Для каждого вида ответа."""
+    QS = six.questions()[:1] + [{"id": "r2", "question": "Проверьте", "recommended": 0,
+                                 "options": [six.AS_IS, {"label": "«вон»", "decision": {"text": "вон"}}]}] \
+        + six.questions()[2:]
+
+    def line(self, row):
+        return " ".join(x for x in (row["context"]["before"], row["context"]["center"], row["context"]["after"]) if x)
+
+    def check(self, jp, md, want_center, outcome="applied"):
+        row = plan_rows(jp, md)["r2"]
+        self.assertEqual(row["group"], "change", row)
+        self.assertEqual(row["context"]["center"], want_center)
+        shown = self.line(row)
+        self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r2"), outcome)
+        result = " ".join(w["w"] for w in sorted(self.flat(jp), key=lambda w: w["s"]))
+        self.assertIn(shown, result, "список перед «Применить» не совпал с результатом")
+
+    def test_choice_with_text(self):
+        with files(overlapped(), self.QS) as (jp, md, version):
+            self.press(jp, version, "«вон»", aid="r2")
+            self.check(jp, md, "вон угу")
+
+    def test_as_is(self):
+        with files(overlapped(), self.QS) as (jp, md, version):
+            self.press(jp, version, "Оставить как есть", aid="r2")
+            self.check(jp, md, "вот угу")
+
+    def test_free_text(self):
+        with files(overlapped(), self.QS) as (jp, md, version):
+            self.save(jp, version, aid="r2", text="вон")
+            self.check(jp, md, "вон угу")
+
+    def test_undo(self):
+        with files(overlapped(), self.QS) as (jp, md, version):
+            self.press(jp, version, "«вон»", aid="r2")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r2"), "applied")
+            self.save(jp, version, aid="r2", kind="revert")
+            self.check(jp, md, "вот угу", outcome="reverted")
+
+
 if __name__ == "__main__":
     unittest.main()

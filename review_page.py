@@ -162,7 +162,7 @@ def preview_answer(json_path, markdown, aid, text):
         data = T.load(json_path)
         place = next((r for r in data.get("review") or [] if r.get("id") == aid), None)
         if place is not None:
-            result["context"] = _context(data, place, one["was_now"].split(" → ", 1)[1])
+            result["context"] = _context(data, place, one["was_now"].split(" → ", 1)[1], _place_ids(data, place))
     return result
 
 
@@ -174,8 +174,9 @@ PLAN_RETRY = ("blocked_preflight", "apply_conflict", "source_conflict", "not_fou
 CONTEXT_WORDS = 3
 
 
-def _split(data, item):
-    """Слова нынешней стенограммы относительно места: (все до, на месте, все после) словами-словарями или None."""
+def _split(data, item, extra=()):
+    """Слова нынешней стенограммы относительно места: (все до, на месте, все после) словами-словарями или None.
+    extra — ID слов, которые считаются словами места при любом времени (их заменяет ответ)."""
     import transcript as T
     times = T._place_time(item)
     if times is None:
@@ -183,7 +184,7 @@ def _split(data, item):
     t1, t2 = times
     words = sorted((w for seg in data.get("segments") or [] for w in seg.get("words") or []
                     if isinstance(w.get("s"), (int, float))), key=lambda w: w["s"])
-    own = set(item.get("word_ids") or []) if not T.is_gap_place(item) else set()
+    own = (set(item.get("word_ids") or []) if not T.is_gap_place(item) else set()) | set(extra)
     before, middle, after = [], [], []
     for w in words:
         if w.get("word_id") in own:
@@ -203,32 +204,45 @@ def _window(data, item):
     return None if parts is None else (parts[0][-CONTEXT_WORDS:], parts[2][:CONTEXT_WORDS])
 
 
-def _context(data, item, center):
-    """«в тексте будет»: по CONTEXT_WORDS слов нынешней стенограммы до и после места, между ними — center."""
-    window = _window(data, item)
-    if window is None:
+def _context(data, item, center=None, ids=()):
+    """«в тексте будет»: по CONTEXT_WORDS слов нынешней стенограммы до и после места, между ними — слова на месте,
+    где слова ids заменены на center (там, где стояло первое из них; ids нет в тексте — center перед словами места).
+
+    center=None — ответ слов не меняет: на месте все его нынешние слова. П2-11: у места «модели расходятся» и сбоя
+    прохода нет word_ids, а кнопка прослушивания слова оставляет — показ «∅» был неверен. T368-5: слова внутри
+    места, не входящие в ids (наложение другого говорящего), «Применить» не трогает — и показ их не теряет."""
+    ids = set(ids) if center is not None else set()
+    parts = _split(data, item, ids)
+    if parts is None:
         return None
-    before, after = window
-    return {"before": " ".join(w["w"] for w in before), "center": center, "after": " ".join(w["w"] for w in after)}
+    before, middle, after = parts
+    shown, placed = [], False
+    for w in middle:
+        if w.get("word_id") in ids:
+            if not placed and center:
+                shown.append(center)
+            placed = True
+        else:
+            shown.append(str(w.get("w", "")))
+    if center and not placed:
+        shown.insert(0, center)
+    return {"before": " ".join(w["w"] for w in before[-CONTEXT_WORDS:]), "center": " ".join(shown),
+            "after": " ".join(w["w"] for w in after[:CONTEXT_WORDS])}
 
 
-def _middle(data, item):
-    """Слова нынешней стенограммы между окнами _window: то, что стоит в тексте на месте, текстом ("" — слов нет).
-
-    П2-11: у места «модели расходятся» и сбоя прохода нет word_ids, и _words для него пуст, а кнопка
-    прослушивания слова оставляет — без этого строка показывала бы «∅» вместо остающихся слов."""
-    parts = _split(data, item)
-    return "" if parts is None else " ".join(str(w.get("w", "")) for w in parts[1])
+def _place_ids(data, place):
+    """ID слов места, которые заменяет ответ: у пропуска — слова паузы, иначе _place_words (как _words)."""
+    import transcript as T
+    if T.is_gap_place(place or {}):
+        found = T.place_words(data, place)
+        return list(found[0]) if found else []
+    return [w.get("word_id") for w in P._place_words(data, place)]
 
 
 def _words(data, place):
     """Слова места текстом; у пропуска — слова паузы (transcript.place_words), а не word_ids пакета."""
-    import transcript as T
-    if T.is_gap_place(place or {}):
-        found = T.place_words(data, place)
-        by_id = {w.get("word_id"): w for seg in data.get("segments") or [] for w in seg.get("words") or []}
-        return " ".join(by_id[i].get("w", "") for i in (found[0] if found else []) if i in by_id)
-    return " ".join(w.get("w", "") for w in P._place_words(data, place))
+    by_id = {w.get("word_id"): w for seg in data.get("segments") or [] for w in seg.get("words") or []}
+    return " ".join(by_id[i].get("w", "") for i in _place_ids(data, place) if i in by_id)
 
 
 def _free_dry(json_path, markdown, aid, answer, restored):
@@ -293,7 +307,7 @@ def apply_plan(json_path, markdown):
     def context(aid, view, spot, center):
         window = _window(view, spot)
         windows[aid] = {w.get("word_id") for part in window or () for w in part} - {None}
-        return _context(view, spot, center)
+        return _context(view, spot, center, _place_ids(view, spot))
     for aid in waiting:
         answer = store["answers"][aid]
         place = places.get(aid) or items[aid]
@@ -370,8 +384,8 @@ def apply_plan(json_path, markdown):
         if decision is None:                      # ответ не меняет стенограмму (отрицание, «оставить как есть»)
             rows.append({**row, "group": "keep", "kind": "kept"})
             continue
-        # решение без текста слова места не меняет: в строке — то, что останется (П2-11)
-        center = decision.get("text") or _words(view, spot) or _middle(view, spot)
+        # решение без текста слова места не меняет: в строке — все нынешние слова места (П2-11, T368-5)
+        center = decision.get("text") or None
         rows.append({**row, "group": "change", "context": context(aid, view, spot, center)})
     # К29-1: соседние слова строки взяты из текста до «Применить»; если их место меняет другая карточка списка,
     # строка называет её номер — страница не обещает «в тексте будет» без оговорки
@@ -393,79 +407,103 @@ def _clip_rel(rel):
     return rel
 
 
-def legacy_clip(json_path, rel, man=None):
-    """Клип карточки пакета, перенесённого П7, из прежней папки пакета (рядом со старой стенограммой) или None.
+def _old_packs(json_path, man):
+    """Прежние папки пакета, собранного в другом месте: перенос П7 (legacy_job_json) и сборка по другому пути
+    стенограммы (job_json — восстановление базы в новые корни). Пакет, собранный здесь же, их не имеет: его клипы,
+    удалённые apply_answers с drop_audio, нигде не ищутся и заново не режутся."""
+    here = os.path.normcase(os.path.abspath(str(json_path)))
+    out = []
+    for old in (man.get("legacy_job_json"), man.get("job_json")):
+        if isinstance(old, str) and old and os.path.normcase(os.path.abspath(old)) != here and old not in out:
+            out.append(old)
+    return out
 
-    Перенос клипы не копирует (Р-3): у перенесённых карточек ссылка clips/<id>.mp3 указывает в новую папку пакета,
-    а файл остался в прежней. Только чтение: путь должен быть клипом карточки или её истории в текущем manifest,
-    .mp3 без «..», и после resolve() — внутри <прежняя папка пакета>/clips. Прежняя папка — только по
-    legacy_job_json из manifest."""
+
+def legacy_clip(json_path, rel, man=None):
+    """Клип карточки из прежней папки пакета (рядом со стенограммой, по которой пакет собран) или None.
+
+    Перенос и восстановление клипы не копируют (Р-3): ссылка clips/<id>.mp3 указывает в новую папку пакета, а файл
+    остался в прежней. Только чтение: путь должен быть клипом карточки или её истории в текущем manifest, .mp3 без
+    «..», и после resolve() — внутри <прежняя папка пакета>/clips. Прежние папки — только по manifest (_old_packs)."""
     rel = _clip_rel(rel)
     if rel is None:
         return None
     man = (P.manifest(json_path) or {}) if man is None else man
-    legacy = man.get("legacy_job_json")
-    if not isinstance(legacy, str) or not legacy:
-        return None
     listed = set()
     for it in man.get("items") or []:
         if isinstance(it, dict):
             listed.update(ref.get("clip") for ref in [it] + [h for h in it.get("history") or [] if isinstance(h, dict)])
     if rel not in listed:
         return None
-    old = P.pack_dir(legacy)
-    f = (old / rel).resolve()
-    return f if (old / "clips").resolve() in f.parents and f.is_file() else None
+    for old_json in _old_packs(json_path, man):
+        old = P.pack_dir(old_json)
+        f = (old / rel).resolve()
+        if (old / "clips").resolve() in f.parents and f.is_file():
+            return f
+    return None
 
 
 # П2-10: звука места нет — что видит человек на карточке вместо плеера
 NO_AUDIO = ("Звука этого места нет: файл записи не найден{where}. Положите запись туда под прежним именем и обновите "
             "страницу — звук появится; до этого можно ответить своим текстом.")
+# T368-3: по месту аудио лежит другая запись (или сверить её не с чем) — клип не режется: чужой звук хуже, чем никакого
+OTHER_AUDIO = ("Звука этого места нет: файл «{src}» — не та запись, по которой собраны карточки{why}. Положите на это "
+               "место исходную запись и обновите страницу — звук появится; до этого можно ответить своим текстом.")
 _RECUT = threading.Lock()
+_DIGESTS = {}       # путь аудио → (размер, время изменения, SHA-256): страница не считает хэш большой записи заново
 
 
-def _cut_elsewhere(json_path, man):
-    """Клипы пакета резали в другом месте: пакет перенесён П7 (legacy_job_json) или стенограмма записи теперь
-    в другой папке, чем при сборке (восстановление базы из резерва в новые корни, П2-10). Пакет, чьи клипы
-    удалены здесь же (apply_answers drop_audio), сюда не попадает: удалённое заново не режется."""
-    built = man.get("job_json")
-    if man.get("legacy_job_json"):
-        return True
-    norm = lambda x: os.path.normcase(os.path.abspath(str(x)))   # noqa: E731
-    return isinstance(built, str) and bool(built) and norm(built) != norm(json_path)
-
-
-def _audio(data):
-    """Нынешний путь к аудио записи (по её месту аудио в базе; "" — не указан) и есть ли там файл."""
+def _audio(data, man):
+    """Аудио записи для повторной нарезки: (путь, состояние). Состояние: "ok" — файл по месту аудио записи совпал
+    с отпечатком пакета (audio_sha256); "missing" — файла нет или место не указано; "other" — хэш другой;
+    "unverified" — у пакета и записи нет отпечатка, сверить не с чем."""
     src = data.get("file") or ""
-    return src, bool(src) and Path(src).is_absolute() and Path(src).is_file()
+    if not (src and Path(src).is_absolute() and Path(src).is_file()):
+        return src, "missing"
+    want = man.get("audio_sha256") or data.get("audio_sha256")
+    if not want:
+        return src, "unverified"
+    st = os.stat(src)
+    key = (st.st_size, st.st_mtime_ns)
+    known = _DIGESTS.get(src)
+    if not known or known[0] != key:
+        import runinfo
+        known = _DIGESTS[src] = (key, runinfo.sha256_file(src))
+    return src, "ok" if known[1] == want else "other"
+
+
+def _own_clips_dir(pd):
+    """<папка пакета>/clips для записи нового клипа или None, если clips — ссылка или junction (её разрешённый путь
+    не совпадает с ней самой): иначе новый файл ушёл бы за пределы папки пакета (T368-4)."""
+    clips = os.path.join(os.path.realpath(pd), "clips")
+    return clips if os.path.normcase(os.path.realpath(clips)) == os.path.normcase(clips) else None
 
 
 def recut_clip(json_path, rel):
     """П2-10: клип карточки, нарезанный заново из нынешнего аудио записи, или None.
 
-    Клип — производное звука записи. После переноса П7 или восстановления базы в новые корни файла клипа в папке
-    пакета нет, а прежней папки может не быть (другой компьютер). Тогда клип режется заново из аудио, найденного
-    по месту аудио записи, с тем же началом (clip_t1/clip_t2 карточки остаются верны): до конца звучания места
-    (слова, начатые в нём, не дальше MAX_WORD_TAIL) и запаса после. Только клип карточки текущего manifest; файл
-    пишется во временный и переименовывается, чтобы страница не отдала недорезанный."""
+    Клип — производное звука записи. Пакет собран в другом месте (_old_packs), файла клипа нет ни в нынешней, ни в
+    прежней папке (другой компьютер) — клип режется заново из аудио по месту аудио записи, только если его хэш
+    совпал с отпечатком пакета (audio_sha256), с тем же началом (clip_t1/clip_t2 карточки остаются верны): до
+    конца звучания места (слова, начатые в нём, не дальше MAX_WORD_TAIL) и запаса после. Только клип карточки
+    текущего manifest; файл пишется во временный и переименовывается, чтобы страница не отдала недорезанный."""
     rel = _clip_rel(rel)
     man = P.manifest(json_path) or {}
-    if rel is None or not _cut_elsewhere(json_path, man):
+    if rel is None or not _old_packs(json_path, man):
         return None
     items = [it for it in man.get("items") or [] if isinstance(it, dict) and it.get("clip") == rel]
-    if not items:
+    clips = _own_clips_dir(P.pack_dir(json_path))
+    if not items or clips is None:
         return None
     # путь — из manifest (ссылка карточки), не из адреса запроса; и он только внутри <папка пакета>/clips
-    clips = os.path.realpath(P.pack_dir(json_path) / "clips")
     out = os.path.realpath(os.path.join(clips, *PurePosixPath(items[0]["clip"]).parts[1:]))
     if not out.startswith(clips + os.sep):
         return None
     out = Path(out)
     import transcript as T
     data = T.load(json_path)
-    src, found = _audio(data)
-    if not found:
+    src, state = _audio(data, man)
+    if state != "ok":
         return None
     words = [w for seg in data.get("segments") or [] for w in seg.get("words") or []
              if isinstance(w.get("s"), (int, float)) and isinstance(w.get("e"), (int, float))]
@@ -502,20 +540,24 @@ def recut_clip(json_path, rel):
 
 
 def clip_notes(json_path, man):
-    """П2-10: {id карточки: надпись} для карточек, у которых файла клипа нет ни в папке пакета, ни в прежней (П7),
-    и нарезать его не из чего — файла записи нет по её месту аудио. Пусто, если запись на месте: клип найдётся
-    или нарежется при прослушивании."""
+    """П2-10: {id карточки: надпись} для карточек, у которых файла клипа нет ни в папке пакета, ни в прежней,
+    и нарезать его не из чего: файла записи нет по её месту аудио или там другая запись (T368-3). Пусто, если
+    запись на месте и та же: клип найдётся или нарежется при прослушивании."""
     pd = P.pack_dir(json_path)
     absent = [it["id"] for it in man.get("items") or [] if isinstance(it, dict) and it.get("clip")
               and not (pd / str(it["clip"])).is_file() and legacy_clip(json_path, it["clip"], man) is None]
     if not absent:
         return {}
     import transcript as T
-    src, found = _audio(T.load(json_path))
-    if found:
+    src, state = _audio(T.load(json_path), man)
+    if state == "ok":
         return {}
-    where = f" — «{src}»" if src and Path(src).is_absolute() else " (у записи не указано место аудио)"
-    return dict.fromkeys(absent, NO_AUDIO.format(where=where))
+    if state == "missing":
+        where = f" — «{src}»" if src and Path(src).is_absolute() else " (у записи не указано место аудио)"
+        text = NO_AUDIO.format(where=where)
+    else:
+        text = OTHER_AUDIO.format(src=src, why=" (отпечатка записи для сверки нет)" if state == "unverified" else "")
+    return dict.fromkeys(absent, text)
 
 
 def byte_range(header, size):
