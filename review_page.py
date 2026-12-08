@@ -13,6 +13,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -173,8 +174,8 @@ PLAN_RETRY = ("blocked_preflight", "apply_conflict", "source_conflict", "not_fou
 CONTEXT_WORDS = 3
 
 
-def _window(data, item):
-    """Слова нынешней стенограммы вокруг места: (CONTEXT_WORDS до, CONTEXT_WORDS после) словами-словарями или None."""
+def _split(data, item):
+    """Слова нынешней стенограммы относительно места: (все до, на месте, все после) словами-словарями или None."""
     import transcript as T
     times = T._place_time(item)
     if times is None:
@@ -183,9 +184,23 @@ def _window(data, item):
     words = sorted((w for seg in data.get("segments") or [] for w in seg.get("words") or []
                     if isinstance(w.get("s"), (int, float))), key=lambda w: w["s"])
     own = set(item.get("word_ids") or []) if not T.is_gap_place(item) else set()
-    before = [w for w in words if w["s"] < t1 - 0.005 and w.get("word_id") not in own][-CONTEXT_WORDS:]
-    after = [w for w in words if w["s"] >= t2 - 0.005 and w["s"] > t1 and w.get("word_id") not in own][:CONTEXT_WORDS]
-    return before, after
+    before, middle, after = [], [], []
+    for w in words:
+        if w.get("word_id") in own:
+            middle.append(w)
+        elif w["s"] < t1 - 0.005:
+            before.append(w)
+        elif w["s"] >= t2 - 0.005 and w["s"] > t1:
+            after.append(w)
+        else:
+            middle.append(w)
+    return before, middle, after
+
+
+def _window(data, item):
+    """Слова нынешней стенограммы вокруг места: (CONTEXT_WORDS до, CONTEXT_WORDS после) словами-словарями или None."""
+    parts = _split(data, item)
+    return None if parts is None else (parts[0][-CONTEXT_WORDS:], parts[2][:CONTEXT_WORDS])
 
 
 def _context(data, item, center):
@@ -202,16 +217,8 @@ def _middle(data, item):
 
     П2-11: у места «модели расходятся» и сбоя прохода нет word_ids, и _words для него пуст, а кнопка
     прослушивания слова оставляет — без этого строка показывала бы «∅» вместо остающихся слов."""
-    import transcript as T
-    times = T._place_time(item)
-    if times is None:
-        return ""
-    t1, t2 = times
-    own = set(item.get("word_ids") or []) if not T.is_gap_place(item) else set()
-    words = sorted((w for seg in data.get("segments") or [] for w in seg.get("words") or []
-                    if isinstance(w.get("s"), (int, float))), key=lambda w: w["s"])
-    return " ".join(str(w.get("w", "")) for w in words if w.get("word_id") in own or not (
-        w["s"] < t1 - 0.005 or (w["s"] >= t2 - 0.005 and w["s"] > t1)))
+    parts = _split(data, item)
+    return "" if parts is None else " ".join(str(w.get("w", "")) for w in parts[1])
 
 
 def _words(data, place):
@@ -476,7 +483,10 @@ def recut_clip(json_path, rel):
         tmp = out.with_name(f"{out.stem}.{uuid.uuid4().hex}.part.mp3")
         try:
             out.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([P._ffmpeg(), "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{max(stops):.2f}",
+            exe = shutil.which("ffmpeg")
+            if not exe:
+                raise RuntimeError("ffmpeg не найден в PATH")
+            subprocess.run([exe, "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{max(stops):.2f}",
                             "-i", str(src), "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "64k", str(tmp)],
                            check=True, capture_output=True, timeout=120)
             os.replace(tmp, out)

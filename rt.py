@@ -181,7 +181,7 @@ def cmd_db_restore(a):
                    f"[да/нет]: ").lower() in ("да", "д", "y", "yes"):
                 try:
                     Path(path).mkdir(parents=True, exist_ok=True)
-                except OSError as ex:      # П2-7: опечатка или недопустимый знак в пути — отказ словами, не трассировка
+                except OSError as ex:      # опечатка или недопустимый знак в пути — отказ словами, не трассировка
                     shown = "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in path)
                     raise core.CoreError(
                         f"папку «{shown}» создать не удалось ({ex.strerror or ex}). Проверьте путь: нет ли опечатки "

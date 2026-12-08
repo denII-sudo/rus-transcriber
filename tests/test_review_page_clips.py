@@ -255,7 +255,7 @@ class RecutAfterRestore(unittest.TestCase):
                                    args[args.index("-to") + 1].encode())
 
     def recut(self, rel=None, run=None):
-        with mock.patch.object(review_page.P, "_ffmpeg", return_value="ffmpeg"), \
+        with mock.patch.object(review_page.shutil, "which", return_value="ffmpeg"), \
                 mock.patch.object(review_page.subprocess, "run", side_effect=run or self.ffmpeg):
             return review_page.recut_clip(self.jp, rel or self.rel)
 

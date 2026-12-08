@@ -1557,7 +1557,7 @@ def apply_answers(job_id: str, drop_audio: bool = False) -> str:
         return "Расшифровка не найдена или ещё не готова"
     try:
         rep = core.apply_answers(job_id)
-    except (core.CoreError, storage.StorageError) as ex:   # П2-5: причина отказа — агенту, не «Error executing tool»
+    except (core.CoreError, storage.StorageError) as ex:   # причина отказа — агенту, не «Error executing tool»
         return core.say_error(ex)
     if drop_audio:
         rep["audio_removed"] = P.drop_audio(jp)
