@@ -1198,7 +1198,7 @@ def outcome_cause(remembered, stale):
     return SOURCE_UNAVAILABLE_CAUSE if stale else None
 
 
-def card_numbers(man):
+def card_order(man):
     """{id карточки: номер} — единственный источник номера карточки (слово владельца 08.12.2026: «ВСЕГДА НУМЕРОВАТЬ
     КАРТОЧКИ»): место карточки в items пакета с 1. Тот же номер «№N» страница (cards.html, cardNo) ставит первым в
     шапке карточки. Список items только дополняется: заменённая карточка остаётся на своём месте, новая — в конец
@@ -1206,22 +1206,16 @@ def card_numbers(man):
     return {it.get("id"): n for n, it in enumerate((man or {}).get("items") or [], 1)}
 
 
-_CARD_ID_IN_TEXT = re.compile(r"(?<![\w(№])(r\d+)\b")
+# id карточки, названный в тексте программы («карточка r2»); часть имени файла (clips/r1.r2.mp3) — не id
+_CARD_ID_IN_TEXT = re.compile(r"(?<![\w./\\])(r\d+)\b(?!\.\w)")
 
 
 def numbered(obj, man):
     """Ответ агенту о карточках пакета man — с номером каждой карточки, видимым человеку на странице: словарь с id
-    карточки получает первым поле card_no (№N); текст, где карточка названа id, — «№N (rN)»; голый id (его агент
-    передаёт программе обратно) остаётся как есть. Ответ-словарь получает card_numbers {id: N} всех названных карточек.
-    Так агент называет человеку карточку только номером со страницы."""
-    nums, seen = card_numbers(man), {}
-
-    def name(m):
-        n = nums.get(m.group(1))
-        if n is None:
-            return m.group(0)
-        seen[m.group(1)] = n
-        return f"№{n} ({m.group(1)})"
+    карточки получает первым поле card_no (№N); ответ-словарь — card_numbers {id: N} всех карточек, названных в нём
+    id (в полях, ключах или тексте). Строки не переписываются (T366-1: пути клипов, слова стенограммы и тексты
+    возвращаются байт в байт). Так агент называет человеку карточку только номером со страницы."""
+    nums, seen = card_order(man), {}
 
     def walk(x):
         if isinstance(x, dict):
@@ -1237,10 +1231,9 @@ def numbered(obj, man):
         if isinstance(x, (list, tuple)):
             return [walk(v) for v in x]
         if isinstance(x, str):
-            if x in nums:
-                seen[x] = nums[x]
-                return x
-            return _CARD_ID_IN_TEXT.sub(name, x)
+            for aid in _CARD_ID_IN_TEXT.findall(x):
+                if aid in nums:
+                    seen[aid] = nums[aid]
         return x
 
     res = walk(obj)
@@ -1259,7 +1252,7 @@ def answer_states_of(store, man, outcome_details=True, stale=None):
     events = store.get("application_events") or []
     snapshots = store.get("undo_snapshots") or {}
     items = {it.get("id"): it for it in (man or {}).get("items") or []}
-    cards = card_numbers(man)
+    cards = card_order(man)
     rejected_keeps = {r.get("id"): r for r in store.get("rejected") or [] if r.get("kind") == "keep"}
     out = {}
     for aid, answer in (store.get("answers") or {}).items():

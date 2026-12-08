@@ -1686,7 +1686,7 @@ def prepare_answer_confirmation(recording_id, answer_ids):
         items = {item["id"]: item for item in manifest.get("items") or []}
         applied = review_pack._applied_map(state)
         conflicted = {item.get("id") for item in state.get("conflicts") or []}
-        lines, numbers = [], review_pack.card_numbers(manifest)
+        lines, numbers = [], review_pack.card_order(manifest)
         for ident in answer_ids:
             answer = state["answers"].get(ident)
             item = items.get(ident)
