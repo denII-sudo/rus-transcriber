@@ -384,7 +384,7 @@ def skipped_whole(text):
     return SETUP_SKIPPED.findall(text)
 
 
-FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): .*\(([\w.]+)\)\s*$", re.M)
+FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): \S+ \(([\w.]+)\)", re.M)      # у subTest после скобок ещё «[msg]» или «(i=1)»
 
 
 def failed_modules_of(bad_runs, known):

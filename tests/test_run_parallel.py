@@ -575,6 +575,18 @@ class ConvenienceFlagsTests(Synthetic):
         self.assertEqual(code, 1, text)
         self.assertEqual((self.left_sandboxes(text)[0] / "last-failed.txt").read_text(encoding="utf-8").split(), ["test_dies"])
 
+    def test_subtest_failures_of_two_modules_in_one_group_are_both_in_the_failed_list(self):
+        sub = ("import unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+               "        for i in range(2):\n            with self.subTest(i=i):\n                self.assertEqual(i, 5)\n")
+        self.module("test_sub_a", sub)
+        self.module("test_sub_b", sub)
+        self.module("test_plain", fail_module())
+        self.module("test_fine")
+        code, text = self.run_launcher("--jobs", "1")
+        self.assertEqual(code, 1, text)
+        self.assertEqual((self.left_sandboxes(text)[0] / "last-failed.txt").read_text(encoding="utf-8").split(),
+                         ["test_plain", "test_sub_a", "test_sub_b"])
+
     def test_durations_out_is_written_without_verbose_even_when_a_group_fails(self):
         self.two_modules(bad=True)
         target = self.repo / "durations.txt"
