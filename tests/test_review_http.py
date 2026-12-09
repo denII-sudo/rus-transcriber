@@ -324,6 +324,15 @@ class ReviewHTTP(unittest.TestCase):
         from review_page import NO_PARTICIPANT
         status, data, _ = self.post("api/event", json.dumps(dict(event, participant=7)).encode(), **headers)
         self.assertEqual((status, json.loads(data)["error"]), (400, NO_PARTICIPANT))
+        # T378-4: присланный пустой участник — отказ как неизвестному; без поля (старая вкладка) — показ без участника
+        import storage
+        status, data, _ = self.post("api/event", json.dumps(dict(event, participant="", session="http-tab-r5-empty")
+                                                             ).encode(), **headers)
+        self.assertEqual((status, json.loads(data)["error"]), (400, storage.PARTICIPANT_UNKNOWN))
+        old = {k: v for k, v in event.items() if k != "participant"}
+        status, data, _ = self.post("api/event", json.dumps(dict(old, session="http-tab-r5-old")).encode(), **headers)
+        self.assertEqual(status, 200, data)
+        self.assertNotIn("user_id", json.loads(data)["event"])
 
     def test_new_routes_enforce_origin_and_version(self):
         payload = json.dumps({"id": "r1", "version": "old", "text": "пример"}).encode()

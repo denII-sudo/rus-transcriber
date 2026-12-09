@@ -171,6 +171,9 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   // смена участника во вкладке — новый показ: видимые карточки отдаются наблюдателю заново
   const shownSeq = new Map();
   const showKey = (id, rev, who) => `${id}#${rev}#${who}`;
+  // показ, отправленный, но ещё без ответа (тот же ключ): ответ ждёт его не дольше SHOW_WAIT мс (T378-1)
+  const pendingShow = new Map();
+  const SHOW_WAIT = 1500;
   // И4: отметки просмотра и прослушивания — диагностика, на ответы не влияют; отказ записи — одно предупреждение
   // на сессию страницы. Отказ «вопрос обновлён» — без предупреждения: карточку заменяют.
   const EVENTS_FAILED = "Часть отметок о просмотре и прослушивании не записана; на ответы это не влияет";
@@ -184,13 +187,19 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   const sendInteraction = (it, type, who) => {
     const e = {id: it.id, version: man.version, rev: revOf(it), type, session: pageSession};
     if (type === "card_visible" && who) e.participant = who;
-    if (api && api.event) api.event(e).then(j => {
-      if (type === "card_visible" && j && Number.isInteger(j.seq)) shownSeq.set(showKey(it.id, e.rev, who), j.seq);
+    if (!api || !api.event) return;
+    const key = showKey(it.id, e.rev, who);
+    const sent = api.event(e).then(j => {
+      if (type === "card_visible" && j && Number.isInteger(j.seq)) shownSeq.set(key, j.seq);
       if (type === "card_visible" && man.portion && j && j.stored !== false) reloadPortionSoon();
     }).catch(e => {
       if (e && e.message === STALE) return;
       if (++eventsFailed === 1) note(EVENTS_FAILED, "warn");
     });
+    if (type === "card_visible") {
+      pendingShow.set(key, sent);
+      sent.then(() => { if (pendingShow.get(key) === sent) pendingShow.delete(key); });
+    }
   };
   const cardObserver = typeof window !== "undefined" && "IntersectionObserver" in window ?
     new window.IntersectionObserver(entries => {
@@ -632,7 +641,10 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         // человек; совпавший с единственным ожидающим ответом программа считает его подтверждением
         const it = (man.items || []).find(x => x.id === a.id) || {};
         const {choose, ...rest} = a;
-        const who = participant(), show = shownSeq.get(showKey(a.id, revOf(it), who));
+        const who = participant(), key = showKey(a.id, revOf(it), who);
+        if (!shownSeq.has(key) && pendingShow.has(key))
+          await Promise.race([pendingShow.get(key), new Promise(r => setTimeout(r, SHOW_WAIT))]);
+        const show = shownSeq.get(key);
         const body = {...rest, place_uid: it.place_uid, submit_id: newKey(), participant: who, session: pageSession};
         if (show) body.show_seq = show;        // показ этой карточки этому участнику в этой вкладке (Р5)
         const place = placeOf(a.id);

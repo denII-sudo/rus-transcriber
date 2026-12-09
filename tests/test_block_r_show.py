@@ -136,6 +136,7 @@ class ShowLinkTests(Base):
                 "показ без участника": dict(who=a, show_seq=self.show(jp, version, "r4", None)["seq"]),
                 "неизвестный номер": dict(who=a, show_seq=10_000),
                 "номер строкой": dict(who=a, show_seq=str(own)),
+                "номер больше предела SQLite (T378-3)": dict(who=a, show_seq=2 ** 63),
                 "ответ без человека (MCP, импорт)": dict(who=None, show_seq=own, actor="unknown"),
             }
             for name, case in cases.items():
@@ -168,7 +169,7 @@ class PageTests(unittest.TestCase):
         отдаёт карточки наблюдателю (новый показ)."""
         html = (Path(__file__).resolve().parents[1] / "cards.html").read_text(encoding="utf-8")
         for marker in ('if (type === "card_visible" && who) e.participant = who;',
-                       "shownSeq.set(showKey(it.id, e.rev, who), j.seq)",
+                       "shownSeq.set(key, j.seq)",
                        "participant: who, session: pageSession};",
                        "if (show) body.show_seq = show;",
                        "cardObserver.unobserve(c); cardObserver.observe(c);"):

@@ -570,7 +570,8 @@ def _add_answers(json_path, answers, source, trusted_actor="unknown", submission
             decisions = {d["decision_id"]: d for d in tx.review_decision_rows(recording_id)}
             names = {u["user_id"]: u["display_name"] for u in tx.list_users()}
             shows = {a["show_seq"]: tx.review_event(recording_id, a["show_seq"]) for a in answers
-                     if isinstance(a, dict) and type(a.get("show_seq")) is int and a["show_seq"] >= 1}
+                     if isinstance(a, dict) and type(a.get("show_seq")) is int and
+                     1 <= a["show_seq"] <= SQLITE_MAX_INT}
             rows_out, rep = answer_rows(answers, pack.get("manifest") or {}, rows, decisions,
                                         pack.get("in_force") or {}, source, context, submission_id, names=names,
                                         shows=shows)
@@ -585,6 +586,9 @@ def _add_answers(json_path, answers, source, trusted_actor="unknown", submission
     rep["answered"] = sum(1 for place in (state.get("places") or {}).values() if place["state"] != PLACE_NONE)
     rep["total"] = len(man["items"])
     return rep
+
+
+SQLITE_MAX_INT = 2 ** 63 - 1       # номер показа больше — не номер строки: связи нет (NULL), ответ принимается
 
 
 def show_link(a, it, shows, context):

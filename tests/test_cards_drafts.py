@@ -242,6 +242,35 @@ class Drafts(unittest.TestCase):
           if ("show_seq" in sent[1] || sent[1].participant !== "p-a") throw Error("чужой показ: " + JSON.stringify(sent[1]));
         ''')
 
+    def test_answer_waits_for_show_in_flight(self):
+        """T378-1: ответ, нажатый до возврата seq из api/event, ждёт отправки показа этого участника (не дольше
+        SHOW_WAIT) и уходит с show_seq; показ, оставшийся без ответа, ответ не задерживает дольше предела."""
+        self.run_page(r'''
+          const it = item({place_uid: "u1"}); man.items = [it]; reset();
+          const sent = [], people = [{user_id: "p-a", name: "Тест-А"}];
+          let release = null, hang = false;
+          global.fetch = async (url, opts) => {
+            if (url === "api/event") {
+              if (hang) return new Promise(() => {});
+              await new Promise(r => { release = r; });
+              return {ok: true, status: 200, json: async () => ({stored: true, seq: 9})}; }
+            if (url === "api/answer") sent.push(JSON.parse(opts.body));
+            return {ok: true, status: 200, json: async () => ({answers: {}, accepted: [], participants: people, default_participant: "p-a"})}; };
+          api = localApi(); participants = people; defaultParticipant = "p-a";
+          sendInteraction(it, "card_visible", participant());
+          const answered = api.answer({id: "c1", version: man.version, option: 1});
+          await new Promise(r => setTimeout(r, 20));
+          if (sent.length) throw Error("ответ ушёл, не дождавшись показа");
+          release(); await answered;
+          if (sent[0].show_seq !== 9) throw Error("ответ без показа в пути: " + JSON.stringify(sent[0]));
+          hang = true;
+          const it2 = item({id: "c2", place_uid: "u2"}); man.items.push(it2);
+          sendInteraction(it2, "card_visible", participant());
+          const t0 = Date.now();
+          await api.answer({id: "c2", version: man.version, option: 1});
+          if (Date.now() - t0 > SHOW_WAIT + 1000 || "show_seq" in sent[1]) throw Error("ответ не дождался предела: " + JSON.stringify(sent[1]));
+        ''')
+
     def test_diverged_card_offers_explicit_choice(self):
         """Р4: на спорной карточке — ответы с именами и кнопки «Выбрать ответ <имя>» (тот же вариант или текст, явный
         выбор) и «Написать свой и решить» (режим: следующий ответ карточки решит место; кнопка снимает режим)."""
