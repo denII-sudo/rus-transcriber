@@ -241,6 +241,21 @@ class ReviewTables(unittest.TestCase):
         self.refused("review answer reference mismatch",
                      ("UPDATE review_answers SET supersedes_answer_id=? WHERE answer_id=?", (self.a3, self.a1)))
 
+    def test_withdraw_row_references_are_checked(self):
+        """O373-7: строка снятия (возврат версии) ссылается только на прежние ответы своего места."""
+        def withdraw(ids):
+            return f'{{"kind": "{storage.WITHDRAW_KIND}", "answer_ids": {ids}}}'
+        for ids, message in ((f'["{self.a1}"]', None),
+                             (f'["{self.a2}"]', "review answer reference mismatch"),      # чужое место
+                             (f'["{str(uuid.uuid4())}"]', "review answer reference mismatch"),  # нет такого
+                             ("[]", "review answer is malformed")):
+            with self.subTest(ids=ids):
+                statement = ("UPDATE review_answers SET payload=? WHERE answer_id=?", (withdraw(ids), self.a3))
+                if message is None:
+                    storage.validate_copy(self.copy(statement))
+                else:
+                    self.refused(message, statement)
+
     def test_snapshot_summary_is_checked(self):
         """Итог снимка: решения той же записи, без restored; в силе — последнее решение места из списка."""
         def snapshot(pack):

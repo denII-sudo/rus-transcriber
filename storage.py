@@ -1319,12 +1319,15 @@ def _check_review_rows(db, checker):
                 raise ValueError("payload must be an object")
             chosen = (None if row["chooses_answer_ids"] is None else
                       _id_list(_loads(row["chooses_answer_ids"]), allow_empty=False))
+            payload = _loads(row["payload"])
+            withdrawn = (_id_list(payload.get("answer_ids"), allow_empty=False)
+                         if payload.get("kind") == WITHDRAW_KIND else ())
         except (ValueError, TypeError, StorageError) as exc:
             raise StorageError("review answer is malformed") from exc
         if row["author_kind"] not in ACTOR_KINDS or (
                 row["author_kind"] != "human" and row["author_user_id"] is not None):
             raise StorageError("review answer author mismatch")
-        for ident in [row["supersedes_answer_id"], row["confirms_answer_id"], *(chosen or ())]:
+        for ident in [row["supersedes_answer_id"], row["confirms_answer_id"], *(chosen or ()), *withdrawn]:
             if ident is not None:
                 linked(answers.get(ident), row, "review answer reference mismatch")
     for row in decisions.values():
@@ -2207,7 +2210,7 @@ class Store:
             if _restore_from is not None:
                 self._insert_review_decision(recording_id, restored_decision(operation_id, rev, _restore_from[1]),
                                              operation_id)
-                self._withdraw_after_restore(recording_id, _restore_from[1], operation_id, context)
+                self._withdraw_after_restore(recording_id, _restore_from[1], review, operation_id, context)
             return result
 
     def restore_as_new_revision(self, recording_id, source_revision, review_revision,
@@ -2522,30 +2525,41 @@ class Store:
              row["supersedes_answer_id"], None if chooses is None else _json(chooses),
              row["confirms_answer_id"], row["show_seq"], operation_id, _now()))
 
-    def _withdraw_after_restore(self, recording_id, restored_review_revision, operation_id, context):
-        """Возврат версии (O373-1): ответы, пришедшие после возвращённой ревизии разбора, снимаются строками снятия
-        в той же транзакции — по одной на место (payload kind «withdraw», answer_ids, причина «возврат версии»).
-        Ответы после возврата учитываются как обычно. «Пришёл после» — запись позже операции той ревизии."""
+    def _withdraw_after_restore(self, recording_id, restored_review_revision, restored_review, operation_id, context):
+        """Возврат версии (O373-1, O373-6): снимается всё, что дано или внесено после возвращаемой ревизии разбора, —
+        ответы, записанные позже её операции, и ответы, на которые ссылаются решения более поздних ревизий
+        (result_review_revision больше неё), кроме ответов решений, которые в ней в силе (restored_review — её снимок):
+        они остаются внесёнными. Строки снятия пишутся в той же транзакции, по одной на место (код места и place_uid;
+        payload kind «withdraw», answer_ids, причина «возврат версии»); ответы после возврата учитываются как обычно."""
         since = self.db.execute(
             "SELECT o.created_at FROM review_revisions r JOIN operations o ON o.operation_id=r.operation_id "
             "WHERE r.recording_id=? AND r.revision=?", (recording_id, restored_review_revision)).fetchone()[0]
+        in_force = set((((restored_review.get("undo") or {}).get("review_pack") or {}).get("in_force") or {}).values())
+        later, kept = set(), set()
+        for d in self.review_decision_rows(recording_id):
+            ids = {*d["answer_ids"], *([d["outcome"]["answer_id"]] if d["outcome"].get("answer_id") else [])}
+            if d["decision_id"] in in_force:
+                kept |= ids
+            elif (d["result_review_revision"] or 0) > restored_review_revision:
+                later |= ids
         rows = self.review_answer_rows(recording_id)
         gone = {ident for r in rows if r["payload"].get("kind") == WITHDRAW_KIND for ident in r["payload"]["answer_ids"]}
         places = {}
         for r in rows:
-            if (r["state"] == "submitted" and r["created_at"] > since and r["answer_id"] not in gone
-                    and r["payload"].get("kind") != WITHDRAW_KIND):
-                places.setdefault(r["place_key"], []).append(r)
+            if (r["state"] == "submitted" and r["answer_id"] not in gone | kept
+                    and r["payload"].get("kind") != WITHDRAW_KIND
+                    and (r["created_at"] > since or r["answer_id"] in later)):
+                places.setdefault((r["place_key"], r["place_uid"]), []).append(r)
         seq = self._next_review_seq(recording_id)
-        for key, items in sorted(places.items()):
+        for (key, uid), items in sorted(places.items()):
             last = items[-1]
             row = _answer_row({**{k: last[k] for k in ("place_key", "place_uid", "pack_version", "card_rev",
                                                        "card_fp")}, "source": "restore",
                                "payload": {"kind": WITHDRAW_KIND, "answer_ids": [r["answer_id"] for r in items],
                                            "reason": "возврат версии",
                                            "restored_from_revision": restored_review_revision}})
-            self._insert_answer(recording_id, str(uuid.uuid5(uuid.UUID(operation_id), "withdraw:" + key)), seq, row,
-                                operation_id, context)
+            self._insert_answer(recording_id, str(uuid.uuid5(uuid.UUID(operation_id), f"withdraw:{key}:{uid}")), seq,
+                                row, operation_id, context)
             seq += 1
 
     def _insert_review_decision(self, recording_id, decision, operation_id):

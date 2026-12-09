@@ -431,7 +431,6 @@ class ChoiceRightsTests(Base):
             self.assertEqual(self.choices(jp), [])
             self.assertEqual(self.places(jp)["r4"]["state"], "waiting")
             rep = core_apply.apply_answers(jp, md)
-            print("DBG", self.outcomes(rep).get("r4"), [ (d["kind"], d["place_key"]) for d in self.rows(jp)[1]])
             self.assertNotEqual(self.outcomes(rep).get("r4", {}).get("outcome"), "applied")
             self.assertEqual(self.texts(jp), texts)
 
@@ -494,6 +493,47 @@ class RestoreAndLaptopAnswerTests(Base):
             self.assertEqual(self.places(jp)["r4"]["state"], "ready")
             rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied")
+            self.assertIn("тот", self.texts(jp))
+
+    def test_restore_withdraws_answer_given_before_and_applied_after(self):
+        """O373-6: человек ответил на №4 «тот», затем правка текста создала ревизию, затем «Применить» внесло «тот».
+        Возврат к ревизии правки убирает «тот» и снимает ответ строкой снятия; следующее «Применить» его не вносит."""
+        with files() as (jp, md, version):
+            self.local(jp, version, "r4", option=TOT)
+            transcript.edit_span(jp, md, 0.4, 1.1, "старт", by="human")
+            source, review = self.revisions(jp)
+            core_apply.apply_answers(jp, md)
+            self.assertIn("тот", self.texts(jp))
+            self.restore(jp, source, review)
+            self.assertNotIn("тот", self.texts(jp))
+            withdrawn = [r for r in self.rows(jp)[0] if r["payload"].get("kind") == storage.WITHDRAW_KIND]
+            self.assertEqual([r["place_key"] for r in withdrawn], ["r4"])
+            self.assertEqual(self.places(jp)["r4"]["state"], "none")
+            self.local(jp, version, "r2", option=0)
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "applied")
+            self.assertNotIn("r4", self.outcomes(rep))
+            self.assertNotIn("тот", self.texts(jp))
+
+    def test_restore_keeps_answer_in_force_there(self):
+        """O373-6: ответ, внесённый в возвращаемой ревизии, остаётся внесённым и не снимается; снимается только
+        поздний ответ, который его заменил."""
+        with files() as (jp, md, version):
+            self.local(jp, version, "r4", option=TOT)
+            core_apply.apply_answers(jp, md)
+            source, review = self.revisions(jp)
+            first = next(r["answer_id"] for r in self.rows(jp)[0] if r["place_key"] == "r4")
+            self.local(jp, version, "r4", option=KEEP)
+            core_apply.apply_answers(jp, md)
+            self.assertNotIn("тот", self.texts(jp))
+            self.restore(jp, source, review)
+            self.assertIn("тот", self.texts(jp))
+            [withdraw] = [r for r in self.rows(jp)[0] if r["payload"].get("kind") == storage.WITHDRAW_KIND]
+            self.assertNotIn(first, withdraw["payload"]["answer_ids"])
+            place = self.places(jp)["r4"]
+            self.assertEqual((place["state"], place["effective"]["answer_id"]), ("ready", first))
+            self.local(jp, version, "r2", option=0)
+            core_apply.apply_answers(jp, md)
             self.assertIn("тот", self.texts(jp))
 
     def test_laptop_answer_same_as_waiting_cloud_confirms_it(self):
