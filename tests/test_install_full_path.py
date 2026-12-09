@@ -35,7 +35,7 @@ def _errors(paths):
         "if (-not $f) { exit 4 };"
         ". ([scriptblock]::Create($f.Extent.Text));"
         "$out = @(); foreach ($p in ($env:RT_PATHS | ConvertFrom-Json)) {"
-        "  try { $null = Get-CanonicalInstallPath $p; $out += '' } catch { $out += [string]$_.Exception.Message } };"
+        "  try { $out += 'OK:' + (Get-CanonicalInstallPath $p) } catch { $out += 'ERR:' + [string]$_.Exception.Message } };"
         "ConvertTo-Json -Compress -InputObject @($out)"
     )
     env = dict(os.environ, RT_SCRIPT=str(SCRIPT), RT_PATHS=json.dumps(paths))
@@ -43,7 +43,10 @@ def _errors(paths):
                          capture_output=True, timeout=120)
     if run.returncode:
         raise AssertionError(f"PowerShell завершился с кодом {run.returncode}: {run.stderr.decode('utf-8', 'replace')}")
-    return json.loads(run.stdout.decode("utf-8"))
+    answers = json.loads(run.stdout.decode("utf-8"))
+    if len(answers) != len(paths):
+        raise AssertionError(f"ответов {len(answers)}, путей {len(paths)}")
+    return answers
 
 
 @unittest.skipUnless(os.name == "nt" and _shell(), "нужен PowerShell на Windows")
@@ -52,15 +55,17 @@ class FullPathOnly(unittest.TestCase):
         bad = ["D:labbatch-index-1209prog", "C:rus-transcriber", "lab\\prog", ".\\prog", "\\lab\\prog", "prog"]
         for path, message in zip(bad, _errors(bad)):
             with self.subTest(path=path):
+                self.assertTrue(message.startswith("ERR:"), message)
                 self.assertIn(REFUSAL, message)
                 self.assertIn(path, message)
 
-    def test_full_paths_pass_this_check(self):
+    def test_full_paths_are_accepted(self):
         drive = os.environ.get("SystemDrive", "C:")
-        good = [drive + "\\rt-full-path-probe\\prog", drive + "/rt-full-path-probe/prog"]
-        for path, message in zip(good, _errors(good)):
+        expected = drive + "\\rt-full-path-probe\\prog"
+        good = [expected, drive + "/rt-full-path-probe/prog", expected + "\\"]
+        for path, answer in zip(good, _errors(good)):
             with self.subTest(path=path):
-                self.assertNotIn(REFUSAL, message)
+                self.assertEqual(answer.lower(), ("OK:" + expected).lower())
 
 
 if __name__ == "__main__":
