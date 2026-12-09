@@ -1052,14 +1052,25 @@ if ($venvState -eq "missing") {
         Fail "В $($donorCandidates[0]) нет готовой среды на Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion) или там идёт установка. Ничего не изменено в ней; уберите -EnvironmentFrom, чтобы скачать пакеты."
     }
 }
-try {
-    if ($donor) {
+if ($donor) {
+    try {
         Initialize-PrivateVenv $venvDir $runtimePy $venvState -WithoutPip
         $copied = Copy-EnvironmentPackages $donor $venvDir
         Write-Host "  пакеты взяты у готовой установки $donor ($copied файлов): заново не скачиваются" -ForegroundColor Green
-    } else { Initialize-PrivateVenv $venvDir $runtimePy $venvState }
+    } catch {
+        $why = $_.Exception.Message
+        # .venv создана этим запуском (её не было): недокопированную убираем, Delete не заходит в ссылки
+        try { if (Test-Path -LiteralPath $venvDir) { [IO.Directory]::Delete($venvDir, $true) } }
+        catch { Fail "Пакеты готовой установки скопировать не удалось ($why), и недокопированную $venvDir убрать не удалось: $($_.Exception.Message)" }
+        if ($EnvironmentFrom) { Fail "Пакеты из $donor скопировать не удалось: $why" }
+        Write-Host "  пакеты готовой установки $donor скопировать не удалось ($why) — ставлю обычным путём" -ForegroundColor Yellow
+        $donor = $null
+    }
 }
-catch { Fail $_.Exception.Message }
+if (-not $donor) {
+    try { Initialize-PrivateVenv $venvDir $runtimePy $venvState }
+    catch { Fail $_.Exception.Message }
+}
 & $py -m pip install --upgrade pip wheel; Check-Pip "pip"
 
 Step "6/11" "PyTorch (процессор), pyannote, GigaAM, MCP"

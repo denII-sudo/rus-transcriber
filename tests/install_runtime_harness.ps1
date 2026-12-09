@@ -316,7 +316,13 @@ if ((Get-InstallEnvironment $program $spec) -eq "ok") {
         Check "donor: packages copied, the new venv runs on its own runtime" ($copied -gt 0 -and
             (Get-Content "$secondVenv\Lib\site-packages\existing.txt") -eq "keep" -and
             (Get-InstallEnvironment $second $spec) -eq "ok" -and $facts2.base -ieq $secondRuntime -and $facts2.dll_ok)
+        Check "donor: a finished copy leaves no copying mark" (-not (Test-Path "$secondVenv\rus-transcriber-copying"))
         Check "donor: a second copy into a filled venv is refused" (Throws { Copy-EnvironmentPackages $program $secondVenv })
+        # обрыв посреди копирования: метка осталась, папка pip уже есть — среда всё равно недостроена
+        Set-Content "$secondVenv\rus-transcriber-copying" ""
+        Check "donor: an interrupted copy (mark left, pip present) is not ok" ((Get-VenvState $secondVenv $secondRuntime $spec.PythonVersion) -eq "foreign")
+        Remove-InterruptedEnvironment $second $true $spec
+        Check "donor: an interrupted copy is removed on a clean retry" (-not (Test-Path -LiteralPath $secondVenv) -and (Test-Path -LiteralPath $secondRuntime))
     } catch { Check "donor: $($_.Exception.Message)" $false }
     $outsideDonor = Join-Path $base "outside-donor"; New-Item -ItemType Directory $outsideDonor | Out-Null; Set-Content "$outsideDonor\user.txt" "keep"
     $donorLink = Join-Path $venv "Lib\site-packages\linked"

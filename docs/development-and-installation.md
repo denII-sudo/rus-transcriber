@@ -180,6 +180,9 @@ git diff --stat HEAD...origin/main -- AGENTS.md CLAUDE.md
 
 - Явные флаги: `-Target`, `-DataDir`, `-SkipClaudeConfig`, при обновлении — `-KeepSavedToken`
   (порядок на практике — раздел «Обновление установленной программы» выше).
+- Опытная установка на этом же компьютере берёт пакеты новой `.venv` у установки в `%LOCALAPPDATA%\rus-transcriber`
+  (или в папке `-EnvironmentFrom <полный путь>`), а не скачивает их: та установка только читается
+  (`install-runtime.psm1`, `Find-EnvironmentDonor`, `Copy-EnvironmentPackages`; `docs/guide-install.md`, «Среда без скачивания»).
 - До ввода токена человеком в настройках приложения ИИ-агента стоит заглушка
   `ВСТАВЬТЕ_СЮДА_hf_ТОКЕН` (`install_client.py`, `TOKEN_PLACEHOLDER`) — это ожидаемое состояние.
 - Отказ при непроверенном источнике обходит `-AllowUnreviewedSource` — только по слову владельца.

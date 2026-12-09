@@ -269,6 +269,8 @@ function Get-VenvState([string]$VenvDir, [string]$RuntimeDir, [string]$PythonVer
         elseif ($l -match '^\s*version\s*=\s*(.+?)\s*$') { $ver = $Matches[1] }
     }
     if (-not $pyHome) { return "foreign" }
+    # метка копирования пакетов готовой среды (Copy-EnvironmentPackages): копирование не дошло до конца
+    if (Test-Path -LiteralPath (Join-Path $VenvDir "rus-transcriber-copying")) { return "foreign" }
     if ($pyHome -notmatch '^(?:[a-z]:\\|\\\\)') { return "foreign" }
     try { $a = [IO.Path]::GetFullPath($pyHome).TrimEnd("\") } catch { return "foreign" }
     $b = [IO.Path]::GetFullPath($RuntimeDir).TrimEnd("\")
@@ -361,14 +363,17 @@ function Find-EnvironmentDonor([string[]]$Candidates, [string]$Target, $Spec) {
     return $null
 }
 # Копирует пакеты (Lib\site-packages) готовой среды $Donor в только что созданную без pip .venv. Пишет только в
-# $VenvDir\Lib\site-packages, ничего не перезаписывает; ссылку (junction/symlink) в среде-источнике не обходит, а
-# останавливается: недокопированная .venv без pip считается недостроенной и убирается при повторе чистой установки.
+# $VenvDir\Lib\site-packages и метку $VenvDir\rus-transcriber-copying, ничего не перезаписывает; ссылку
+# (junction/symlink) в среде-источнике не обходит, а останавливается. Пока метка есть, .venv недостроена (Get-VenvState
+# — foreign): при обрыве повтор чистой установки её убирает, а не берёт частично скопированные пакеты.
 function Copy-EnvironmentPackages([string]$Donor, [string]$VenvDir) {
     $ErrorActionPreference = "Stop"
     $from = Join-Path $Donor ".venv\Lib\site-packages"
     $to = Join-Path $VenvDir "Lib\site-packages"
     Assert-NoInstallLinks $to
     if (@(Get-ChildItem -LiteralPath $to -Force).Count) { throw "Папка $to не пуста: пакеты готовой среды не копируются." }
+    $marker = Join-Path $VenvDir "rus-transcriber-copying"
+    [IO.File]::WriteAllText($marker, "")
     $pending = New-Object Collections.Generic.Stack[string]
     $pending.Push("")
     $count = 0
@@ -388,6 +393,7 @@ function Copy-EnvironmentPackages([string]$Donor, [string]$VenvDir) {
             $count++
         }
     }
+    [IO.File]::Delete($marker)
     return $count
 }
 # Остатки прерванного запуска той же операции (вызывается только при открытой записи prepare-app/switch-app и под
