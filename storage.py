@@ -1,5 +1,6 @@
 """Хранилище записей, ревизий разбора, документов и свёрток в SQLite."""
 
+import copy
 import hashlib
 import json
 import math
@@ -142,8 +143,11 @@ REVIEW_DECISIONS_COLUMNS = frozenset((
     "undo_snapshot", "operation_id", "result_review_revision", "restored_from_revision", "supersedes_decision_id",
     "created_at"))
 DEFAULT_WORKSPACE_NAME = "Основное"
-# Решения, которые не входят в итог снимка (undo.review_pack.decisions): отказы и пропуски «Применить» и возврат версии.
-DECISIONS_OUTSIDE_SNAPSHOT = frozenset(("attempt", "restored"))
+# Решения, которые не входят в итог снимка (undo.review_pack.decisions): возврат версии касается всей записи.
+# Вида attempt нет (план Р, SV-3): пропуски «Применить» не хранятся, причина выводится из строк ответов.
+DECISIONS_OUTSIDE_SNAPSHOT = frozenset(("restored",))
+# Отказ записи с документом: строки ответов изменились, пока документ готовился (вызывающий может повторить).
+REVIEW_ROWS_CHANGED = "review answers changed"
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -1234,6 +1238,35 @@ def _decision_row(item):
     return row
 
 
+def _decision_batch(decisions):
+    """Строки решений одной записи (план Р, SV-5): у каждой заданный вызывающим decision_id (черновик выделил его
+    заранее и вписал в итог снимка). -> список копий; None — пусто."""
+    if decisions is None:
+        return []
+    if not isinstance(decisions, list):
+        raise ValueError("decisions must be a list")
+    out = []
+    for item in decisions:
+        if not isinstance(item, dict):
+            raise ValueError("invalid review decision fields")
+        _uuid(item.get("decision_id"))
+        if "result_review_revision" in item or item.get("kind") == "restored":
+            raise ValueError("decision revision and restored rows are set by storage")
+        _decision_row({key: value for key, value in item.items() if key != "decision_id"})
+        out.append(copy.deepcopy(item))
+    if len({item["decision_id"] for item in out}) != len(out):
+        raise ValueError("duplicate decision id")
+    return out
+
+
+def restored_decision(operation_id, result_revision, restored_from_revision):
+    """Строка возврата версии (TR-10): одна на операцию возврата, код выводится из кода операции — документ строит
+    её до вставки, commit_change вставляет ту же."""
+    return {"decision_id": str(uuid.uuid5(uuid.UUID(operation_id), "restored")), "kind": "restored",
+            "answer_ids": [], "outcome": {}, "result_review_revision": result_revision,
+            "restored_from_revision": restored_from_revision}
+
+
 def _restored_rule(kind, place_uid, answer_ids, result_revision, restored_from):
     """Без места — только строка restored (возврат версии касается всей записи); у неё нет ответов и указаны обе
     ревизии. Остальные решения — всегда у места."""
@@ -2080,7 +2113,11 @@ class Store:
             return result
 
     def commit_change(self, recording_id, expected_versions, operation_id, context,
-                      *, transcript=None, review=None, _restore_from=None, _document_spec=None, _encoded_revisions=None):
+                      *, transcript=None, review=None, decisions=None, _restore_from=None, _document_spec=None,
+                      _encoded_revisions=None):
+        """Новая ревизия стенограммы и/или разбора. decisions — строки решений с уже выделенными decision_id (план Р,
+        SV-5): пишутся после ревизий в той же транзакции, result_review_revision — новая ревизия разбора. При возврате
+        версии (_restore_from) здесь же пишется строка restored (TR-10)."""
         _uuid(recording_id)
         _uuid(operation_id)
         _context(context)
@@ -2096,9 +2133,14 @@ class Store:
                 raise ValueError("source change requires compatible review snapshot")
         if review is not None:
             _snapshot(review, REVIEW_FIELDS)
+        decisions = _decision_batch(decisions)
+        if decisions and review is None:
+            raise ValueError("review decisions require a review snapshot")
         params = {"recording_id": recording_id, "expected_versions": expected_versions,
                   "context": context, "transcript": transcript, "review": review,
                   "restore_from": _restore_from, "document_spec": _document_spec}
+        if decisions:
+            params["decisions"] = decisions
         digest = _hash(params)
         text, places = _encoded_revisions or _encode_revisions(transcript, review)
         with self._transaction():
@@ -2144,6 +2186,11 @@ class Store:
                                  _restore_from[1] if _restore_from else None))
             self.db.execute("UPDATE recordings SET source_revision=?, review_revision=? WHERE recording_id=?",
                             (source, rev, recording_id))
+            for item in decisions:
+                self._insert_review_decision(recording_id, {**item, "result_review_revision": rev}, operation_id)
+            if _restore_from is not None:
+                self._insert_review_decision(recording_id, restored_decision(operation_id, rev, _restore_from[1]),
+                                             operation_id)
             return result
 
     def restore_as_new_revision(self, recording_id, source_revision, review_revision,
@@ -2242,14 +2289,17 @@ class Store:
             return self._document_result(operation_id, result)
 
     def commit_change_with_document(self, recording_id, expected_versions, operation_id, context,
-                                    *, transcript=None, review=None, root_id, generated_at,
+                                    *, transcript=None, review=None, decisions=None, root_id, generated_at,
                                     _restore_from=None):
         import documents
         _uuid(root_id)
         spec = {"root_id": root_id, "generated_at": generated_at}
+        decisions = _decision_batch(decisions)
         params = {"recording_id": recording_id, "expected_versions": expected_versions,
                   "context": context, "transcript": transcript, "review": review,
                   "restore_from": _restore_from, "document_spec": spec}
+        if decisions:
+            params["decisions"] = decisions
         digest = _hash(params)
         replay = self._replay(operation_id, "change", digest)
         if replay is not None:
@@ -2279,10 +2329,18 @@ class Store:
                       if revision > 1 else None)
         document_paths = (documents.current_paths_from_document(
             self.get_document(recording_id, revision - 1), recording_id) if revision > 1 else None)
+        decision_rows = self.review_decision_rows(recording_id)
+        decision_rows += [{**item, "operation_id": operation_id, "result_review_revision": review_rev,
+                           "author": context, "created_at": None} for item in decisions]
+        if _restore_from is not None:
+            decision_rows.append({**restored_decision(operation_id, review_rev, _restore_from[1]),
+                                  "operation_id": operation_id, "author": context, "created_at": None})
+        answer_rows = self.review_answer_rows(recording_id)
         prepared = documents.prepare(recording_id, source_rev, review_rev, revision,
                                      next_t, next_r, source_ctx, review_ctx, generated_at,
                                      source_content_context=content_ctx, annotation=annotation,
-                                     document_paths=document_paths)
+                                     document_paths=document_paths,
+                                     review_rows={"answers": answer_rows, "decisions": decision_rows})
         blobs = tuple(_pack(prepared[field]) for field in DOCUMENT_BLOB_FIELDS)
         encoded_revisions = _encode_revisions(transcript, review)
         with self._transaction():
@@ -2292,9 +2350,12 @@ class Store:
             if annotation is not None:
                 self._check_context_refs(annotation["context"], require_active=False)
                 self.get_revision(recording_id, "transcript", annotation["source_revision"])
+            if self._review_rows_changed(recording_id, answer_rows, decisions):
+                raise Conflict(REVIEW_ROWS_CHANGED)
             result = self.commit_change(recording_id, expected_versions, operation_id, context,
-                                        transcript=transcript, review=review, _restore_from=_restore_from,
-                                        _document_spec=spec, _encoded_revisions=encoded_revisions)
+                                        transcript=transcript, review=review, decisions=decisions,
+                                        _restore_from=_restore_from, _document_spec=spec,
+                                        _encoded_revisions=encoded_revisions)
             self._insert_prepared_document(recording_id, revision, source_rev, review_rev,
                                            prepared, blobs, root_id, operation_id)
             return self._document_result(operation_id, result)
@@ -2442,17 +2503,21 @@ class Store:
     def _insert_review_decision(self, recording_id, decision, operation_id):
         """Строка решения внутри уже открытой транзакции записи: «Применить», отмена, замена, «Не отменять»,
         подтверждение и возврат версии пишут её в той же транзакции, что и свою ревизию (план Р, 2.2; вызывающие — Р2+).
-        Операция operation_id уже записана. -> {"decision_id", "seq"}."""
+        Операция operation_id уже записана. decision_id — заданный вызывающим (черновик выделил его заранее, SV-5),
+        без него — новый. -> {"decision_id", "seq"}."""
         if not self.db.in_transaction:
             raise StorageError("review decision must be written inside a transaction")
         _uuid(recording_id)
         _uuid(operation_id)
+        decision = dict(decision)
+        ident = decision.pop("decision_id", None) or str(uuid.uuid4())
+        _uuid(ident)
         row = _decision_row(decision)
-        for ident in row["answer_ids"]:
-            self._check_review_link("review_answers", ident, recording_id, row["place_uid"])
+        for answer_id in row["answer_ids"]:
+            self._check_review_link("review_answers", answer_id, recording_id, row["place_uid"])
         if row["supersedes_decision_id"] is not None:
             self._check_review_link("review_decisions", row["supersedes_decision_id"], recording_id, row["place_uid"])
-        ident, seq = str(uuid.uuid4()), self._next_review_seq(recording_id)
+        seq = self._next_review_seq(recording_id)
         self.db.execute(
             "INSERT INTO review_decisions (decision_id, workspace_id, recording_id, seq, place_key, place_uid, kind, "
             "answer_ids, outcome, undo_snapshot, operation_id, result_review_revision, restored_from_revision, "
@@ -2462,6 +2527,19 @@ class Store:
              None if row["undo_snapshot"] is None else _json(row["undo_snapshot"]), operation_id,
              row["result_review_revision"], row["restored_from_revision"], row["supersedes_decision_id"], _now()))
         return {"decision_id": ident, "seq": seq}
+
+    def _review_rows_changed(self, recording_id, answer_rows, decisions):
+        """Строки ответов и решений записи изменились после того, как документ подготовлен (вне транзакции)."""
+        known = {row["answer_id"] for row in answer_rows}
+        now = {row["answer_id"] for row in self.db.execute(
+            "SELECT answer_id FROM review_answers WHERE recording_id=?", (recording_id,))}
+        if now != known:
+            return True
+        for item in decisions:
+            if self.db.execute("SELECT 1 FROM review_decisions WHERE decision_id=?",
+                               (item["decision_id"],)).fetchone():
+                return True
+        return False
 
     def review_answer_rows(self, recording_id):
         """Строки ответов записи по общему seq; JSON-поля (payload, chooses_answer_ids) разобраны."""
@@ -2475,12 +2553,14 @@ class Store:
         return out
 
     def review_decision_rows(self, recording_id):
-        """Строки решений записи по общему seq; JSON-поля (answer_ids, outcome, undo_snapshot) разобраны."""
+        """Строки решений записи по общему seq; JSON-поля (answer_ids, outcome, undo_snapshot) разобраны, author —
+        контекст операции, записавшей решение (кто нажал «Применить», отменил, вернул версию)."""
         out = []
-        for row in self.db.execute("SELECT * FROM review_decisions WHERE recording_id=? ORDER BY seq",
+        for row in self.db.execute("SELECT d.*, o.context_json AS author FROM review_decisions d "
+                                   "JOIN operations o USING(operation_id) WHERE d.recording_id=? ORDER BY d.seq",
                                    (recording_id,)):
             item = dict(row)
-            for field in ("answer_ids", "outcome", "undo_snapshot"):
+            for field in ("answer_ids", "outcome", "undo_snapshot", "author"):
                 if item[field] is not None:
                     item[field] = _loads(item[field])
             out.append(item)
@@ -2810,7 +2890,9 @@ class Store:
                                      source_content_context=origin["context"], annotation=annotation,
                                      document_paths=(documents.current_paths_from_document(
                                          self.get_document(recording_id, latest), recording_id)
-                                         if latest else None))
+                                         if latest else None),
+                                     review_rows={"answers": self.review_answer_rows(recording_id),
+                                                  "decisions": self.review_decision_rows(recording_id)})
         blobs = tuple(_pack(prepared[field]) for field in DOCUMENT_BLOB_FIELDS)
         with self._transaction():
             replay = self._replay(operation_id, "document", digest)
