@@ -330,8 +330,9 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   const hasConflict = (it) => (man.conflicts || []).some(c => c.id === it.id);
   // блок Р: исход места (готово, расхождение, ждёт подтверждения), ответы и метка; ключ каждой отправки
   const placeOf = (id) => (man.places || man.place_answers || {})[id];
-  const newKey = () => (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID() :
-    "10000000-1000-4000-8000-100000000000".replace(/[018]/g, c => (c ^ Math.random() * 16 >> c / 4).toString(16));
+  // UUID v4: randomUUID есть только в защищённом контексте; getRandomValues — везде (без Math.random: ключ не угадывается)
+  const newKey = () => crypto.randomUUID ? crypto.randomUUID() :
+    "10000000-1000-4000-8000-100000000000".replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
   function placeLabels() { const out = {}; for (const [id, p] of Object.entries(man.places || {})) out[id] = p.place_seq; return out; }
   let planLabels = null;
   // Отмена применённого ответа: при подготовленной отмене — «Не отменять» (строка edit-row), иначе — «Отменить ответ»
