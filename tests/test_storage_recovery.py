@@ -432,14 +432,15 @@ finally:
         count = lambda: (self.store.db.execute("SELECT count(*) FROM review_revisions WHERE recording_id=?",
                                                (self.rid,)).fetchone()[0], len(self.store.review_decision_rows(self.rid)))
         before = count()
-        with self.assertRaisesRegex(ValueError, "unknown snapshot fields"):
+        with self.assertRaises(ValueError) as refused:       # O373-4: текст отказа — как у П2-2, по-русски
             self.store.restore_with_document(self.rid, 1, 1, {"source_revision": 2, "review_revision": 2},
                                              uid(), self.ctx, root_id=self.root_id, generated_at="restore")
+        self.assertEqual(str(refused.exception), storage.PRE_BLOCK_R_SNAPSHOT)
         self.assertEqual(count(), before)
         self.store.db.execute("UPDATE recordings SET source_revision=1, review_revision=1 WHERE recording_id=?",
                               (self.rid,))
         self.store.db.commit()
-        with self.assertRaisesRegex(storage.StorageError, "invalid stored snapshots"):
+        with self.assertRaisesRegex(storage.StorageError, "более ранняя сборка программы"):
             self.store.get_current(self.rid)
 
     def test_answer_apply_undo_keep_separate_authors(self):

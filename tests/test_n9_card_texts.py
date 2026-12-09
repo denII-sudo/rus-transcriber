@@ -508,6 +508,18 @@ class T257bPageTests(unittest.TestCase):
           if (!box.hidden) throw Error("старый список показан");
         ''')
 
+    def test_late_plan_does_not_replace_labels(self):
+        """O373-3: метки мест для «Применить» — из последнего списка; запоздавший прежний их не подменяет."""
+        self.run_js(r'''
+          globalThis.planLabels = null;
+          const releases = [];
+          api = {plan: () => new Promise(r => releases.push(r)), load: async () => answers};
+          const old = showPlan(), fresh = showPlan();
+          releases[1]({rows: [], labels: {r1: 9}}); await fresh;
+          releases[0]({rows: [], labels: {r1: 3}}); await old;
+          if (!planLabels || planLabels.r1 !== 9) throw Error("метки запоздавшего списка: " + JSON.stringify(planLabels));
+        ''')
+
     def test_failed_plan_is_reported_before_apply(self):
         """T257b-2: список не посчитался — refreshPlanNow говорит false, подтверждение называет, что списка нет."""
         self.run_js(r'''

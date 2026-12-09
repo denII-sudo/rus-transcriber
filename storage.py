@@ -148,6 +148,9 @@ DEFAULT_WORKSPACE_NAME = "Основное"
 DECISIONS_OUTSIDE_SNAPSHOT = frozenset(("restored",))
 # Отказ записи с документом: строки ответов изменились, пока документ готовился (вызывающий может повторить).
 REVIEW_ROWS_CHANGED = "review answers changed"
+# Строка снятия ответов (payload.kind): при возврате версии снимает ответы, пришедшие после возвращённой ревизии
+# (O373-1); снятые ответы и сама строка в исходе места не участвуют (review_answers._place_rows).
+WITHDRAW_KIND = "withdraw"
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -174,6 +177,17 @@ class UnsupportedSchema(StorageError):
 SCHEMA_PARTS_MISSING = (
     f"База записей не подходит этой версии программы: номер схемы тот же (v{SCHEMA_VERSION}), но в базе нет "
     "части нужных таблиц или столбцов — её создала более ранняя сборка программы. База не изменена. "
+    "Что можно сделать: продолжить работу в версии программы, которая создала эту базу; восстановить базу "
+    "из резерва, сделанного этой версией программы (rt.py db-restore); или поставить программу заново "
+    "в новую папку программы с новой папкой данных.")
+
+
+# O373-4: снимок разбора прежней формы (ответы внутри снимка, до блока Р) — базу v5 создала сборка до Р2+Р3
+# (пробные установки). Переноса старой формы нет (план Р, В-05.12): отказ без записи, тот же совет, что у П2-2.
+PRE_BLOCK_R_FIELDS = frozenset(("answers", "conflicts", "rejected", "applications"))
+PRE_BLOCK_R_SNAPSHOT = (
+    "База записей не подходит этой версии программы: разбор записи в ней хранится в прежнем виде (ответы на "
+    "карточки — внутри снимка разбора) — её создала более ранняя сборка программы. База не изменена. "
     "Что можно сделать: продолжить работу в версии программы, которая создала эту базу; восстановить базу "
     "из резерва, сделанного этой версией программы (rt.py db-restore); или поставить программу заново "
     "в новую папку программы с новой папкой данных.")
@@ -560,6 +574,8 @@ def validate_speaker_naming(naming):
 
 
 def _snapshot(value, fields):
+    if fields is REVIEW_FIELDS and isinstance(value, dict) and set(value) & PRE_BLOCK_R_FIELDS:
+        raise ValueError(PRE_BLOCK_R_SNAPSHOT)
     if not isinstance(value, dict) or not set(value) <= fields:
         raise ValueError("unknown snapshot fields")
     _json(value)
@@ -2191,6 +2207,7 @@ class Store:
             if _restore_from is not None:
                 self._insert_review_decision(recording_id, restored_decision(operation_id, rev, _restore_from[1]),
                                              operation_id)
+                self._withdraw_after_restore(recording_id, _restore_from[1], operation_id, context)
             return result
 
     def restore_as_new_revision(self, recording_id, source_revision, review_revision,
@@ -2486,21 +2503,50 @@ class Store:
             seqs = list(range(first, first + len(rows)))
             result = {**(extra or {}), "recording_id": recording_id, "answer_ids": ids, "seqs": seqs}
             self._insert_operation(operation_id, "review_answers", digest, context, result)
-            workspace, now = self.workspace_id(), _now()
             for ident, seq, row in zip(ids, seqs, rows):
-                chooses = row["chooses_answer_ids"]
-                self.db.execute(
-                    "INSERT INTO review_answers (answer_id, workspace_id, recording_id, place_key, place_uid, "
-                    "pack_version, card_rev, card_fp, seq, payload, note, source, author_user_id, author_kind, state, "
-                    "reject_reason, supersedes_answer_id, chooses_answer_ids, confirms_answer_id, show_seq, "
-                    "operation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (ident, workspace, recording_id, row["place_key"], row["place_uid"], row["pack_version"],
-                     row["card_rev"], row["card_fp"], seq, _json(row["payload"]), row["note"], row["source"],
-                     context["author_ref"]["user_id"] if context["actor_kind"] == "human" else None,
-                     context["actor_kind"], row["state"], row["reject_reason"],
-                     row["supersedes_answer_id"], None if chooses is None else _json(chooses),
-                     row["confirms_answer_id"], row["show_seq"], operation_id, now))
+                self._insert_answer(recording_id, ident, seq, row, operation_id, context)
             return result
+
+    def _insert_answer(self, recording_id, ident, seq, row, operation_id, context):
+        """Строка ответа (поля проверены _answer_row) внутри открытой транзакции; автор — из контекста операции."""
+        chooses = row["chooses_answer_ids"]
+        self.db.execute(
+            "INSERT INTO review_answers (answer_id, workspace_id, recording_id, place_key, place_uid, "
+            "pack_version, card_rev, card_fp, seq, payload, note, source, author_user_id, author_kind, state, "
+            "reject_reason, supersedes_answer_id, chooses_answer_ids, confirms_answer_id, show_seq, "
+            "operation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ident, self.workspace_id(), recording_id, row["place_key"], row["place_uid"], row["pack_version"],
+             row["card_rev"], row["card_fp"], seq, _json(row["payload"]), row["note"], row["source"],
+             context["author_ref"]["user_id"] if context["actor_kind"] == "human" else None,
+             context["actor_kind"], row["state"], row["reject_reason"],
+             row["supersedes_answer_id"], None if chooses is None else _json(chooses),
+             row["confirms_answer_id"], row["show_seq"], operation_id, _now()))
+
+    def _withdraw_after_restore(self, recording_id, restored_review_revision, operation_id, context):
+        """Возврат версии (O373-1): ответы, пришедшие после возвращённой ревизии разбора, снимаются строками снятия
+        в той же транзакции — по одной на место (payload kind «withdraw», answer_ids, причина «возврат версии»).
+        Ответы после возврата учитываются как обычно. «Пришёл после» — запись позже операции той ревизии."""
+        since = self.db.execute(
+            "SELECT o.created_at FROM review_revisions r JOIN operations o ON o.operation_id=r.operation_id "
+            "WHERE r.recording_id=? AND r.revision=?", (recording_id, restored_review_revision)).fetchone()[0]
+        rows = self.review_answer_rows(recording_id)
+        gone = {ident for r in rows if r["payload"].get("kind") == WITHDRAW_KIND for ident in r["payload"]["answer_ids"]}
+        places = {}
+        for r in rows:
+            if (r["state"] == "submitted" and r["created_at"] > since and r["answer_id"] not in gone
+                    and r["payload"].get("kind") != WITHDRAW_KIND):
+                places.setdefault(r["place_key"], []).append(r)
+        seq = self._next_review_seq(recording_id)
+        for key, items in sorted(places.items()):
+            last = items[-1]
+            row = _answer_row({**{k: last[k] for k in ("place_key", "place_uid", "pack_version", "card_rev",
+                                                       "card_fp")}, "source": "restore",
+                               "payload": {"kind": WITHDRAW_KIND, "answer_ids": [r["answer_id"] for r in items],
+                                           "reason": "возврат версии",
+                                           "restored_from_revision": restored_review_revision}})
+            self._insert_answer(recording_id, str(uuid.uuid5(uuid.UUID(operation_id), "withdraw:" + key)), seq, row,
+                                operation_id, context)
+            seq += 1
 
     def _insert_review_decision(self, recording_id, decision, operation_id):
         """Строка решения внутри уже открытой транзакции записи: «Применить», отмена, замена, «Не отменять»,
@@ -3012,7 +3058,7 @@ class Store:
         try:
             validate_pair(transcript["payload"], review["payload"])
         except ValueError as exc:
-            raise StorageError("invalid stored snapshots") from exc
+            raise StorageError(str(exc) if str(exc) == PRE_BLOCK_R_SNAPSHOT else "invalid stored snapshots") from exc
         return {"transcript": transcript, "review": review}
 
     def list_revisions(self, recording_id, kind):

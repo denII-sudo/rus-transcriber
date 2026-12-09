@@ -441,6 +441,7 @@ async def restore_recording_revision(recording_id: str, source_revision: int, re
                  f"Возвращается пара: текст {snapshot['source_revision']}, разбор {snapshot['review_revision']}.",
                  f"Текущая пара {snapshot['expected_versions']['source_revision']}/"
                  f"{snapshot['expected_versions']['review_revision']} станет предыдущей в истории.",
+                 "Ответы на карточки, полученные после возвращаемой ревизии, снимаются (их можно дать заново).",
                  "История сохраняется; файлы документа формируются заново."],
         lambda: core.restore_recording_revision(snapshot), require_human=True)
 

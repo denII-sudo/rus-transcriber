@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import storage
 from voice_io import recognize_files
 
 
@@ -646,7 +647,8 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
         note = a.get("human_note")
         note = note.strip()[:2000] if isinstance(note, str) and note.strip() and "seen_fp" in it else None
         applied_row = by_id.get(((in_force_row or {}).get("outcome") or {}).get("answer_id"))
-        applied_sig = _sig(row_answer(applied_row)) if applied_row else None
+        applied_answer = row_answer(applied_row) if applied_row else None
+        applied_sig = _sig(applied_answer) if applied_answer else None
         effective = row_answer(current["effective"]) if current.get("effective") else None
         if a.get("kind") == "keep":
             # «Не отменять»: вернуться к применённому ответу места — строка keep, решение kept пишет «Применить»
@@ -697,7 +699,17 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
                     not r.get("confirms_answer_id") and answer_author(r) == key]
         if previous:
             row["supersedes_answer_id"] = previous[-1]["answer_id"]
-        if choosing and current["state"] == PLACE_DIVERGED and current["answer_ids"]:
+        # O373-2: ответ человека на месте с чужим ответом (расходятся или ждёт подтверждения) — выбор; совпавший с
+        # единственным неподтверждённым ответом — его подтверждение (строка подтверждения, SV-4), а не второй голос
+        waiting = [by_id[ident] for ident in current["unconfirmed"]] if choosing else []
+        if (choosing and current["state"] == PLACE_WAITING and len(waiting) == 1
+                and _cmp_sig(ans, applied_answer) == _cmp_sig(row_answer(waiting[0]), applied_answer)):
+            row = {**base(a, it, rev, a["version"]), "confirms_answer_id": waiting[0]["answer_id"],
+                   "payload": {"kind": "confirm", "ts": ans["ts"]}, **({"note": note} if note else {})}
+            out.append(row)
+            rep["accepted"].append({"id": aid, "kind": ans["kind"], "answer": _desc(ans, it), "confirmed": True})
+            continue
+        if choosing and current["state"] in (PLACE_DIVERGED, PLACE_WAITING) and current["answer_ids"]:
             row["chooses_answer_ids"] = list(current["answer_ids"])   # выбор: что видел выбравший (раздел 3)
         out.append(row)
         if current["state"] == PLACE_DIVERGED and not choosing:
@@ -1506,9 +1518,14 @@ def _cmp_sig(answer, applied=None):
 
 
 def _place_rows(rows, item, version):
+    """Строки места (код места, редакция, версия пакета) без снятых возвратом версии и без самих строк снятия
+    (O373-1): они в исходе места не участвуют; метку места (place_seq) строка снятия меняет."""
     uid, rev = (item or {}).get("place_uid"), card_rev(item)
+    withdraw = [r for r in rows if (r.get("payload") or {}).get("kind") == storage.WITHDRAW_KIND]
+    gone = {ident for r in withdraw for ident in r["payload"]["answer_ids"]}
     return [r for r in rows if r["place_key"] == item.get("id") and r["place_uid"] == uid and
-            r["card_rev"] == rev and (version is None or r["pack_version"] == version)]
+            r["card_rev"] == rev and (version is None or r["pack_version"] == version) and
+            r["answer_id"] not in gone and (r.get("payload") or {}).get("kind") != storage.WITHDRAW_KIND]
 
 
 def place_seq(rows, item):

@@ -340,7 +340,7 @@ class SkipAnswer(AnswerOutcomeCase):
             got = self.save(jp, version, kind="skip", text="пропущено")
             self.assertFalse(got["accepted"][0].get("stored", True))
             rep = self.apply(jp, md)
-            self.assertIn(self.outcomes(rep)["r1"], ("applied", "kept_previous"))
+            self.assertEqual(self.outcomes(rep)["r1"], "applied")      # применённый ответ остаётся в силе
             self.assertEqual(self.words(jp), ["другое", "слово"])
             self.assertFalse(rep["reverted"])
             self.assertFalse(rep.get("undo_conflicts"))

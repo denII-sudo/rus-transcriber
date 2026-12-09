@@ -425,7 +425,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
                   diverged: "не применён — ответы расходятся: выберите ответ", waiting_confirmation: "не применён — ждёт подтверждения человеком",
                   place_changed: "не применён — пришёл новый ответ: проверьте выбор",
                   hint: "не применён — см. подсказку", cloud_saved: "сохранён в облаке — не применён",
-                  cloud_keep: "отмена снята — перенесётся на ноутбук; применённый ответ на месте",
+                  cloud_keep: "«Не отменять» сохранён в облаке — применённый ответ на месте; если на ноутбуке ответ отменили, выберите там",
                   cloud_revert: "отмена сохранена в облаке — применённый ответ пока на месте"};
   // Заголовок — состояние ответа; расхождение ответов ноутбука и облака — отдельной строкой под ответом (К-23).
   const cardStatus = (it, a) =>
@@ -561,11 +561,12 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.places = s.places || {}; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; man.portion = s.portion; live = pick(Object.values(s.answers || {}));
         const merged = merge(); resolveLost(merged); return merged; },
       async answer(a) {
-        // код места — из показанной карточки (SV-1); ключ нажатия (2.3); на спорной карточке ответ — выбор с меткой
+        // код места — из показанной карточки (SV-1); ключ нажатия (2.3); на месте с чужим ответом (расходятся или ждёт
+        // подтверждения) ответ — выбор с меткой (O373-2); совпавший с ожидающим программа считает его подтверждением
         const it = (man.items || []).find(x => x.id === a.id) || {};
         const body = {...a, place_uid: it.place_uid, submit_id: newKey()};
         const place = placeOf(a.id);
-        if (place && place.state === "diverged") body.seen_place_seq = place.place_seq;
+        if (place && (place.state === "diverged" || place.state === "waiting")) body.seen_place_seq = place.place_seq;
         return reloadAfter(this, await post("api/answer", body));
       },
       async event(e) {
@@ -587,7 +588,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       },
       async plan() {
         const r = await fetch("api/plan", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: man.version})});
-        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); planLabels = j.labels || null; return j;
+        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j;
       },
       async preview(it, text) {
         const r = await fetch("api/preview", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({id: it.id, rev: revOf(it), text, version: man.version})});
@@ -1480,6 +1481,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     let plan;
     try { plan = await api.plan(); } catch (e) { if (seq === planSeq) box.hidden = true; return false; }
     if (seq !== planSeq) return false;
+    planLabels = plan.labels || null;          // O373-3: метки — только из последнего списка, не из запоздавшего
     const rows = plan.rows || [];
     if (!rows.length) { box.hidden = true; box.replaceChildren(); return true; }
     const by = (g) => rows.filter(r => g.includes(r.group));

@@ -431,6 +431,7 @@ class ChoiceRightsTests(Base):
             self.assertEqual(self.choices(jp), [])
             self.assertEqual(self.places(jp)["r4"]["state"], "waiting")
             rep = core_apply.apply_answers(jp, md)
+            print("DBG", self.outcomes(rep).get("r4"), [ (d["kind"], d["place_key"]) for d in self.rows(jp)[1]])
             self.assertNotEqual(self.outcomes(rep).get("r4", {}).get("outcome"), "applied")
             self.assertEqual(self.texts(jp), texts)
 
@@ -452,6 +453,81 @@ class ChoiceRightsTests(Base):
             cloud = json.loads((pd / "cloud" / "manifest.json").read_text(encoding="utf-8"))
             self.assertNotIn("r4", cloud["answers"])
             self.assertEqual(cloud["place_answers"]["r4"]["state"], "diverged")
+
+
+class RestoreAndLaptopAnswerTests(Base):
+    """Проверка Opus PR №373: возврат версии снимает ответы, пришедшие после возвращённой ревизии (O373-1); ответ
+    человека на ноутбуке по месту с чужим ответом — выбор, совпавший с ожидающим — подтверждение (O373-2)."""
+
+    @staticmethod
+    def restore(jp, source, review):
+        import core
+        store, binding = recordings.open_for_document(jp)
+        store.close()
+        snapshot = core.prepare_restore_snapshot(binding["recording_id"], source, review)
+        return core.restore_recording_revision(snapshot)
+
+    def test_restore_is_not_undone_by_next_apply(self):
+        """O373-1: «как есть» применено, затем «тот» заменил его; возврат версии до замены снимает «тот» строкой
+        снятия; «Применить» другой карточки №4 не меняет; ответ после возврата учитывается как обычно."""
+        with files() as (jp, md, version):
+            self.local(jp, version, "r4", option=KEEP)
+            core_apply.apply_answers(jp, md)
+            source, review = self.revisions(jp)
+            self.local(jp, version, "r4", option=TOT)
+            core_apply.apply_answers(jp, md)
+            self.assertIn("тот", self.texts(jp))
+            self.restore(jp, source, review)
+            self.assertNotIn("тот", self.texts(jp))
+            [withdraw] = [r for r in self.rows(jp)[0] if r["payload"].get("kind") == storage.WITHDRAW_KIND]
+            self.assertEqual((withdraw["place_key"], withdraw["payload"]["reason"]), ("r4", "возврат версии"))
+            place = self.places(jp)["r4"]
+            self.assertNotEqual((place.get("effective") or {}).get("payload", {}).get("option"), TOT, place)
+            r4_decisions = lambda: [d["decision_id"] for d in self.rows(jp)[1] if d["place_key"] == "r4"]
+            before = r4_decisions()
+            self.local(jp, version, "r2", option=0)
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "applied")
+            self.assertEqual(r4_decisions(), before)            # №4 не тронута: нового решения нет
+            self.assertNotIn("тот", self.texts(jp))
+            self.local(jp, version, "r4", option=TOT)            # ответ после возврата — как обычно
+            self.assertEqual(self.places(jp)["r4"]["state"], "ready")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied")
+            self.assertIn("тот", self.texts(jp))
+
+    def test_laptop_answer_same_as_waiting_cloud_confirms_it(self):
+        """O373-2 (а): облако «тот» ждёт подтверждения; человек на ноутбуке отвечает так же (страница ставит метку) —
+        строка подтверждения ответа облака, место готово, «Применить» применяет его с подтвердившим."""
+        with files() as (jp, md, version):
+            self.cloud(jp, version, "r4", "pa", option=TOT)
+            self.assertEqual(self.places(jp)["r4"]["state"], "waiting")
+            label = review_pack.places_report(jp)["labels"]["r4"]
+            got = self.local(jp, version, "r4", option=TOT, seen_place_seq=label)
+            self.assertTrue(got["accepted"][0].get("confirmed"), got)
+            cloud_id = next(r["answer_id"] for r in self.rows(jp)[0] if r["payload"].get("page_id") == "pa")
+            self.assertEqual([r["confirms_answer_id"] for r in self.rows(jp)[0] if r.get("confirms_answer_id")],
+                             [cloud_id])
+            self.assertEqual(self.places(jp)["r4"]["state"], "ready")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied")
+            [applied] = [d for d in self.rows(jp)[1] if d["kind"] == "applied" and d["place_key"] == "r4"]
+            self.assertEqual(applied["outcome"]["answer_id"], cloud_id)
+            self.assertTrue(applied["outcome"].get("confirmed_by"), applied["outcome"])
+
+    def test_laptop_answer_different_from_waiting_cloud_decides(self):
+        """O373-2 (б): облако «тот» ждёт подтверждения; человек отвечает «как есть» — выбор, место готово одним
+        ответом, без второго нажатия."""
+        with files() as (jp, md, version):
+            self.cloud(jp, version, "r4", "pa", option=TOT)
+            label = review_pack.places_report(jp)["labels"]["r4"]
+            got = self.local(jp, version, "r4", option=KEEP, seen_place_seq=label)
+            self.assertTrue(got["accepted"][0].get("choice"), got)
+            place = self.places(jp)["r4"]
+            self.assertEqual((place["state"], place["effective"]["payload"]["option"]), ("ready", KEEP))
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied")
+            self.assertNotIn("тот", self.texts(jp))
 
 
 if __name__ == "__main__":
