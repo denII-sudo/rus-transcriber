@@ -11,6 +11,7 @@ from unittest import mock
 
 import test_contradiction_card as cc
 import test_pause_buttons_short_answers as six
+import db_record  # noqa: E402
 from test_pause_buttons_short_answers import files
 
 core, core_apply, review_pack, transcript = six.core, six.core_apply, six.review_pack, six.transcript
@@ -344,9 +345,7 @@ class T257PlanTests(unittest.TestCase):
         with ao.answer_files() as (jp, md, version):
             case.save(jp, version, option=0)
             core_apply.apply_answers(jp, md)
-            state = review_pack.answers_state(jp)
-            (state.get("undo_snapshots") or {}).pop("r1", None)
-            review_pack._write_answers(jp, state)
+            db_record.set_undo_snapshot(jp, "r1", None)      # снимок отмены — в строке решения (план Р)
             case.save(jp, version, option=1)
             row = plan_rows(jp, md)["r1"]
             self.assertEqual(row["group"], "blocked")

@@ -28,9 +28,9 @@ TRANSCRIPT_FIELDS = frozenset(("file", "duration", "speakers", "speaker_names",
                                "names_source", "names_confirmed", "segments",
                                "quality", "edits", "vocab_suggestions", "title", "recorded_at", "recorded_timezone",
                                "container", "codec", "audio_sha256", "audio_available", "speaker_naming"))
-REVIEW_FIELDS = frozenset(("review", "review_done", "questions", "answers",
-                           "conflicts", "rejected", "applications", "undo",
-                           "question_version"))
+# Ответы и решения по карточкам — строки review_answers/review_decisions (блок Р, Р2+Р3); в снимке разбора их нет,
+# итог — список decisions и in_force в undo.review_pack.
+REVIEW_FIELDS = frozenset(("review", "review_done", "questions", "undo", "question_version"))
 ACTOR_KINDS = frozenset(("human", "model", "system", "unknown"))
 KEEP_ANNOTATION = object()
 # События карточек отдельны от ревизий разбора.
@@ -316,6 +316,9 @@ def _uuid(value):
     if value != canonical:
         raise ValueError("UUID must be canonical")
     return value
+
+
+check_uuid = _uuid      # для проверки входа вне хранилища (server: submission_id)
 
 
 def _json(value):
@@ -637,11 +640,6 @@ def validate_pair(transcript, review):
     word_ids = {word["word_id"] for segment in transcript.get("segments", [])
                 for word in segment.get("words", [])}
     review_ids = {item["id"] for item in review.get("review", [])}
-    answers = review.get("answers", {})
-    if not isinstance(answers, dict) or not set(answers) <= review_ids:
-        raise ValueError("answers must reference existing review items")
-    if any(not isinstance(answer, dict) for answer in answers.values()):
-        raise ValueError("answers must be objects")
     for item in review.get("review", []):
         if "word_ids" in item:
             refs = item["word_ids"]
@@ -666,21 +664,6 @@ def validate_pair(transcript, review):
     version = review.get("question_version")
     if version is not None and not isinstance(version, str):
         raise ValueError("invalid question version")
-    for ident, answer in answers.items():
-        if "id" in answer and answer["id"] != ident:
-            raise ValueError("answer ID mismatch")
-        if "version" in answer and (version is None or answer["version"] != version):
-            raise ValueError("answer question version mismatch")
-    applications = review.get("applications", [])
-    if not isinstance(applications, list):
-        raise ValueError("applications must be a list")
-    for action in applications:
-        if not isinstance(action, dict):
-            raise ValueError("invalid application")
-        if "answer_id" in action and action["answer_id"] not in answers:
-            raise ValueError("application references missing answer")
-        if "context" in action:
-            _context(action["context"])
     _validate_embedded_provenance(transcript)
     _validate_embedded_provenance(review)
 
@@ -2373,8 +2356,8 @@ class Store:
         return [_loads(row["event_json"]) for row in self.db.execute(
             "SELECT event_json FROM review_events WHERE recording_id=? ORDER BY seq", (recording_id,))]
 
-    # Блок Р (Р1): функции строк ответов и решений. Программа их пока не вызывает; логика места (действующий ответ,
-    # расхождение, выбор) — Р2+, в review_answers.
+    # Блок Р: функции строк ответов и решений (Р1); логика места (действующий ответ, расхождение, выбор) —
+    # review_answers.place_answers (Р2+Р3).
 
     def workspace_id(self):
         """Код пространства по умолчанию (на обкатке оно одно — «Основное», создано вместе с базой)."""
@@ -2397,20 +2380,21 @@ class Store:
         if row is None or row["recording_id"] != recording_id or row["place_uid"] != place_uid:
             raise ValueError("review reference outside the place")
 
-    def submit_review_answers(self, recording_id, answers, operation_id, context):
+    def submit_review_answers(self, recording_id, request, operation_id, context, *, build=None):
         """Одна отправка ответов (план Р, 2.3): все строки — одной транзакцией и одной операцией review_answers, либо
-        ни одной. Повтор с тем же operation_id и теми же данными — прежний результат, с другими — Conflict. Два ответа
-        на одно место в одной отправке — отказ всей отправки. Автор и его вид — из контекста действия.
-        -> {"recording_id", "answer_ids", "seqs"}."""
+        ни одной. Хэш повтора — по исходному запросу отправителя (SV-2): повтор с тем же operation_id и тем же
+        запросом — прежний результат (даже если место с тех пор изменилось), с другим — Conflict.
+
+        build(store) -> (строки, дополнение результата) — проверки по текущему снимку и ссылки (supersedes, выбор)
+        вычисляются внутри транзакции BEGIN IMMEDIATE, после проверки повтора; без build request — уже готовые строки.
+        Два ответа на одно место в одной отправке — отказ всей отправки. Вид автора — из контекста действия,
+        участник (author_user_id) — только у человека. -> {"recording_id", "answer_ids", "seqs", ...}."""
         _uuid(recording_id)
         _uuid(operation_id)
         _context(context)
-        if not isinstance(answers, list) or not answers:
+        if build is None and (not isinstance(request, list) or not request):
             raise ValueError("answers must be a non-empty list")
-        rows = [_answer_row(item) for item in answers]
-        if len({row["place_key"] for row in rows}) != len(rows):
-            raise ValueError("two answers for one place in one submission")
-        digest = _hash({"recording_id": recording_id, "answers": answers, "context": context})
+        digest = _hash({"recording_id": recording_id, "answers": request, "context": context})
         with self._transaction():
             replay = self._replay(operation_id, "review_answers", digest)
             if replay is not None:
@@ -2418,6 +2402,13 @@ class Store:
             self._check_context_refs(context)
             if not self.db.execute("SELECT 1 FROM recordings WHERE recording_id=?", (recording_id,)).fetchone():
                 raise KeyError(recording_id)
+            extra = {}
+            answers = request
+            if build is not None:
+                answers, extra = build(self)
+            rows = [_answer_row(item) for item in answers]
+            if len({row["place_key"] for row in rows}) != len(rows):
+                raise ValueError("two answers for one place in one submission")
             for row in rows:
                 for ident in [row["supersedes_answer_id"], row["confirms_answer_id"],
                               *(row["chooses_answer_ids"] or ())]:
@@ -2430,7 +2421,7 @@ class Store:
             first = self._next_review_seq(recording_id)
             ids = [str(uuid.uuid4()) for _ in rows]
             seqs = list(range(first, first + len(rows)))
-            result = {"recording_id": recording_id, "answer_ids": ids, "seqs": seqs}
+            result = {**(extra or {}), "recording_id": recording_id, "answer_ids": ids, "seqs": seqs}
             self._insert_operation(operation_id, "review_answers", digest, context, result)
             workspace, now = self.workspace_id(), _now()
             for ident, seq, row in zip(ids, seqs, rows):
@@ -2442,7 +2433,8 @@ class Store:
                     "operation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (ident, workspace, recording_id, row["place_key"], row["place_uid"], row["pack_version"],
                      row["card_rev"], row["card_fp"], seq, _json(row["payload"]), row["note"], row["source"],
-                     context["author_ref"]["user_id"], context["actor_kind"], row["state"], row["reject_reason"],
+                     context["author_ref"]["user_id"] if context["actor_kind"] == "human" else None,
+                     context["actor_kind"], row["state"], row["reject_reason"],
                      row["supersedes_answer_id"], None if chooses is None else _json(chooses),
                      row["confirms_answer_id"], row["show_seq"], operation_id, now))
             return result
@@ -2908,24 +2900,36 @@ class Store:
                 raise Busy("database is busy") from exc
             raise StorageError("cannot begin read transaction") from exc
         try:
-            head = self.db.execute("SELECT source_revision, review_revision FROM recordings "
-                                   "WHERE recording_id=?", (recording_id,)).fetchone()
-            if head is None:
-                raise KeyError(recording_id)
-            transcript = self.get_revision(recording_id, "transcript", head["source_revision"])
-            review = self.get_revision(recording_id, "review", head["review_revision"])
-            if review["source_revision"] != transcript["revision"]:
-                raise StorageError("incompatible current snapshots")
-            try:
-                validate_pair(transcript["payload"], review["payload"])
-            except ValueError as exc:
-                raise StorageError("invalid stored snapshots") from exc
+            pair = self._current_pair(recording_id)
             self.db.execute("COMMIT")
-            return {"transcript": transcript, "review": review}
+            return pair
         except BaseException:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
             raise
+
+    def current_in_transaction(self, recording_id):
+        """Текущая пара снимков внутри уже открытой транзакции записи (план Р, SV-2: проверки отправки ответов
+        по текущему снимку — в той же транзакции, что запись строк)."""
+        _uuid(recording_id)
+        if not self.db.in_transaction:
+            raise StorageError("read requires an open write transaction")
+        return self._current_pair(recording_id)
+
+    def _current_pair(self, recording_id):
+        head = self.db.execute("SELECT source_revision, review_revision FROM recordings "
+                               "WHERE recording_id=?", (recording_id,)).fetchone()
+        if head is None:
+            raise KeyError(recording_id)
+        transcript = self.get_revision(recording_id, "transcript", head["source_revision"])
+        review = self.get_revision(recording_id, "review", head["review_revision"])
+        if review["source_revision"] != transcript["revision"]:
+            raise StorageError("incompatible current snapshots")
+        try:
+            validate_pair(transcript["payload"], review["payload"])
+        except ValueError as exc:
+            raise StorageError("invalid stored snapshots") from exc
+        return {"transcript": transcript, "review": review}
 
     def list_revisions(self, recording_id, kind):
         _uuid(recording_id)
