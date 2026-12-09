@@ -28,7 +28,7 @@ APPLY_RETRIES = 3
 ANSWERS_CHANGING = "Ответы меняются прямо сейчас — нажмите «Применить» ещё раз"
 
 
-def apply_answers(jp, md, *, actor="human", seen=None):
+def apply_answers(jp, md, *, actor="human", seen=None, user_id=None):
     """Применить ответы к указанной паре файлов готовой задачи.
 
     После применения (и после фиксации в sqlite) карточки ответов с исходом applied_open получают новую
@@ -39,13 +39,14 @@ def apply_answers(jp, md, *, actor="human", seen=None):
     Применение держит `conspect.write_lock`. При записи сверяются ожидаемые ревизии, чтобы изменения из другой
     операции сохранились. Проигравшая операция получает `storage.Conflict`.
 
-    actor — вид автора решения (план Р, SV-6): страница и rt — human (пользователь установки), MCP — model.
+    actor — вид автора решения (план Р, SV-6): страница и rt — human, MCP — model. user_id — участник, нажавший
+    «Применить» на странице (Р4, А1); без него автор-человек — пользователь установки (rt).
     seen {rN: метка} — метки мест, которые видел вход: место с другой меткой не применяется. Пока собирается
     черновик, ответ может прийти: тогда запись отказывает и черновик собирается заново, до APPLY_RETRIES раз."""
     import storage
     for _ in range(APPLY_RETRIES):
         try:
-            report = _apply_once(jp, md, actor=actor, seen=seen)
+            report = _apply_once(jp, md, actor=actor, seen=seen, user_id=user_id)
             break
         except storage.Conflict as ex:
             if str(ex) != LABELS_CHANGED:
@@ -131,7 +132,7 @@ def _place_labels(state):
     return {aid: place["place_seq"] for aid, place in (state.get("places") or {}).items()}
 
 
-def _apply_once(jp, md, *, actor="human", seen=None):
+def _apply_once(jp, md, *, actor="human", seen=None, user_id=None):
     import conspect
     import storage
     import recordings
@@ -145,7 +146,7 @@ def _apply_once(jp, md, *, actor="human", seen=None):
             # то же соединение, без второго; место, чья метка изменилась после просмотра, не входит (OR-1)
             state = review_answers.pack_state(store, binding["recording_id"], seen=seen)
             expected = state["_expected_versions"]
-            context = recordings.operation_context(store, actor)
+            context = recordings.operation_context(store, actor, user_id)
             manifest = state.get("manifest") or {}
             labels = _place_labels(state)
             source = _answer_source_snapshot(store, binding["recording_id"], manifest)

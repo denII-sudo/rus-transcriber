@@ -53,6 +53,9 @@ from review_answers import (  # noqa: F401
     place_seq,
     place_skip_why,
     in_force_answer,
+    add_participant,
+    participant_by_name,
+    participants,
     place_summary,
     read_pack_state,
     row_answer,
@@ -1436,13 +1439,14 @@ def places_report(json_path, state=None):
     state = state if state is not None else answers_state(json_path)
     man = state.get("manifest") or {}
     numbers = card_order(man)
+    names = participants(json_path)[0]              # на ноутбуке ответы — с именами участников (Р4)
     rows = []
     for item in man.get("items") or []:
         aid = item["id"]
         place = (state.get("places") or {}).get(aid)
         if place is None:
             continue
-        summary = place_summary(place)
+        summary = place_summary(place, names=names)
         row = {"id": aid, "card": numbers.get(aid), "state": summary["state"],
                "state_ru": STATE_RU.get(summary["state"], summary["state"]), "place_seq": summary["place_seq"],
                "answers": summary["answers"]}
