@@ -166,7 +166,11 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   // Номер редакции карточки: замена карточки в том же пакете растит его; ответ и событие несут номер своей редакции.
   const revOf = (it) => (it && it.rev) || 1;
   const STALE = "вопрос обновлён";
-  const visibleThisSession = new Set();          // «id#редакция»: заменённая карточка показывается заново
+  const visibleThisSession = new Set();          // «id#редакция#участник»: заменённая карточка показывается заново
+  // Р5 (TR-8): номер показа карточки (seq от api/event) по «id#редакция#участник» — ответ несёт его как show_seq;
+  // смена участника во вкладке — новый показ: видимые карточки отдаются наблюдателю заново
+  const shownSeq = new Map();
+  const showKey = (id, rev, who) => `${id}#${rev}#${who}`;
   // И4: отметки просмотра и прослушивания — диагностика, на ответы не влияют; отказ записи — одно предупреждение
   // на сессию страницы. Отказ «вопрос обновлён» — без предупреждения: карточку заменяют.
   const EVENTS_FAILED = "Часть отметок о просмотре и прослушивании не записана; на ответы это не влияет";
@@ -177,8 +181,11 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     clearTimeout(portionReload);
     portionReload = setTimeout(async () => { try { answers = await api.load(); render(); } catch (_) { /* строка обновится позже */ } }, 1500);
   };
-  const sendInteraction = (it, type) => {
-    if (api && api.event) api.event({id: it.id, version: man.version, rev: revOf(it), type, session: pageSession}).then(j => {
+  const sendInteraction = (it, type, who) => {
+    const e = {id: it.id, version: man.version, rev: revOf(it), type, session: pageSession};
+    if (type === "card_visible" && who) e.participant = who;
+    if (api && api.event) api.event(e).then(j => {
+      if (type === "card_visible" && j && Number.isInteger(j.seq)) shownSeq.set(showKey(it.id, e.rev, who), j.seq);
       if (type === "card_visible" && man.portion && j && j.stored !== false) reloadPortionSoon();
     }).catch(e => {
       if (e && e.message === STALE) return;
@@ -189,11 +196,11 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     new window.IntersectionObserver(entries => {
     entries.forEach(entry => {
       if (!entry.isIntersecting || entry.intersectionRatio < 0.5) return;
-      const id = entry.target.dataset.id, key = `${id}#${entry.target.dataset.rev}`;
+      const id = entry.target.dataset.id, who = participant(), key = showKey(id, entry.target.dataset.rev, who);
       if (visibleThisSession.has(key)) return;
       visibleThisSession.add(key);
       const it = man.items.find(item => item.id === id);
-      if (it) sendInteraction(it, "card_visible");
+      if (it) sendInteraction(it, "card_visible", who);
       cardObserver.unobserve(entry.target);
     });
     }, {threshold: 0.5}) : null;
@@ -476,7 +483,11 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     if (id === null) { try { id = sessionStorage.getItem(WHO_KEY); } catch (_) {} }
     return participants.some(p => p.user_id === id) ? id : defaultParticipant;
   }
-  function rememberParticipant(id) { chosenWho = id; try { sessionStorage.setItem(WHO_KEY, id); } catch (_) {} }
+  function rememberParticipant(id) {
+    chosenWho = id; try { sessionStorage.setItem(WHO_KEY, id); } catch (_) {}
+    // Р5: новый участник — новые показы видимых карточек (наблюдатель заново сообщает о видимых)
+    if (cardObserver) document.querySelectorAll("#list .card").forEach(c => { cardObserver.unobserve(c); cardObserver.observe(c); });
+  }
   let shownWho = "";
   function showParticipants() {         // список перестраивается, только если изменился: открытый выбор не закрывается
     if (!LOCAL || !participants.length) return;
@@ -621,7 +632,9 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         // человек; совпавший с единственным ожидающим ответом программа считает его подтверждением
         const it = (man.items || []).find(x => x.id === a.id) || {};
         const {choose, ...rest} = a;
-        const body = {...rest, place_uid: it.place_uid, submit_id: newKey(), participant: participant()};
+        const who = participant(), show = shownSeq.get(showKey(a.id, revOf(it), who));
+        const body = {...rest, place_uid: it.place_uid, submit_id: newKey(), participant: who, session: pageSession};
+        if (show) body.show_seq = show;        // показ этой карточки этому участнику в этой вкладке (Р5)
         const place = placeOf(a.id);
         if ((choose || deciding.has(a.id)) && place && (place.state === "diverged" || place.state === "waiting"))
           body.seen_place_seq = choose ? place.place_seq : deciding.get(a.id);
