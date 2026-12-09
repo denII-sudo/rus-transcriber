@@ -625,10 +625,9 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
         uid_rows = [r for r in rows if r["place_uid"] == it["place_uid"]]
         in_force_row = decisions.get(in_force.get(aid))
         current = place_answers(rows, it, in_force_row, version=man.get("version"), by_id=by_id)
-        seen = a.get("seen_place_seq")
-        if seen is not None and seen != current["place_seq"]:
-            rep["rejected"].append({"id": aid, "why": CHOICE_STALE.format(n=n)})
-            continue
+        # метка выбора — только у ответа человека (страница ноутбука, раздел 3, А10): у импорта, MCP и облака её нет,
+        # их ответ на спорную карточку — обычный ответ и расхождение не снимает
+        seen = a.get("seen_place_seq") if context["actor_kind"] == "human" else None
         ans = {"version": a["version"], "ts": a.get("ts") or _now(), "actor_kind": context["actor_kind"],
                "author_ref": context["author_ref"], "initiated_by": context["initiated_by"]}
         if it.get("diagnostic_id"):
@@ -685,6 +684,11 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
             rep["accepted"].append({"id": aid, "kind": "skip", "stored": False,
                                     "note": "пропуск не меняет применённый ответ — он остаётся"})
             continue
+        # «пропуск» ответом не считается (SR-8) и потому не выбор: он снимает только прежний ответ своего автора
+        choosing = seen is not None and ans["kind"] != "skip"
+        if choosing and seen != current["place_seq"]:
+            rep["rejected"].append({"id": aid, "why": CHOICE_STALE.format(n=n)})
+            continue
         row = {**base(a, it, rev, a["version"]), "payload": ans}
         if note:
             row["note"] = note
@@ -693,10 +697,10 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
                     not r.get("confirms_answer_id") and answer_author(r) == key]
         if previous:
             row["supersedes_answer_id"] = previous[-1]["answer_id"]
-        if seen is not None and current["state"] == PLACE_DIVERGED and current["answer_ids"]:
+        if choosing and current["state"] == PLACE_DIVERGED and current["answer_ids"]:
             row["chooses_answer_ids"] = list(current["answer_ids"])   # выбор: что видел выбравший (раздел 3)
         out.append(row)
-        if current["state"] == PLACE_DIVERGED and seen is None:
+        if current["state"] == PLACE_DIVERGED and not choosing:
             rep["conflicts"].append({"id": aid, "why": DIVERGED_WHY})
         if ans["kind"] == "keep":
             # «Не отменять»: страница показывает возвращённый применённый ответ (решение kept — при «Применить»)

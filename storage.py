@@ -2471,6 +2471,8 @@ class Store:
             if len({row["place_key"] for row in rows}) != len(rows):
                 raise ValueError("two answers for one place in one submission")
             for row in rows:
+                if row["chooses_answer_ids"] is not None and context["actor_kind"] != "human":
+                    raise ValueError("only a human answer can choose")      # выбор при расхождении (план Р, раздел 3)
                 for ident in [row["supersedes_answer_id"], row["confirms_answer_id"],
                               *(row["chooses_answer_ids"] or ())]:
                     if ident is not None:

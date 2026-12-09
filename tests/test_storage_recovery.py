@@ -417,6 +417,31 @@ finally:
         self.assertEqual(public["restored"]["decision_id"], row["decision_id"])
         self.assertEqual(public["restored"]["from_review_revision"], 1)
 
+    def test_pre_block_r_review_snapshot_is_refused_explicitly(self):
+        """Terra T373-1, сценарий 1: снимок разбора прежней формы (поле answers до блока Р) не читается и не
+        возвращается — явный отказ, ничего не записано. Переноса и чтения старой формы ответов нет (план Р, В-05.12;
+        пробные базы создаются заново — В-06.12)."""
+        self.create()
+        self.change({"source_revision": 1, "review_revision": 1}, "два", "two")
+        old = dict(self.review, answers={}, conflicts=[])          # пустые поля, которые прежде писались по умолчанию
+        blob, digest = storage._encode_snapshot(old)
+        self.store.db.execute("UPDATE review_revisions SET payload=?, payload_hash=?, list_summary=? "
+                              "WHERE recording_id=? AND revision=1",
+                              (blob, digest, storage._json(storage._review_summary(old)), self.rid))
+        self.store.db.commit()
+        count = lambda: (self.store.db.execute("SELECT count(*) FROM review_revisions WHERE recording_id=?",
+                                               (self.rid,)).fetchone()[0], len(self.store.review_decision_rows(self.rid)))
+        before = count()
+        with self.assertRaisesRegex(ValueError, "unknown snapshot fields"):
+            self.store.restore_with_document(self.rid, 1, 1, {"source_revision": 2, "review_revision": 2},
+                                             uid(), self.ctx, root_id=self.root_id, generated_at="restore")
+        self.assertEqual(count(), before)
+        self.store.db.execute("UPDATE recordings SET source_revision=1, review_revision=1 WHERE recording_id=?",
+                              (self.rid,))
+        self.store.db.commit()
+        with self.assertRaisesRegex(storage.StorageError, "invalid stored snapshots"):
+            self.store.get_current(self.rid)
+
     def test_answer_apply_undo_keep_separate_authors(self):
         """План Р: ответ — строка review_answers (автор — ответивший), применение и отмена — решения, у каждого
         автор своей операции; документ показывает их раздельно."""

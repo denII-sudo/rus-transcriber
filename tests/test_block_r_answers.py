@@ -345,5 +345,114 @@ class AfterDecisionTests(Base):
         self.assertEqual(review_answers.place_answers(rows, dict(item, place_uid="old"), version="v")["state"], "ready")
 
 
+class ChoiceRightsTests(Base):
+    """Проверка Terra PR №373: выбор при расхождении делает только человек на странице ноутбука (раздел 3, А10);
+    «пропуск» выбором не бывает (SR-8); страница не показывает прежний ответ вместо расхождения."""
+
+    def label(self, jp):
+        return review_pack.places_report(jp)["labels"]["r4"]
+
+    def choices(self, jp):
+        return [r for r in self.rows(jp)[0] if r.get("chooses_answer_ids")]
+
+    def test_import_with_label_does_not_decide_divergence(self):
+        """T373-2, сценарий 3: импорт (облако, MCP с source «local») с актуальной меткой — обычный ответ, спор
+        остаётся; выбор человека с устаревшей меткой отклонён, с актуальной — записан один раз и решает место."""
+        with files() as (jp, md, version):
+            self.local(jp, version, "r4", option=KEEP)
+            self.cloud(jp, version, "r4", "pb", option=TOT)
+            old = self.label(jp)
+            got = self.cloud(jp, version, "r4", "pa", option=TOT, seen_place_seq=old)
+            self.assertEqual([c["id"] for c in got["conflicts"]], ["r4"])
+            self.assertNotIn("choice", got["accepted"][0])
+            mcp = db_record.answer_for(jp, {"id": "r4", "version": version, "option": TOT,
+                                            "seen_place_seq": self.label(jp), "ts": "2026-11-24T12:50:00"})
+            got = review_pack.add_answers(jp, [mcp], "local")                 # import_answers(source="local")
+            self.assertEqual([c["id"] for c in got["conflicts"]], ["r4"])
+            self.assertEqual(self.choices(jp), [])
+            self.assertEqual(self.places(jp)["r4"]["state"], "diverged")
+            stale = self.local(jp, version, "r4", option=TOT, seen_place_seq=old)
+            self.assertIn("проверьте выбор", stale["rejected"][0]["why"])
+            key = str(uuid.uuid4())
+            human = db_record.answer_for(jp, {"id": "r4", "version": version, "option": TOT,
+                                              "seen_place_seq": self.label(jp), "ts": "2026-11-24T12:55:00"})
+            first = review_pack.add_answers(jp, [human], "local", trusted_actor="human", submission_id=key)
+            self.assertTrue(first["accepted"][0].get("choice"), first)
+            again = review_pack.add_answers(jp, [human], "local", trusted_actor="human", submission_id=key)
+            self.assertEqual(again["accepted"], first["accepted"])
+            self.assertEqual(len(self.choices(jp)), 1)
+            self.assertEqual(self.places(jp)["r4"]["state"], "ready")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied")
+
+    def test_store_refuses_choice_without_human(self):
+        """T373-2 по корню: строку выбора не записать от имени не человека, какой бы вход её ни собрал."""
+        with files() as (jp, md, version):
+            self.local(jp, version, "r4", option=KEEP)
+            self.cloud(jp, version, "r4", "pb", option=TOT)
+            row = self.rows(jp)[0][-1]
+            request = [{**{k: row[k] for k in ("place_key", "place_uid", "pack_version", "card_rev", "card_fp")},
+                        "source": "import", "payload": {"kind": "option", "option": TOT},
+                        "chooses_answer_ids": [r["answer_id"] for r in self.rows(jp)[0]]}]
+            with recordings.operation_for_document(jp, "unknown"):
+                context = recordings.context_for_document(jp)
+                store, binding = recordings.open_for_document(jp)
+                try:
+                    with self.assertRaisesRegex(ValueError, "only a human answer can choose"):
+                        store.submit_review_answers(binding["recording_id"], request, str(uuid.uuid4()), context)
+                finally:
+                    store.close()
+            self.assertEqual(self.choices(jp), [])
+
+    def test_skip_on_diverged_card_is_not_a_choice(self):
+        """T373-3, сценарий 2: «Пропустить» на спорной карточке (страница шлёт метку) — не выбор: спор двух других
+        авторов остаётся, «Применить» пропускает №4, стенограмма и решения не меняются."""
+        with files() as (jp, md, version):
+            self.cloud(jp, version, "r4", "pa", option=KEEP)
+            self.cloud(jp, version, "r4", "pb", option=TOT)
+            texts = self.texts(jp)
+            got = self.local(jp, version, "r4", kind="skip", text="пропущено", seen_place_seq=self.label(jp))
+            self.assertFalse(got["rejected"], got)
+            self.assertEqual(self.choices(jp), [])
+            self.assertEqual(self.places(jp)["r4"]["state"], "diverged")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual([row["id"] for row in rep["skipped_places"]], ["r4"])
+            self.assertEqual(self.texts(jp), texts)
+            self.assertEqual(self.rows(jp)[1], [])
+
+    def test_skip_withdraws_own_answer_but_does_not_apply_the_other(self):
+        """T373-3: пропуск снимает только прежний ответ самого пропустившего (SR-8); ответ облака без автора после
+        этого ждёт подтверждения человеком и не применяется."""
+        with files() as (jp, md, version):
+            self.local(jp, version, "r4", option=KEEP)
+            self.cloud(jp, version, "r4", "pb", option=TOT)
+            texts = self.texts(jp)
+            self.local(jp, version, "r4", kind="skip", text="пропущено", seen_place_seq=self.label(jp))
+            self.assertEqual(self.choices(jp), [])
+            self.assertEqual(self.places(jp)["r4"]["state"], "waiting")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertNotEqual(self.outcomes(rep).get("r4", {}).get("outcome"), "applied")
+            self.assertEqual(self.texts(jp), texts)
+
+    def test_page_gets_no_stale_answer_for_diverged_place(self):
+        """T373-4, сценарий 4: на ноутбуке manifest.json страницы ответов не несёт (их даёт только api/answers, где у
+        спорного места действующего ответа нет); в облачной выгрузке ответы и исходы мест — из одного чтения."""
+        import review_page
+        with files() as (jp, md, version):
+            self.local(jp, version, "r4", option=KEEP)
+            self.assertIn("r4", review_page.answers_payload(jp)["answers"])
+            self.cloud(jp, version, "r4", "pb", option=TOT)
+            self.assertNotIn("answers", review_page.page_manifest(jp))
+            payload = review_page.answers_payload(jp)
+            self.assertNotIn("r4", payload["answers"])
+            self.assertEqual(payload["places"]["r4"]["state"], "diverged")
+            self.assertEqual(len(payload["places"]["r4"]["answers"]), 2)
+            review_pack.cloud_bundle(jp)
+            pd = review_pack.pack_dir(jp)
+            cloud = json.loads((pd / "cloud" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertNotIn("r4", cloud["answers"])
+            self.assertEqual(cloud["place_answers"]["r4"]["state"], "diverged")
+
+
 if __name__ == "__main__":
     unittest.main()
