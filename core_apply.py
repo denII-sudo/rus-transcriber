@@ -161,7 +161,8 @@ def _apply_once(jp, md, *, actor="human", seen=None, user_id=None):
                 report = _apply_locked(jp, md)
                 candidate = recordings.merge_answer_draft(draft["data"], draft["state"])
                 decisions = draft["state"].get("_new_decisions") or None
-            _skipped_places(report, state, labels)
+            names = {u["user_id"]: u["display_name"] for u in store.list_users()}
+            _skipped_places(report, state, labels, names)
             if candidate == initial and not decisions:
                 return _answers_synced(store, binding["recording_id"], jp, report)
             def verify_guard(transaction_store):
@@ -196,19 +197,27 @@ def _apply_once(jp, md, *, actor="human", seen=None, user_id=None):
         store.close()
 
 
-def _skipped_places(report, state, labels):
+def _skipped_places(report, state, labels, names=None):
     """Места, которые «Применить» пропустило по исходу (расхождение, ждёт подтверждения, метка изменилась после
-    просмотра) — в отчёт строкой с номером и причиной (SV-3: выводится из того же чтения, что черновик)."""
+    просмотра) — в отчёт строкой с номером и причиной (SV-3: выводится из того же чтения, что черновик). У места,
+    где после просмотра пришёл ответ, причина называет автора самого нового ответа места (names — участники)."""
+    import review_answers
     import review_pack
     numbers = review_pack.card_order(state.get("manifest"))
+    uids = {it["id"]: it.get("place_uid") for it in (state.get("manifest") or {}).get("items") or []}
     rows = []
     for aid, place in sorted((state.get("places") or {}).items(), key=lambda pair: numbers.get(pair[0]) or 0):
         outcome = ("place_changed" if aid in (state.get("_skip") or ()) and place["state"] == review_pack.PLACE_READY
                    else "diverged" if place["state"] == review_pack.PLACE_DIVERGED
                    else "waiting_confirmation" if place["state"] == review_pack.PLACE_WAITING else None)
         if outcome:
-            rows.append({"id": aid, "card": numbers.get(aid), "outcome": outcome,
-                         "why": review_pack.OUTCOME_REASONS[outcome]})
+            why = review_pack.OUTCOME_REASONS[outcome]
+            if outcome == "place_changed":
+                newest = max((r for r in state.get("_answer_rows") or [] if r["place_uid"] == uids.get(aid)),
+                             key=lambda r: r["seq"], default=None)
+                why = review_answers.PLACE_CHANGED_WHY.format(
+                    who=review_answers.author_label(newest, names) if newest else "другого участника")
+            rows.append({"id": aid, "card": numbers.get(aid), "outcome": outcome, "why": why})
     if rows:
         report["skipped_places"] = rows
         report["outcomes"] = sorted((report.get("outcomes") or []) + rows,

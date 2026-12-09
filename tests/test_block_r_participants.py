@@ -181,6 +181,48 @@ class ChoiceTests(Base):
             answer = next(r for r in self.rows(jp)[0] if r["answer_id"] == applied["outcome"]["answer_id"])
             self.assertEqual(answer["author_user_id"], a)
 
+    def test_own_answer_changed_to_other_is_agreement(self):
+        """T377-2 (опровергнута планом, SR-8): Тест-А сам сменил ответ на ответ Тест-Б — ответы совпали, место готово:
+        это согласие двоих, а не решение за человека."""
+        with files() as (jp, md, version):
+            a, b = self.people(jp, "Тест-А", "Тест-Б")
+            self.answer(jp, version, "r4", a, option=KEEP)
+            self.answer(jp, version, "r4", b, option=TOT)
+            self.answer(jp, version, "r4", a, option=TOT)
+            self.assertEqual(self.place(jp, "r4")["state"], "ready")
+
+    def test_apply_with_stale_label_names_the_new_answer_author(self):
+        """O377-3: «Применить» по метке, после которой пришёл ответ, пропускает место и называет автора нового ответа."""
+        with files() as (jp, md, version):
+            a, c = self.people(jp, "Тест-А", "Тест-В")
+            self.answer(jp, version, "r4", a, option=TOT)
+            seen = review_pack.places_report(jp)["labels"]
+            self.answer(jp, version, "r4", c, option=TOT)
+            rep = core_apply.apply_answers(jp, md, seen=seen, user_id=a)
+            row = self.outcomes(rep)["r4"]
+            self.assertEqual((row["outcome"], row["why"]),
+                             ("place_changed", "не применена: пришёл новый ответ (Тест-В) после просмотра — проверьте выбор"))
+
+    def test_cloud_bundle_carries_no_people(self):
+        """O377-1: ни имена, ни коды участников (и пользователя установки) не уходят в облачную выгрузку — ни в ответах
+        готового места, ни в применённых ответах, ни в истории карточек, ни в исходах мест."""
+        with files() as (jp, md, version):
+            a, b = self.people(jp, "Тест-А", "Тест-Б")
+            self.answer(jp, version, "r2", b, option=0)
+            core_apply.apply_answers(jp, md, user_id=a)           # применённый ответ Тест-Б, решение Тест-А
+            self.answer(jp, version, "r4", None, option=TOT)       # готовое место пользователя установки
+            names, me = review_pack.participants(jp)
+            review_pack.cloud_bundle(jp)
+            raw = (review_pack.pack_dir(jp) / "cloud" / "manifest.json").read_text(encoding="utf-8")
+            cloud = json.loads(raw)
+            self.assertTrue(cloud["answers"] and cloud["applied_answers"], "проверка без ответов ничего не проверяет")
+            for ident, name in names.items():
+                with self.subTest(name=name):
+                    self.assertNotIn(ident, raw)
+                    self.assertNotIn(json.dumps(name, ensure_ascii=False), raw)
+            for field in ("author_ref", "initiated_by", "user_name_snapshot", "author_user_id", "confirmed_by"):
+                self.assertNotIn(f'"{field}"', raw)
+
     def test_names_stay_on_laptop(self):
         """Имена участников — только на ноутбуке (страница, MCP, rt); облачная выгрузка — без имён (решение
         Архитектора №7 по плану Р4)."""

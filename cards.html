@@ -465,13 +465,18 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   // решить» (раздел 3): только такой ответ несёт метку места; обычный ответ расхождение не снимает.
   const WHO_KEY = "rt-participant", ADD_WHO = "__add__";
   let participants = [], defaultParticipant = null;
-  const deciding = new Set();          // карточки в режиме «Написать свой и решить»
+  // карточки в режиме «Написать свой и решить» → метка места в момент включения режима (O377-2): ответ, пришедший
+  // пока человек пишет свой, делает выбор устаревшим — «проверьте выбор»
+  const deciding = new Map();
+  // выбор участника — в памяти страницы и во вкладке (sessionStorage — чтобы пережить перезагрузку). Хранилище
+  // недоступно — выбор держится в памяти и не подменяется молча пользователем установки (T377-4)
+  let chosenWho = null;
   function participant() {
-    let id = null;
-    try { id = sessionStorage.getItem(WHO_KEY); } catch (_) {}
+    let id = chosenWho;
+    if (id === null) { try { id = sessionStorage.getItem(WHO_KEY); } catch (_) {} }
     return participants.some(p => p.user_id === id) ? id : defaultParticipant;
   }
-  function rememberParticipant(id) { try { sessionStorage.setItem(WHO_KEY, id); } catch (_) {} }
+  function rememberParticipant(id) { chosenWho = id; try { sessionStorage.setItem(WHO_KEY, id); } catch (_) {} }
   let shownWho = "";
   function showParticipants() {         // список перестраивается, только если изменился: открытый выбор не закрывается
     if (!LOCAL || !participants.length) return;
@@ -619,7 +624,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         const body = {...rest, place_uid: it.place_uid, submit_id: newKey(), participant: participant()};
         const place = placeOf(a.id);
         if ((choose || deciding.has(a.id)) && place && (place.state === "diverged" || place.state === "waiting"))
-          body.seen_place_seq = place.place_seq;
+          body.seen_place_seq = choose ? place.place_seq : deciding.get(a.id);
         const j = await post("api/answer", body);
         if (!(j.rejected || []).length) deciding.delete(a.id);
         return reloadAfter(this, j);
@@ -1067,7 +1072,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     editing.has(it.id), (man.conflicts || []).some(c => c.id === it.id), !!man.clips_removed, api && api.voiceMode, heardOf(it),
     conditionOf(it), clipFailed.has(`${it.id}#${revOf(it)}`), cardNo(it.id),
     // исход места (ответы авторов, метка) и режим «Написать свой и решить» — карточка показывает их (Р4)
-    (man.places || {})[it.id] || null, deciding.has(it.id)]);
+    (man.places || {})[it.id] || null, deciding.get(it.id) ?? null]);
   // Черновик — набранное в поле своего ответа и в примечании — хранится отдельно от элемента карточки (T280-1…4):
   // он не пропадает, пока поля на карточке нет (она стала неприменимой), и не переходит к другому месту после пересборки
   // пакета (ключ — id и версия пакета). Новая редакция того же места черновик получает: «ваш текст остался в поле» (К-17).
@@ -1280,15 +1285,25 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       w.textContent = (place.state === "diverged" ? (LOCAL ? CONFLICT_TEXT_LOCAL : CONFLICT_TEXT_CLOUD) : "ждёт подтверждения человеком") + (list ? ` (${list})` : "");
       if (LOCAL) {          // Р4: явный выбор — ответ автора как есть или свой ответ, который решит место
         const row = document.createElement("div"); row.className = "row";
+        // одинаковые подписи (два ответа облачных страниц или без автора) различаются ответом и временем (O377-5);
+        // на время отправки кнопки выбора заблокированы: второй щелчок не шлёт второй выбор (O377-4)
+        const whose = x => `Выбрать ответ ${WHOSE[x.author] || x.author}`;
+        const twice = new Set((place.answers || []).map(whose).filter((t, i, all) => all.indexOf(t) !== i));
+        const picks = [];
         (place.answers || []).forEach(x => {
           const b = document.createElement("button"); b.className = "btn"; b.type = "button";
-          b.textContent = `Выбрать ответ ${WHOSE[x.author] || x.author}`; b.title = `${x.author}: ${said(x)}`;
-          b.onclick = () => send(it, {...choiceOf(x), choose: true}, state);
-          row.append(b);
+          b.textContent = whose(x) + (twice.has(whose(x)) ? ` (${said(x)}, ${when(x.ts)})` : "");
+          b.title = `${x.author}: ${said(x)}`;
+          b.onclick = async () => {
+            if (picks.some(p => p.disabled)) return;
+            picks.forEach(p => { p.disabled = true; });
+            try { await send(it, {...choiceOf(x), choose: true}, state); } finally { picks.forEach(p => { p.disabled = false; }); }
+          };
+          picks.push(b); row.append(b);
         });
         const d = document.createElement("button"); d.className = deciding.has(it.id) ? "btn primary" : "btn"; d.type = "button";
         d.textContent = deciding.has(it.id) ? "Не решать своим ответом" : "Написать свой и решить";
-        d.onclick = () => { if (deciding.has(it.id)) deciding.delete(it.id); else deciding.add(it.id); render(); };
+        d.onclick = () => { if (deciding.has(it.id)) deciding.delete(it.id); else deciding.set(it.id, place.place_seq); render(); };
         row.append(d);
         w.append(row);
         if (deciding.has(it.id)) { const n = document.createElement("div"); n.className = "sub"; n.textContent = DECIDE_TEXT; w.append(n); }
