@@ -217,6 +217,31 @@ class Drafts(unittest.TestCase):
           if (sent.at(-1).participant !== "p-a") throw Error("неизвестный участник не заменён участником установки");
         ''')
 
+    def test_answer_carries_show_of_this_participant(self):
+        """Р5 (TR-8): показ несёт участника; seq из ответа api/event уходит с ответом этого участника как show_seq вместе
+        с вкладкой; у другого участника той же вкладки номера этого показа нет."""
+        self.run_page(r'''
+          const it = item({place_uid: "u1"}); man.items = [it]; reset();
+          const events = [], sent = [], store = {}, people = [{user_id: "p-a", name: "Тест-А"}, {user_id: "p-b", name: "Тест-Б"}];
+          globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          global.fetch = async (url, opts) => {
+            if (url === "api/event") { events.push(JSON.parse(opts.body)); return {ok: true, status: 200, json: async () => ({stored: true, seq: 5})}; }
+            if (url === "api/answer") sent.push(JSON.parse(opts.body));
+            return {ok: true, status: 200, json: async () => ({answers: {}, accepted: [], participants: people, default_participant: "p-a"})}; };
+          api = localApi();
+          participants = people; defaultParticipant = "p-a";
+          sessionStorage.setItem(WHO_KEY, "p-b");
+          sendInteraction(it, "card_visible", participant());
+          sendInteraction(it, "audio_play", participant());
+          await new Promise(r => setTimeout(r, 0));
+          if (events[0].participant !== "p-b" || "participant" in events[1]) throw Error("участник в событиях: " + JSON.stringify(events));
+          await api.answer({id: "c1", version: man.version, option: 1});
+          if (sent[0].show_seq !== 5 || sent[0].session !== pageSession) throw Error("ответ без показа: " + JSON.stringify(sent[0]));
+          rememberParticipant("p-a");
+          await api.answer({id: "c1", version: man.version, option: 1});
+          if ("show_seq" in sent[1] || sent[1].participant !== "p-a") throw Error("чужой показ: " + JSON.stringify(sent[1]));
+        ''')
+
     def test_diverged_card_offers_explicit_choice(self):
         """Р4: на спорной карточке — ответы с именами и кнопки «Выбрать ответ <имя>» (тот же вариант или текст, явный
         выбор) и «Написать свой и решить» (режим: следующий ответ карточки решит место; кнопка снимает режим)."""
