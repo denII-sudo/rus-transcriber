@@ -995,8 +995,8 @@ def rename(json_path, md_path, mapping, *, expected_versions=None):
     naming = data.get("speaker_naming")          # провенанс имён не отстаёт от speaker_names после переименования;
     if isinstance(naming, dict):                 # source/confirmed/revision не трогаем — меняется только текущее имя
         for label, item in naming.items():
-            if label in current and isinstance(item, dict) and "name" in item:
-                item["name"] = current[label]
+            if isinstance(item, dict) and "name" in item:
+                item["name"] = current.get(label, item["name"])
     data["names_confirmed"] = True          # такие расшифровки пополняют голосовые профили
     data["names_source"] = "rename"
     save(data, json_path)
