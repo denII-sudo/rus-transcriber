@@ -1,16 +1,25 @@
 """Поле стенограммы `speaker_naming` (PR 1 плана «кто на записи»): приём и хранение, без поведения."""
+import atexit
 import copy
 import json
 import os
+import shutil
+import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
 
+if "paths" not in sys.modules:   # папка данных — временная ДО первого импорта программы (test_data_safety)
+    os.environ["RUS_TRANSCRIBER_DATA"] = tempfile.mkdtemp(prefix="rt-naming-data-")
+    atexit.register(shutil.rmtree, os.environ["RUS_TRANSCRIBER_DATA"], ignore_errors=True)
+
 import documents
+import paths
 import recordings
 import storage
+import transcript
 
 NAMING = {"Спикер 1": {"name": "Анна", "source": "form", "confirmed": False, "revision": 3},
           "Спикер 2": {"name": "Неизвестный 1", "source": "human", "confirmed": True,
@@ -67,9 +76,6 @@ class SpeakerNamingRenameTests(unittest.TestCase):
         """Шаг A плана исправлений: rename обновляет name в speaker_naming по текущему speaker_names —
         публичный JSON не уносит устаревшее имя рядом с новым. source/confirmed/unknown и записи без
         переименования не меняются; вставка в MD остаётся отдельной строкой."""
-        import paths
-        import transcript
-
         with tempfile.TemporaryDirectory(prefix="naming-", dir=os.environ["TEMP"]) as base_text:
             base = Path(base_text)
             root = base / "documents"
