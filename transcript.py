@@ -974,6 +974,13 @@ def rename(json_path, md_path, mapping, *, expected_versions=None):
     for label, name in list(current.items()):
         if name in mapping:                              # переименование уже данного имени
             current[label] = mapping.pop(name)
+    naming = data.get("speaker_naming") or {}
+    if isinstance(naming, dict):
+        for label, item in naming.items():               # уже данное имя из провенанса — в свою метку
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"] in mapping:
+                given = mapping.pop(item["name"])
+                if label not in mapping:                 # явная метка главнее имени той же метки
+                    mapping[label] = given
     for key, name in mapping.items():
         current[key] = name
     labels_all = {s.get("label", s["speaker"]) for s in data["segments"]}
