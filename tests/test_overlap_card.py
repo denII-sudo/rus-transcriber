@@ -36,7 +36,7 @@ def _word(wid, text, start):
     return {"word_id": wid, "w": text, "s": round(start, 2), "e": round(start + 0.3, 2), "c": 0.9}
 
 
-def fixture(*, with_zone=True, flat_indexes=(3, 4, 5, 6), duplicate=4, inserts=None):
+def fixture(*, with_zone=True, flat_indexes=(3, 4, 5, 6), duplicate=4, inserts=None, asr_problem=False):
     """Анна говорит, внутри зоны — вставка Бориса; w5 «водки.» — дубль перед «Русской водки,»."""
     texts = ["первое", "предложение", "говорит", "становится", "водки.",
              "Русской", "водки,", "а", "потом", "конец"]
@@ -57,8 +57,12 @@ def fixture(*, with_zone=True, flat_indexes=(3, 4, 5, 6), duplicate=4, inserts=N
             "segments": [seg_a, seg_b],
             "review": [
                 {"id": "r1", "status": "open", "text": "Русской", "t": 1.75, "t1": 1.75, "t2": 2.05,
-                 "speaker": "Анна", "reasons": ["overlap"], "word_ids": ["w6"],
-                 **({"overlap_zone": zone} if with_zone else {})},
+                 "speaker": "Анна", "reasons": ["overlap", "asr"] if asr_problem else ["overlap"],
+                 "word_ids": ["w6"],
+                 **({"overlap_zone": zone} if with_zone else {}),
+                 **({"gap": [1.75, 2.05],
+                     "asr_problem": {"model": "whisper", "state": "disagreement",
+                                     "words_from": ["primary"]}} if asr_problem else {})},
                 {"id": "r2", "status": "open", "text": "потом конец", "t": 2.8, "t1": 2.8, "t2": 3.45,
                  "speaker": "Анна", "reasons": ["voice"], "word_ids": ["w9", "w10"]}],
             "edits": []}
@@ -147,6 +151,19 @@ class GenerationTests(CardCase):
         self.assertTrue(review_pack._same_question(with_ov, copy.deepcopy(with_ov)))
         self.assertNotEqual(review_answers.card_fp(without), review_answers.card_fp(with_ov))
 
+    def test_overlap_card_times_keep_place_t1_for_recuts(self):
+        """F1 приёмки: times[0] — t1 места, хотя клип режется от окна зоны; арифметика перерезки
+        (t1 − clip_t1) даёт начало отрезка без сдвига."""
+        data = fixture()
+        place = data["review"][0]
+        q = core._overlap_card_question(data, place, transcript)
+        item, times = review_pack._card(transcript, data, place, q, None)
+        self.assertIsNotNone(item.get("overlap_card"))
+        self.assertLess(item["overlap_card"]["words"][0]["s"], place["t1"])
+        self.assertEqual(times[0], place["t1"])
+        clip_t1 = round(times[0] - times[2], 2)     # как _attach_clip при нарезке от times[2]
+        self.assertEqual(round(item["t1"] - clip_t1, 2), round(times[2], 2))
+
 
 class OldPackTests(CardCase):
     def test_old_pack_without_new_fields_applies_as_before(self):
@@ -221,6 +238,77 @@ class IntegrationTests(CardCase):
         self.assertEqual(shape(transcript.load(jp)), shape(before))
 
 
+class AsrOverlapTests(CardCase):
+    """F2 приёмки: место сбоя прохода (asr_problem) с зоной наложения не должно быть тупиковым."""
+
+    OWNER = {"word_ids": ["w6", "w7"], "speaker": "Борис", "drop_word_ids": ["w5"]}
+
+    def shape(self, data):
+        return [(s["speaker"], s["text"]) for s in data["segments"]]
+
+    def send(self, jp, **extra):
+        version = review_pack.manifest(jp)["version"]
+        answer = {"id": "r1", "version": version, "kind": "overlap", "overlap": dict(self.OWNER), **extra}
+        rep = review_pack.add_answers(jp, DB.answers_for(jp, [answer]), "local", trusted_actor="human")
+        self.assertFalse(rep["rejected"], rep)
+        return rep
+
+    def test_asr_card_keeps_overlap_card_and_listened_options(self):
+        jp, _md = self.record(asr_problem=True)
+        items = self.neutral_pack(jp)
+        card = items["r1"]
+        self.assertIn("overlap_card", card)
+        self.assertEqual(card["answer_mode"], "overlap")
+        self.assertIn("listen_fp", card)
+        self.assertEqual([o["label"] for o in card["options"]],
+                         ["Я прослушал: слова в стенограмме верны", "Я прослушал: здесь тишина"])
+
+    def test_without_listened_refused_as_before(self):
+        jp, md = self.record(asr_problem=True)
+        self.neutral_pack(jp)
+        before = transcript.load(jp)
+        self.send(jp, played=True)
+        decisions, _ = review_answers.decisions(jp)
+        [dec] = [d for d in decisions if d["id"] == "r1"]
+        self.assertNotIn("listened", dec)
+        _data, rep = transcript.apply_review(jp, md, [dec], by="human")
+        self.assertEqual(rep["applied"], 0, rep)
+        self.assertIn("подтверждение прослушивания", rep["conflicts"][0]["why"])
+        self.assertEqual(self.shape(transcript.load(jp)), self.shape(before))
+        place = next(p for p in transcript.load(jp)["review"] if p["id"] == "r1")
+        self.assertEqual(place["status"], "open")
+
+    def test_listened_without_played_not_heard(self):
+        jp, md = self.record(asr_problem=True)
+        self.neutral_pack(jp)
+        before = transcript.load(jp)
+        self.send(jp, listened="words")
+        rep = core_apply.apply_answers(jp, md)
+        self.assertEqual({r["id"]: r["outcome"] for r in rep["outcomes"] if r["id"] == "r1"},
+                         {"r1": "not_heard"})
+        self.assertEqual(self.shape(transcript.load(jp)), self.shape(before))
+
+    def test_listened_and_played_applies_split(self):
+        jp, md = self.record(asr_problem=True)
+        self.neutral_pack(jp)
+        self.send(jp, listened="words", played=True)
+        decisions, drep = review_answers.decisions(jp)
+        [dec] = [d for d in decisions if d["id"] == "r1"]
+        self.assertEqual(dec.get("listened"), "words")
+        self.assertEqual(dec.get("overlap"), self.OWNER)
+        rep = core_apply.apply_answers(jp, md)
+        self.assertEqual({r["id"]: r["outcome"] for r in rep["outcomes"] if r["id"] == "r1"},
+                         {"r1": "applied"}, rep["outcomes"])
+        data = transcript.load(jp)
+        self.assertEqual([s["speaker"] for s in data["segments"][:3]],
+                         ["Анна", "Борис", "Анна"])
+        self.assertEqual([s["text"] for s in data["segments"][:3]],
+                         ["первое предложение говорит становится", "Русской водки,", "а потом конец"])
+        place = next(p for p in data["review"] if p["id"] == "r1")
+        self.assertEqual(place["status"], "resolved")
+        self.assertEqual(place.get("listening", {}).get("result"), "words")
+
+
 ITEM = {
     "id": "r1", "rev": 1, "t": "00:00:01", "t1": 1.75, "t2": 2.05, "clip": None,
     "speaker": "Анна", "text": "Русской", "reply": "Анна: говорит ⟦Русской⟧",
@@ -247,18 +335,18 @@ ITEM = {
 
 @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
 class PageTests(unittest.TestCase):
-    def run_page(self, body):
+    def run_page(self, body, item=None, heard_ids=()):
         from test_place_heard import card_page
         setup = ("const sent = [];\n"
                  "globalThis.render = () => {};\n"
                  "api = {voiceMode: null, async answer(a) { sent.push(a); return {accepted: [{answer: 'ок'}]}; },"
                  " async load() { return {}; }, async event() { return {}; }};\n"
                  "answers = {};\n"
-                 "man = {version: 'v1', items: [%s], answer_states: {}, card_conditions: {}, conflicts: []};\n"
+                 "man = {version: 'v1', items: [%s], heard_ids: %s, answer_states: {}, card_conditions: {}, conflicts: []};\n"
                  "const it = man.items[0]; const c = card(it);\n"
                  "const chips = () => c.querySelectorAll('.ov-word');\n"
                  "const btn = (label) => c.querySelectorAll('button').find(b => b.textContent === label);\n"
-                 % json.dumps(ITEM, ensure_ascii=False))
+                 % (json.dumps(item or ITEM, ensure_ascii=False), json.dumps(list(heard_ids))))
         out = card_page(setup + body)
         self.assertEqual(out.returncode, 0, out.stderr)
 
@@ -301,6 +389,37 @@ if (!btn("Применить разметку").disabled) throw Error("прим�
 if (overlapAnswerText({word_ids: [], speaker: "Борис", drop_word_ids: []}) !== "наложение: один говорящий")
   throw Error("описание пустой разметки");
 ''')
+
+    def test_asr_overlap_card_listen_buttons_send_combined_answer(self):
+        """F2: на карточке сбоя прохода подтверждение прослушивания видно рядом с разметкой,
+        а «Применить разметку» закрыто до прослушивания."""
+        item = copy.deepcopy(ITEM)
+        item["asr_state"] = "disagreement"
+        item["listen_fp"] = "fp"
+        item["options"] = [{"label": "Я прослушал: слова в стенограмме верны",
+                            "decision": {"listened": "words"}},
+                           {"label": "Я прослушал: здесь тишина",
+                            "decision": {"listened": "silence"}}]
+        self.run_page(r'''
+if (!btn("Я прослушал: слова в стенограмме верны")) throw Error("нет кнопки прослушивания");
+if (!btn("Я прослушал: слова в стенограмме верны").disabled)
+  throw Error("прослушивание открыто до прослушивания");
+if (!btn("Применить разметку").disabled) throw Error("разметка открыта до прослушивания");
+''', item=item)
+        self.run_page(r'''
+const byId = (wid) => chips().find(x => x.dataset.wordId === wid);
+byId("w4").onclick();   // разметка владельца: «становится» — основная речь
+const wordsBtn = btn("Я прослушал: слова в стенограмме верны");
+if (!wordsBtn || wordsBtn.disabled) throw Error("кнопка прослушивания закрыта после heard");
+wordsBtn.onclick(); await new Promise(r => setTimeout(r, 0));
+const a = sent[0] || {};
+if (a.kind !== "overlap" || a.listened !== "words") throw Error("ответ: " + JSON.stringify(a));
+if (JSON.stringify(a.overlap) !== JSON.stringify({word_ids: ["w6", "w7"], speaker: "Борис",
+                                                  drop_word_ids: ["w5"]}))
+  throw Error("разметка: " + JSON.stringify(a.overlap));
+btn("Применить разметку").onclick(); await new Promise(r => setTimeout(r, 0));
+if ((sent[1] || {}).listened !== "words") throw Error("применить без прослушивания: " + JSON.stringify(sent[1]));
+''', item=item, heard_ids=["r1"])
 
     def test_old_item_without_overlap_card_keeps_options(self):
         old = copy.deepcopy(ITEM)

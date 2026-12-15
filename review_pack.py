@@ -472,8 +472,7 @@ def _card(T, data, it, q, context):
         if words and all(isinstance(w, dict) and isinstance(w.get("word_id"), str) and w["word_id"] in alive
                          and isinstance(w.get("w"), str) for w in words):
             manifest_item["overlap_card"] = overlap_card
-            if not it.get("asr_problem"):
-                manifest_item["answer_mode"] = "overlap"
+            manifest_item["answer_mode"] = "overlap"
         else:
             overlap_card = None
     automation_diagnostic = _automation_diagnostic(data, it)
@@ -489,20 +488,20 @@ def _card(T, data, it, q, context):
         clip_words += T._interval_words(data, *listen)
     end = _clip_end(t2, clip_words)
     start, stop = _clip_range(data, t1, end, place_pads(it))
-    heard_t1 = t1
     if manifest_item.get("overlap_card"):
-        # клип карточки «Наложение» — окно зоны: звук отрезка окна плюс обычный запас места
+        # клип карточки «Наложение» охватывает окно зоны: отрезок звука шире, но times[0] остаётся
+        # t1 места — потребители (clip_t1, listen_with, перерезка клипа) считают его началом места;
+        # начало окна живёт в overlap_card, а не в times
         ov = [w for w in manifest_item["overlap_card"]["words"]
               if isinstance(w.get("s"), (int, float)) and isinstance(w.get("e"), (int, float))]
         if ov:
-            heard_t1 = min(t1, min(w["s"] for w in ov))
+            ov_start = min(t1, min(w["s"] for w in ov))
             ov_end = max(end, max(w["e"] for w in ov))
-            if heard_t1 != t1 or ov_end != end:
-                end = ov_end
-                start, stop = _clip_range(data, heard_t1, end, place_pads(it))
+            if ov_start != t1 or ov_end != end:
+                start, stop = _clip_range(data, ov_start, ov_end, place_pads(it))
     # окно своего ответа — собственный отрезок места, не общий клип с местами соседей (O369-N1)
     manifest_item["answer_span"] = [start, stop]
-    return manifest_item, (heard_t1, t2, start, stop, end)
+    return manifest_item, (t1, t2, start, stop, end)
 
 
 def place_pads(it):

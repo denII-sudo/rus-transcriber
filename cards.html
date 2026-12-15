@@ -387,7 +387,8 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     if (kind === "keep") return "отмена снята — применённый ответ остаётся";
     let what = {human: "оставлено человеку", skip: "пропущено", voice: "голосовой ответ — распознается на ноутбуке",
                 free: `свой ответ: «${a.text || ""}»`}[kind] || kind || "ответ";
-    if (kind === "overlap") what = overlapAnswerText(a.overlap);
+    if (kind === "overlap") what = overlapAnswerText(a.overlap) +
+      (a.listened ? `, прослушано: ${a.listened === "words" ? "слова верны" : "тишина"}` : "");
     if (kind === "human" && a.text) what += ` («${a.text}»)`;
     if (a.option != null && it.options && it.options[a.option] && (kind === "option" || kind === "recommended"))
       what = `${a.option + 1} — ${it.options[a.option].label}`;
@@ -1410,9 +1411,12 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       // «Наложение» (PR-3): чипы окна зоны вместо обычных вариантов; разметка уходит ответом вида
       // overlap, окно и говорящего окончательно проверит сервер при «Применить» (PR-2)
       const box = document.createElement("div"); box.className = "overlap-card";
+      // место сбоя прохода: разметка применится только с подтверждением прослушивания (F2)
+      const needsListen = !!it.asr_state || it.options.some(isListen);
       const hint = document.createElement("p"); hint.className = "side";
       hint.textContent = "Подсвечено — слова вставки. Клик по слову: вставка ↔ основная речь; " +
-        "зачёркнутое слово — предполагаемый дубль, клик снимает отметку.";
+        "зачёркнутое слово — предполагаемый дубль, клик снимает отметку." +
+        (needsListen ? " Сначала прослушайте фрагмент целиком: подтверждение прослушивания уйдёт с разметкой." : "");
       const wordsBox = document.createElement("div"); wordsBox.className = "ov-words";
       const st = overlapState(it, a);
       const applyBtn = document.createElement("button"); applyBtn.className = "btn primary"; applyBtn.type = "button";
@@ -1424,7 +1428,8 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
           chip.dataset.state = mark;
           chip.setAttribute("aria-pressed", String(mark === "insert"));
         });
-        applyBtn.disabled = !st.insert.length || !String(st.speaker || "").trim();
+        applyBtn.disabled = !st.insert.length || !String(st.speaker || "").trim() ||
+          (needsListen && !heardNow);
       };
       ovCard.words.forEach(w => {
         const chip = document.createElement("button"); chip.className = "ov-word"; chip.type = "button";
@@ -1465,15 +1470,36 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         spkRow.append(lab);
       }
       const ordered = (ids) => ovCard.words.map(w => w.word_id).filter(x => ids.includes(x));
-      applyBtn.onclick = () => send(it, {kind: "overlap", overlap: {word_ids: ordered(st.insert),
-        speaker: String(st.speaker || "").trim(), drop_word_ids: ordered(st.drop)}}, state);
+      const currentOverlap = () => ({word_ids: ordered(st.insert),
+        speaker: String(st.speaker || "").trim(), drop_word_ids: ordered(st.drop)});
+      const sendOverlap = (listened, ov) => {
+        const body = {kind: "overlap", overlap: ov};
+        if (listened) body.listened = listened;
+        if (needsListen && heardHere.has(listenKey)) body.played = true;
+        send(it, body, state);
+      };
+      applyBtn.onclick = () => sendOverlap(needsListen ? "words" : null, currentOverlap());
       const oneBtn = document.createElement("button"); oneBtn.className = "btn"; oneBtn.type = "button";
       oneBtn.textContent = "Один говорящий";
-      oneBtn.onclick = () => send(it, {kind: "overlap", overlap: {word_ids: [],
-        speaker: String(st.speaker || (candidates[0] || "")).trim(), drop_word_ids: []}}, state);
+      oneBtn.onclick = () => sendOverlap(needsListen ? "words" : null, {word_ids: [],
+        speaker: String(st.speaker || (candidates[0] || "")).trim(), drop_word_ids: []});
       const acts = document.createElement("div"); acts.className = "row";
       acts.append(applyBtn, oneBtn);
       box.append(hint, wordsBox, spkRow, acts);
+      if (needsListen) {
+        // F2: подтверждение прослушивания рядом с разметкой — отдельной кнопкой «как есть» карточку не закрыть
+        const listenRow = document.createElement("div"); listenRow.className = "row";
+        ["words", "silence"].forEach(mode => {
+          const opt = it.options.find(o => o.decision && o.decision.listened === mode);
+          if (!opt) return;
+          const b = document.createElement("button"); b.className = "btn"; b.type = "button";
+          b.textContent = opt.label; b.dataset.listen = mode;
+          if (!heardNow) { b.disabled = true; b.title = LISTEN_FIRST; }
+          b.onclick = () => sendOverlap(mode, currentOverlap());
+          listenRow.append(b);
+        });
+        if (listenRow.children.length) box.append(listenRow);
+      }
       c.append(box);
       refreshOv();
     }

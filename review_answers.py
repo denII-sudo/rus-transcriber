@@ -698,6 +698,9 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
                 rep["rejected"].append({"id": aid, "why": "неверный формат решения «Наложение»"})
                 continue
             ans.update(kind="overlap", overlap=ov)
+            if a.get("listened") in ("words", "silence", "interjections"):
+                # карточка наложения на месте сбоя прохода: разметка едет с подтверждением прослушивания
+                ans["listened"] = a["listened"]
         elif a.get("kind") in ("human", "skip", "recommended", "free", "repeat", "revert"):
             ans["kind"] = a["kind"]
             if a["kind"] == "recommended":
@@ -801,16 +804,18 @@ def _desc(a, it):
     if k in ("option", "recommended") and a.get("option") is not None:
         return f"{a['option'] + 1}: {it['options'][a['option']]['label']}"
     if k == "overlap":
-        return _overlap_desc(a.get("overlap") or {})
+        text = _overlap_desc(a.get("overlap") or {})
+        return text + (f", прослушано: {a['listened']}" if a.get("listened") else "")
     return {"human": "оставить человеку", "skip": "пропущено", "revert": "ответ отменён",
             "free": f"свой ответ: {a.get('text')}"}.get(k, k)
 
 
 def _sig(a):
     if a.get("kind") == "overlap":
-        # заголовок подписи прежнего вида [kind, option, text]; разметка — четвёртым: без неё две
-        # разные разметки одного говорящего выглядели бы одним применённым ответом
-        return ["overlap", None, _overlap_desc(a.get("overlap") or {}), a.get("overlap") or {}]
+        # заголовок подписи прежнего вида [kind, option, text]; разметка с прослушиванием — четвёртым:
+        # без неё две разные разметки одного говорящего выглядели бы одним применённым ответом
+        return ["overlap", None, _desc(a, {}),
+                {"overlap": a.get("overlap") or {}, "listened": a.get("listened")}]
     return [a.get("kind"), a.get("option"), (a.get("text") or "").strip() if a.get("kind") == "free" else None]
 
 
@@ -882,6 +887,28 @@ def decisions(json_path):
         rep["source_conflict"] = "пакет относится к другой стенограмме"
         rep["source_conflict_ids"] = [aid for aid in by_id if store["answers"].get(aid)]
         return out, rep
+
+    def listened_blocked(aid, it, listened):
+        """Гарды кнопки прослушивания (общие для listened-варианта и разметки с прослушиванием):
+        отпечаток интервала/версия стенограммы и фактическое прослушивание места (раздел 10)."""
+        if not listened:
+            return False
+        if "listen_fp" in it:
+            gap = T.gap_interval(places.get(aid) or {})
+            if not gap or T.listening_fingerprint(T.words_in_interval(data, *gap)) != it["listen_fp"]:
+                rep.setdefault("source_conflict", LISTEN_STALE)
+                rep["source_conflict_ids"].append(aid)
+                rep.setdefault("source_conflict_why", {})[aid] = LISTEN_STALE
+                return True
+        elif card_source_revision(it, man) != data.get("source_revision"):
+            rep.setdefault("source_conflict", "стенограмма изменилась после создания карточек; пересоберите пакет")
+            rep["source_conflict_ids"].append(aid)
+            return True
+        if not place_heard(store, man, it):
+            rep.setdefault("not_heard", []).append(aid)
+            return True
+        return False
+
     for aid, it in by_id.items():
         a = store["answers"].get(aid)
         if not answer_is_current(a, it):       # ответ прежней редакции карточки к новому вопросу не применяется
@@ -933,21 +960,7 @@ def decisions(json_path):
             continue
         if k in ("option", "recommended"):
             d = dict(it["options"][a["option"]]["decision"] or {})
-            if d.get("listened") and "listen_fp" in it:
-                # кнопка паузы (6б): годна, пока слова её интервала те же, что при сборке пакета
-                gap = T.gap_interval(places.get(aid) or {})
-                if not gap or T.listening_fingerprint(T.words_in_interval(data, *gap)) != it["listen_fp"]:
-                    rep.setdefault("source_conflict", LISTEN_STALE)
-                    rep["source_conflict_ids"].append(aid)
-                    rep.setdefault("source_conflict_why", {})[aid] = LISTEN_STALE
-                    continue
-            elif d.get("listened") and card_source_revision(it, man) != data.get("source_revision"):
-                rep.setdefault("source_conflict", "стенограмма изменилась после создания карточек; пересоберите пакет")
-                rep["source_conflict_ids"].append(aid)
-                continue
-            if d.get("listened") and not place_heard(store, man, it):
-                # раздел 10: «Я прослушал» принимается, только если весь отрезок места хотя бы раз проигран
-                rep.setdefault("not_heard", []).append(aid)
+            if listened_blocked(aid, it, d.get("listened")):
                 continue
             if "word_ids" in it and not T.is_gap_place(it):     # у пропуска старый пакет нёс ID соседа
                 d["word_ids"] = it["word_ids"]
@@ -982,12 +995,18 @@ def decisions(json_path):
                 d["if_open"] = True
             rep["human"].append(aid)
         elif k == "overlap":
-            # разметка карточки «Наложение» едет в apply_review как есть (проверки окна — там, PR-2)
+            # разметка карточки «Наложение» едет в apply_review как есть (проверки окна — там, PR-2);
+            # прослушивание при нём — теми же гардами, что кнопка прослушивания выше
             ov = _overlap_payload(a.get("overlap"))
             if ov is None:
                 rep["skipped"].append(aid)
                 continue
+            listened = a.get("listened") if a.get("listened") in ("words", "silence", "interjections") else None
+            if listened_blocked(aid, it, listened):
+                continue
             d = {"overlap": ov, "note": f"{src}: {_overlap_desc(ov)}"}
+            if listened:
+                d["listened"] = listened
             if a.get("human_note"):
                 d["human_note"] = a["human_note"]
             if aid in conflicted:
@@ -1616,7 +1635,7 @@ def _cmp_sig(answer, applied=None):
         return ("free", " ".join(_norm(answer.get("text"))))
     if kind == "overlap":
         ov = answer.get("overlap") or {}
-        return ("overlap", ov.get("speaker"),
+        return ("overlap", answer.get("listened"), ov.get("speaker"),
                 tuple(sorted(ov.get("word_ids") or [])), tuple(sorted(ov.get("drop_word_ids") or [])))
     return (kind,)
 
