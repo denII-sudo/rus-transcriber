@@ -2566,6 +2566,8 @@ def apply_review(json_path, md_path, decisions, by="claude"):
             # «Наложение» (§3.3): ветка после общих гардов выше (confirm_applied, status human,
             # место человека, asr_problem/listened) — защиты не обходятся, а повторяются для
             # слов разметки. Все проверки — до любой мутации: отказ не оставляет частичной правки.
+            # Отметки сверяются с сохранённым окном зоны этого места (F1): без зоны у места
+            # карточки разметки не существует, чужие слова в диапазон не принимаются.
             def ov_refuse(why, rid=it["id"]):
                 report.setdefault("conflicts", []).append({"id": rid, "why": why})
 
@@ -2579,6 +2581,11 @@ def apply_review(json_path, md_path, decisions, by="claude"):
                     or not all(isinstance(x, str) and x for x in ov_ids + drop_ids) \
                     or len(ov_ids) != len(set(ov_ids)) or len(drop_ids) != len(set(drop_ids)):
                 ov_refuse("неверный диапазон наложения")
+                continue
+            zone = it.get("overlap_zone") if isinstance(it.get("overlap_zone"), dict) else {}
+            zs, ze = zone.get("start"), zone.get("end")
+            if not (_finite_number(zs) and _finite_number(ze) and zs <= ze):
+                ov_refuse("у места нет сохранённой зоны наложения")
                 continue
             if not ov_ids:
                 if drop_ids:
@@ -2620,6 +2627,26 @@ def apply_review(json_path, md_path, decisions, by="claude"):
             si = where[ov_ids[0]][0]
             if any(where[x][0] != si for x in drop_ids):
                 ov_refuse("дубль не в той же реплике")
+                continue
+            # Окно зоны места (F1): слова сегмента места, пересекающие сохранённый интервал
+            # зоны, плюс по одному соседу с каждой стороны внутри сегмента — хвост вставки
+            # после конца зоны и дубль перед вставкой остаются разрешимыми, чужая реплика нет.
+            found_place = place_words(data, it)
+            place_ids = found_place[0] if found_place else []
+            place_segs = {where[x][0] for x in place_ids if x in where}
+            if len(place_segs) != 1:
+                ov_refuse("место не найдено в текущей стенограмме")
+                continue
+            pws = data["segments"][place_segs.pop()].get("words") or []
+            hit = [k for k, w in enumerate(pws)
+                   if _finite_number(w.get("s")) and _finite_number(w.get("e")) and w["s"] < ze and w["e"] > zs]
+            if not hit:
+                ov_refuse("в сохранённой зоне нет слов реплики места")
+                continue
+            allowed = {pws[k].get("word_id") for k in range(max(0, hit[0] - 1), min(len(pws), hit[-1] + 2))}
+            outside = [x for x in ov_ids + drop_ids if x not in allowed]
+            if outside:
+                ov_refuse("слова вне окна зоны места: " + ", ".join(outside))
                 continue
             seg = data["segments"][si]
             if new_spk == seg["speaker"]:

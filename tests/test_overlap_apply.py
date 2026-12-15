@@ -4,7 +4,8 @@
 перед ней дубль «водки.»; следом реплика Веры. Решение режет реплику прогонами разметки на
 Анна/Борис/Анна, дубль удаляется второй правкой журнала; «один говорящий» (пустой диапазон)
 ничего не меняет. Отказы: диапазон через две реплики, протухший word_id, место человека
-агентом, слово человека агентом, пересечение диапазонов в одной пачке и в preflight (А7).
+агентом, слово человека агентом, пересечение диапазонов в одной пачке и в preflight (А7), слова вне окна
+сохранённой зоны места и место без зоны (F1).
 Resolver-фикстура — по образцу test_conspect_audio (настоящая база, конспект на ревизии после разрезания).
 """
 import atexit
@@ -39,7 +40,7 @@ def _word(wid, text, start):
     return {"word_id": wid, "w": text, "s": round(start, 2), "e": round(start + 0.3, 2), "c": 0.9}
 
 
-def fixture(*, place_status="open", touched=None):
+def fixture(*, place_status="open", touched=None, with_zone=True):
     texts = ["первое", "предложение", "говорит", "водки.", "И",
              "русской", "водки,", "а", "потом", "конец"]
     words = [_word(f"w{i + 1}", text, i * 0.35) for i, text in enumerate(texts)]
@@ -57,10 +58,14 @@ def fixture(*, place_status="open", touched=None):
             "review": [
                 {"id": "r1", "status": place_status, "text": "водки. И русской водки,",
                  "t": 1.05, "t1": 1.05, "t2": 2.4, "speaker": "Анна", "reasons": ["overlap"],
-                 "word_ids": ["w4", "w5", "w6", "w7"]},
+                 "word_ids": ["w4", "w5", "w6", "w7"],
+                 # зона пересекает w4–w7; расширенное окно — w3–w8 (соседи внутри сегмента)
+                 **({"overlap_zone": {"start": 1.3, "end": 2.3, "tracks": [], "flat_indexes": [3, 4, 5, 6]}}
+                    if with_zone else {})},
                 {"id": "r2", "status": "open", "text": "потом конец",
                  "t": 2.8, "t1": 2.8, "t2": 3.45, "speaker": "Анна", "reasons": ["voice"],
-                 "word_ids": ["w9", "w10"]}],
+                 "word_ids": ["w9", "w10"],
+                 "overlap_zone": {"start": 2.0, "end": 2.6, "tracks": [], "flat_indexes": [5, 6, 7]}}],
             "edits": []}
 
 
@@ -157,7 +162,8 @@ class SplitAndDropTests(OverlapApplyCase):
         payload = {"version": 2, "template": "Раздел.", "name": "synthetic",
                    "recording_id": rid, "source_revision": revision,
                    "evidence": [{"text": "цитата через вставку",
-                                 "evidence": ["w3", "w5", "w6", "w7", "w8"]}]}
+                                 "evidence": ["w3", "w5", "w6", "w7", "w8"]},
+                                {"text": "цитата с дублем", "evidence": ["w4", "w5"]}]}
         conspect_id = str(uuid.uuid4())
         store.save_conspect(rid, conspect_id, "synthetic", revision, None, payload,
                             json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -168,6 +174,12 @@ class SplitAndDropTests(OverlapApplyCase):
         self.assertEqual(result["word_ids"], ["w3", "w5", "w6", "w7", "w8"])
         self.assertEqual([w["w"] for w in result["words"]],
                          ["говорит", "И", "русской", "водки,", "а"])
+        # цитата по удалённому дублю — честная неполнота resolver на той же ревизии
+        preview = conspect_audio.preview_places(store, conspect_id, 1)
+        by_index = {p["section_index"]: p for p in preview["places"] if p["kind"] == "section"}
+        self.assertEqual(by_index[0]["completeness"], "complete")
+        self.assertEqual(by_index[1]["completeness"], "incomplete")
+        self.assertEqual(by_index[1]["error"]["code"], "word_not_found")
 
     def test_one_speaker_empty_ranges_keep_everything(self):
         jp, md = self.record()
@@ -198,6 +210,35 @@ class RefusalTests(OverlapApplyCase):
         self.assertEqual(rep["applied"], 0, rep)
         self.assertIn("не в одной реплике", rep["conflicts"][0]["why"])
         self.assertEqual(self.place(transcript.load(jp), "r1")["status"], "open")
+        self.unchanged(jp, before)
+
+    def test_other_replica_range_refused_f1(self):
+        # F1: место r1 (окно w4–w7 у Анны) — диапазон из реплики Веры не принимается.
+        jp, md = self.record()
+        before = transcript.load(jp)
+        _data, rep = transcript.apply_review(
+            jp, md, [decision(word_ids=["w11", "w12"], drop_word_ids=[])], by="human")
+        self.assertEqual(rep["applied"], 0, rep)
+        self.assertIn("вне окна зоны", rep["conflicts"][0]["why"])
+        self.assertEqual(self.place(transcript.load(jp), "r1")["status"], "open")
+        self.unchanged(jp, before)
+
+    def test_word_outside_expanded_zone_window_refused(self):
+        jp, md = self.record()
+        before = transcript.load(jp)
+        _data, rep = transcript.apply_review(
+            jp, md, [decision(word_ids=["w1", "w5"], drop_word_ids=[])], by="human")
+        self.assertEqual(rep["applied"], 0, rep)
+        self.assertIn("вне окна зоны", rep["conflicts"][0]["why"])
+        self.assertIn("w1", rep["conflicts"][0]["why"])
+        self.unchanged(jp, before)
+
+    def test_place_without_saved_zone_refused(self):
+        jp, md = self.record(with_zone=False)
+        before = transcript.load(jp)
+        _data, rep = transcript.apply_review(jp, md, [decision()], by="human")
+        self.assertEqual(rep["applied"], 0, rep)
+        self.assertIn("нет сохранённой зоны", rep["conflicts"][0]["why"])
         self.unchanged(jp, before)
 
     def test_stale_word_ids_refused(self):
