@@ -279,7 +279,8 @@ def open_after_answer_cards(json_path, ids, due=None, report=None):
     могла за это время изменить ответ; заменяется, только если open_after_answer_due ещё верно.
     report (dict) получает answers_not_carried — ответы на прежнюю редакцию, которые не применены."""
     items = {it.get("id"): it for it in (manifest(json_path) or {}).get("items") or []}
-    cards = [{**{k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
+    cards = [{**{k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note",
+                                                 "overlap_card")
                  if items[aid].get(k) is not None}, "id": aid, "open_after_answer": True}
              for aid in ids if aid in items]
     if not cards:
@@ -461,6 +462,20 @@ def _card(T, data, it, q, context):
     if (q.get("answer_mode") == "speaker" or speaker_only) and not it.get("asr_problem"):
         # подтверждение говорящего: свободный ответ не становится текстом реплики (freeform.card_edits)
         manifest_item["answer_mode"] = "speaker"
+    # Карточка «Наложение» (PR-3): окно зоны от нейтральной сборки (core._overlap_card_question) —
+    # необязательное поле; его слова обязаны ещё жить в нынешних сегментах, иначе карточка обычная.
+    # Входит в отпечаток вопроса (CARD_FP_FIELDS): смена окна снимает прежний ответ.
+    overlap_card = q.get("overlap_card") if isinstance(q.get("overlap_card"), dict) else None
+    if overlap_card:
+        alive = {w.get("word_id") for s in data.get("segments") or [] for w in s.get("words") or []}
+        words = overlap_card.get("words") if isinstance(overlap_card.get("words"), list) else []
+        if words and all(isinstance(w, dict) and isinstance(w.get("word_id"), str) and w["word_id"] in alive
+                         and isinstance(w.get("w"), str) for w in words):
+            manifest_item["overlap_card"] = overlap_card
+            if not it.get("asr_problem"):
+                manifest_item["answer_mode"] = "overlap"
+        else:
+            overlap_card = None
     automation_diagnostic = _automation_diagnostic(data, it)
     if automation_diagnostic:
         manifest_item["diagnostic_id"] = automation_diagnostic["id"]
@@ -474,9 +489,20 @@ def _card(T, data, it, q, context):
         clip_words += T._interval_words(data, *listen)
     end = _clip_end(t2, clip_words)
     start, stop = _clip_range(data, t1, end, place_pads(it))
+    heard_t1 = t1
+    if manifest_item.get("overlap_card"):
+        # клип карточки «Наложение» — окно зоны: звук отрезка окна плюс обычный запас места
+        ov = [w for w in manifest_item["overlap_card"]["words"]
+              if isinstance(w.get("s"), (int, float)) and isinstance(w.get("e"), (int, float))]
+        if ov:
+            heard_t1 = min(t1, min(w["s"] for w in ov))
+            ov_end = max(end, max(w["e"] for w in ov))
+            if heard_t1 != t1 or ov_end != end:
+                end = ov_end
+                start, stop = _clip_range(data, heard_t1, end, place_pads(it))
     # окно своего ответа — собственный отрезок места, не общий клип с местами соседей (O369-N1)
     manifest_item["answer_span"] = [start, stop]
-    return manifest_item, (t1, t2, start, stop, end)
+    return manifest_item, (heard_t1, t2, start, stop, end)
 
 
 def place_pads(it):

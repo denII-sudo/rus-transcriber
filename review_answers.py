@@ -351,7 +351,7 @@ def _write_answers(json_path, state):
 # (другой audio_sha256) не засчитывается.
 # Поля карточки, по которым «тот же вопрос» (review_pack._same_question) и отпечаток места в строке ответа.
 CARD_FP_FIELDS = ("question", "options", "recommended", "answer_mode", "word_ids", "listen_fp", "t1", "t2",
-                  "speaker", "text")
+                  "speaker", "text", "overlap_card")
 
 
 def card_fp(item, skip=()):
@@ -689,6 +689,15 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
                 reject(a, it, why, rev, a["version"], payload={"kind": "keep", "ts": ans["ts"]})
                 continue
             ans["kind"] = "keep"
+        elif a.get("kind") == "overlap" or (a.get("kind") is None and a.get("option") is None
+                                            and isinstance(a.get("overlap"), dict)):
+            # «Наложение»: разметка страницы (или решение MCP/импорта без kind) — payload как есть;
+            # окно, реплику и живость слов проверит apply_review при «Применить» (PR-2, последний рубеж)
+            ov = _overlap_payload(a.get("overlap"))
+            if ov is None:
+                rep["rejected"].append({"id": aid, "why": "неверный формат решения «Наложение»"})
+                continue
+            ans.update(kind="overlap", overlap=ov)
         elif a.get("kind") in ("human", "skip", "recommended", "free", "repeat", "revert"):
             ans["kind"] = a["kind"]
             if a["kind"] == "recommended":
@@ -759,15 +768,49 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
     return out, rep
 
 
+def _overlap_payload(raw):
+    """Нормализация решения «Наложение» ответа: {word_ids, speaker, drop_word_ids} или None, если форма не та.
+    Смысл (окно зоны, одна реплика, живость слов) проверяет только apply_review — последний рубеж (PR-2);
+    здесь — только тип, чтобы в строку ответа не лёг мусор."""
+    if not isinstance(raw, dict):
+        return None
+    ids, drop, speaker = raw.get("word_ids"), raw.get("drop_word_ids"), raw.get("speaker")
+    if ids is None:
+        ids = []
+    if drop is None:
+        drop = []
+    if not isinstance(ids, list) or not isinstance(drop, list) \
+            or not all(isinstance(x, str) and x for x in ids + drop) \
+            or not (speaker is None or isinstance(speaker, str)):
+        return None
+    return {"word_ids": list(ids), "speaker": speaker.strip() if isinstance(speaker, str) else speaker,
+            "drop_word_ids": list(drop)}
+
+
+def _overlap_desc(ov):
+    if not ov or not ov.get("word_ids"):
+        return "наложение: один говорящий"
+    text = f"наложение: вставка — {ov.get('speaker') or 'говорящий не указан'} ({len(ov['word_ids'])} слов)"
+    if ov.get("drop_word_ids"):
+        text += f", дубль убрать ({len(ov['drop_word_ids'])})"
+    return text
+
+
 def _desc(a, it):
     k = a.get("kind")
     if k in ("option", "recommended") and a.get("option") is not None:
         return f"{a['option'] + 1}: {it['options'][a['option']]['label']}"
+    if k == "overlap":
+        return _overlap_desc(a.get("overlap") or {})
     return {"human": "оставить человеку", "skip": "пропущено", "revert": "ответ отменён",
             "free": f"свой ответ: {a.get('text')}"}.get(k, k)
 
 
 def _sig(a):
+    if a.get("kind") == "overlap":
+        # заголовок подписи прежнего вида [kind, option, text]; разметка — четвёртым: без неё две
+        # разные разметки одного говорящего выглядели бы одним применённым ответом
+        return ["overlap", None, _overlap_desc(a.get("overlap") or {}), a.get("overlap") or {}]
     return [a.get("kind"), a.get("option"), (a.get("text") or "").strip() if a.get("kind") == "free" else None]
 
 
@@ -938,6 +981,19 @@ def decisions(json_path):
             if it.get("answer_mode") != "speaker":
                 d["if_open"] = True
             rep["human"].append(aid)
+        elif k == "overlap":
+            # разметка карточки «Наложение» едет в apply_review как есть (проверки окна — там, PR-2)
+            ov = _overlap_payload(a.get("overlap"))
+            if ov is None:
+                rep["skipped"].append(aid)
+                continue
+            d = {"overlap": ov, "note": f"{src}: {_overlap_desc(ov)}"}
+            if a.get("human_note"):
+                d["human_note"] = a["human_note"]
+            if aid in conflicted:
+                d["human_after"] = True
+                rep["human_after"].append(aid)
+            rep["applied_from_answers"] += 1
         elif k == "free":
             # свободный ответ — правка услышанного в клипе: применяется по словам (apply_free, freeform.py)
             rep["free"].append({"id": aid, "text": a.get("text")})
@@ -1558,6 +1614,10 @@ def _cmp_sig(answer, applied=None):
         return ("option", answer.get("option"))
     if kind == "free":
         return ("free", " ".join(_norm(answer.get("text"))))
+    if kind == "overlap":
+        ov = answer.get("overlap") or {}
+        return ("overlap", ov.get("speaker"),
+                tuple(sorted(ov.get("word_ids") or [])), tuple(sorted(ov.get("drop_word_ids") or [])))
     return (kind,)
 
 
