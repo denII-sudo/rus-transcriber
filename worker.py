@@ -1085,10 +1085,13 @@ def _mark_merged_voice_words(segments, spans_by_name):
 
 
 def _annotation_tracks(annotation):
-    """Треки неисключающей разметки: [(начало, конец, метка)]; разметки нет — []."""
+    """Треки неисключающей разметки: [(начало, конец, метка)]; разметки нет или она не читается — []."""
     if annotation is None:
         return []
-    return [(seg.start, seg.end, label) for seg, _, label in annotation.itertracks(yield_label=True)]
+    try:
+        return [(seg.start, seg.end, label) for seg, _, label in annotation.itertracks(yield_label=True)]
+    except Exception:
+        return []
 
 
 def _overlap_zone_hint(words, overlaps, tracks, place_start, place_end):
