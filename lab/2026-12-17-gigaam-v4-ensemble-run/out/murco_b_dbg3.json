@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "model": "gigaam-v4-rnnt (ai-babai; encoder int8, advance fp32)",
+    "heads": {
+      "e2e": 0,
+      "raw": 1
+    },
+    "confidence_note": "прокси-уверенность = согласованность голов e2e/raw (joint спрятан в advance-графе); точные вероятности — в модуле A (log_probs)"
+  },
+  "e2e": {
+    "text": "",
+    "words": []
+  },
+  "raw": {
+    "text": "",
+    "words": []
+  }
+}

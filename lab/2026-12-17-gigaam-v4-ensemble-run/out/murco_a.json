@@ -1,0 +1,371 @@
+{
+  "text": "И вот этой детерминированности почти не остаётся. Поэтому мы видим удивительные вещи: человек может быть поклонником, ну, я не знаю, одновременно, скажем, японской кухни и американского джаза. И культура становится русской водки, русской водки, безусловно. Культура становится огромным рынком, причём рынком не в материальном смысле этого слова, а в формировании идентичности человека.",
+  "words": [
+    {
+      "word": "И",
+      "start": 0.76,
+      "end": 0.8,
+      "confidence": 0.7708,
+      "low_conf": true
+    },
+    {
+      "word": "вот",
+      "start": 1.32,
+      "end": 1.44,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "этой",
+      "start": 1.64,
+      "end": 1.84,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "детерминированности",
+      "start": 2.48,
+      "end": 3.6,
+      "confidence": 0.9992,
+      "low_conf": false
+    },
+    {
+      "word": "почти",
+      "start": 4.08,
+      "end": 4.28,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "не",
+      "start": 4.48,
+      "end": 4.56,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "остаётся.",
+      "start": 4.6,
+      "end": 5.12,
+      "confidence": 0.9367,
+      "low_conf": false
+    },
+    {
+      "word": "Поэтому",
+      "start": 5.28,
+      "end": 5.6,
+      "confidence": 0.9211,
+      "low_conf": false
+    },
+    {
+      "word": "мы",
+      "start": 5.8,
+      "end": 5.88,
+      "confidence": 0.9945,
+      "low_conf": false
+    },
+    {
+      "word": "видим",
+      "start": 6.04,
+      "end": 6.24,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "удивительные",
+      "start": 6.4,
+      "end": 6.96,
+      "confidence": 0.9958,
+      "low_conf": false
+    },
+    {
+      "word": "вещи:",
+      "start": 7.04,
+      "end": 7.32,
+      "confidence": 0.8777,
+      "low_conf": true
+    },
+    {
+      "word": "человек",
+      "start": 7.56,
+      "end": 7.84,
+      "confidence": 0.9438,
+      "low_conf": false
+    },
+    {
+      "word": "может",
+      "start": 7.92,
+      "end": 8.12,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "быть",
+      "start": 8.36,
+      "end": 8.52,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "поклонником,",
+      "start": 8.6,
+      "end": 9.32,
+      "confidence": 0.9981,
+      "low_conf": false
+    },
+    {
+      "word": "ну,",
+      "start": 9.48,
+      "end": 9.6,
+      "confidence": 0.974,
+      "low_conf": false
+    },
+    {
+      "word": "я",
+      "start": 9.72,
+      "end": 9.76,
+      "confidence": 0.9889,
+      "low_conf": false
+    },
+    {
+      "word": "не",
+      "start": 9.84,
+      "end": 9.92,
+      "confidence": 0.9996,
+      "low_conf": false
+    },
+    {
+      "word": "знаю,",
+      "start": 9.96,
+      "end": 10.2,
+      "confidence": 0.998,
+      "low_conf": false
+    },
+    {
+      "word": "одновременно,",
+      "start": 10.36,
+      "end": 11.08,
+      "confidence": 0.9858,
+      "low_conf": false
+    },
+    {
+      "word": "скажем,",
+      "start": 11.2,
+      "end": 11.52,
+      "confidence": 0.9926,
+      "low_conf": false
+    },
+    {
+      "word": "японской",
+      "start": 11.92,
+      "end": 12.32,
+      "confidence": 0.9975,
+      "low_conf": false
+    },
+    {
+      "word": "кухни",
+      "start": 12.4,
+      "end": 12.64,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "и",
+      "start": 12.8,
+      "end": 12.84,
+      "confidence": 0.9975,
+      "low_conf": false
+    },
+    {
+      "word": "американского",
+      "start": 13.0,
+      "end": 13.6,
+      "confidence": 0.9366,
+      "low_conf": false
+    },
+    {
+      "word": "джаза.",
+      "start": 13.68,
+      "end": 14.16,
+      "confidence": 0.9338,
+      "low_conf": false
+    },
+    {
+      "word": "И",
+      "start": 14.32,
+      "end": 14.36,
+      "confidence": 0.6785,
+      "low_conf": true
+    },
+    {
+      "word": "культура",
+      "start": 14.52,
+      "end": 14.92,
+      "confidence": 0.9322,
+      "low_conf": false
+    },
+    {
+      "word": "становится",
+      "start": 15.12,
+      "end": 15.6,
+      "confidence": 0.9934,
+      "low_conf": false
+    },
+    {
+      "word": "русской",
+      "start": 16.64,
+      "end": 17.0,
+      "confidence": 0.9008,
+      "low_conf": false
+    },
+    {
+      "word": "водки,",
+      "start": 17.12,
+      "end": 17.52,
+      "confidence": 0.7377,
+      "low_conf": true
+    },
+    {
+      "word": "русской",
+      "start": 18.04,
+      "end": 18.36,
+      "confidence": 0.9582,
+      "low_conf": false
+    },
+    {
+      "word": "водки,",
+      "start": 18.4,
+      "end": 18.72,
+      "confidence": 0.9916,
+      "low_conf": false
+    },
+    {
+      "word": "безусловно.",
+      "start": 18.8,
+      "end": 19.28,
+      "confidence": 0.9896,
+      "low_conf": false
+    },
+    {
+      "word": "Культура",
+      "start": 19.52,
+      "end": 19.84,
+      "confidence": 0.9934,
+      "low_conf": false
+    },
+    {
+      "word": "становится",
+      "start": 19.92,
+      "end": 20.36,
+      "confidence": 0.9963,
+      "low_conf": false
+    },
+    {
+      "word": "огромным",
+      "start": 20.4,
+      "end": 20.76,
+      "confidence": 0.9992,
+      "low_conf": false
+    },
+    {
+      "word": "рынком,",
+      "start": 20.84,
+      "end": 21.16,
+      "confidence": 0.9984,
+      "low_conf": false
+    },
+    {
+      "word": "причём",
+      "start": 21.28,
+      "end": 21.56,
+      "confidence": 0.992,
+      "low_conf": false
+    },
+    {
+      "word": "рынком",
+      "start": 21.68,
+      "end": 21.92,
+      "confidence": 0.9997,
+      "low_conf": false
+    },
+    {
+      "word": "не",
+      "start": 22.16,
+      "end": 22.24,
+      "confidence": 0.9997,
+      "low_conf": false
+    },
+    {
+      "word": "в",
+      "start": 22.36,
+      "end": 22.4,
+      "confidence": 0.9995,
+      "low_conf": false
+    },
+    {
+      "word": "материальном",
+      "start": 22.44,
+      "end": 23.0,
+      "confidence": 0.9986,
+      "low_conf": false
+    },
+    {
+      "word": "смысле",
+      "start": 23.04,
+      "end": 23.32,
+      "confidence": 0.9883,
+      "low_conf": false
+    },
+    {
+      "word": "этого",
+      "start": 23.4,
+      "end": 23.6,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "слова,",
+      "start": 23.64,
+      "end": 23.96,
+      "confidence": 0.9912,
+      "low_conf": false
+    },
+    {
+      "word": "а",
+      "start": 24.12,
+      "end": 24.16,
+      "confidence": 0.9969,
+      "low_conf": false
+    },
+    {
+      "word": "в",
+      "start": 24.72,
+      "end": 24.76,
+      "confidence": 0.7947,
+      "low_conf": true
+    },
+    {
+      "word": "формировании",
+      "start": 24.88,
+      "end": 25.48,
+      "confidence": 0.9907,
+      "low_conf": false
+    },
+    {
+      "word": "идентичности",
+      "start": 25.64,
+      "end": 26.28,
+      "confidence": 0.9918,
+      "low_conf": false
+    },
+    {
+      "word": "человека.",
+      "start": 26.4,
+      "end": 26.92,
+      "confidence": 0.9895,
+      "low_conf": false
+    }
+  ],
+  "frames": 673,
+  "audio_sec": 26.935
+}

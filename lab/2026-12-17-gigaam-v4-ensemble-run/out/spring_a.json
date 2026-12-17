@@ -1,0 +1,1092 @@
+{
+  "text": "Привет, Маша! Привет, Дима! Как дела? Да, погодка сегодня невероятная! А ты тоже любишь весну? О, да, весна — моё любимое время года. Всё вокруг расцветает и становится таким ярким! Согласен. Я тоже обожаю весну. Особенно нравится, когда деревья начинают цвести, и воздух становится таким свежим! Да. И ещё эти первые тёплые деньки после зимы. можно наконец-то снять тёплую одежду и выйти на прогулку без куртки. Точно! А ещё весной появляются первые цветы. У нас в парке уже расцвели подснежники. Правда? Как здорово! Надо будет как-нибудь сходить посмотреть. Кстати, ты любишь гулять в парке? Да, обожаю. Особенно весной, когда там так красиво и много зелени. А ты? Я тоже люблю. Особенно нравится сидеть на лавочке с книжкой или просто наслаждаться природой. Отличный способ провести время. Может, как-нибудь вместе погуляем? Звучит замечательно! Давай договоримся на выходные! Отличная идея! Суббота подойдёт? Да, давай в субботу. Жду с нетерпением. Я тоже. Тогда до встречи, Маша. До встречи, Дима.",
+  "words": [
+    {
+      "word": "Привет,",
+      "start": 0.6,
+      "end": 1.0,
+      "confidence": 0.9987,
+      "low_conf": false
+    },
+    {
+      "word": "Маша!",
+      "start": 1.16,
+      "end": 1.6,
+      "confidence": 0.9193,
+      "low_conf": false
+    },
+    {
+      "word": "Привет,",
+      "start": 2.0,
+      "end": 2.4,
+      "confidence": 0.9849,
+      "low_conf": false
+    },
+    {
+      "word": "Дима!",
+      "start": 2.52,
+      "end": 2.88,
+      "confidence": 0.8862,
+      "low_conf": true
+    },
+    {
+      "word": "Как",
+      "start": 3.16,
+      "end": 3.28,
+      "confidence": 0.9883,
+      "low_conf": false
+    },
+    {
+      "word": "дела?",
+      "start": 3.4,
+      "end": 3.8,
+      "confidence": 0.9997,
+      "low_conf": false
+    },
+    {
+      "word": "Да,",
+      "start": 4.12,
+      "end": 4.36,
+      "confidence": 0.8597,
+      "low_conf": true
+    },
+    {
+      "word": "погодка",
+      "start": 4.64,
+      "end": 5.08,
+      "confidence": 0.9973,
+      "low_conf": false
+    },
+    {
+      "word": "сегодня",
+      "start": 5.28,
+      "end": 5.6,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "невероятная!",
+      "start": 6.32,
+      "end": 7.24,
+      "confidence": 0.9487,
+      "low_conf": false
+    },
+    {
+      "word": "А",
+      "start": 7.88,
+      "end": 7.92,
+      "confidence": 0.9899,
+      "low_conf": false
+    },
+    {
+      "word": "ты",
+      "start": 8.04,
+      "end": 8.12,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "тоже",
+      "start": 8.24,
+      "end": 8.4,
+      "confidence": 0.9996,
+      "low_conf": false
+    },
+    {
+      "word": "любишь",
+      "start": 8.52,
+      "end": 8.8,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "весну?",
+      "start": 8.92,
+      "end": 9.32,
+      "confidence": 0.9822,
+      "low_conf": false
+    },
+    {
+      "word": "О,",
+      "start": 9.6,
+      "end": 9.8,
+      "confidence": 0.8815,
+      "low_conf": true
+    },
+    {
+      "word": "да,",
+      "start": 10.0,
+      "end": 10.36,
+      "confidence": 0.8076,
+      "low_conf": true
+    },
+    {
+      "word": "весна",
+      "start": 10.64,
+      "end": 10.88,
+      "confidence": 0.9219,
+      "low_conf": false
+    },
+    {
+      "word": "—",
+      "start": 11.04,
+      "end": 11.08,
+      "confidence": 0.9678,
+      "low_conf": false
+    },
+    {
+      "word": "моё",
+      "start": 11.16,
+      "end": 11.32,
+      "confidence": 0.9991,
+      "low_conf": false
+    },
+    {
+      "word": "любимое",
+      "start": 11.36,
+      "end": 11.68,
+      "confidence": 0.9975,
+      "low_conf": false
+    },
+    {
+      "word": "время",
+      "start": 11.8,
+      "end": 12.0,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "года.",
+      "start": 12.12,
+      "end": 12.48,
+      "confidence": 0.9395,
+      "low_conf": false
+    },
+    {
+      "word": "Всё",
+      "start": 12.72,
+      "end": 12.84,
+      "confidence": 0.9679,
+      "low_conf": false
+    },
+    {
+      "word": "вокруг",
+      "start": 12.92,
+      "end": 13.2,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "расцветает",
+      "start": 13.32,
+      "end": 13.8,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "и",
+      "start": 13.96,
+      "end": 14.0,
+      "confidence": 0.9962,
+      "low_conf": false
+    },
+    {
+      "word": "становится",
+      "start": 14.08,
+      "end": 14.52,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "таким",
+      "start": 14.6,
+      "end": 14.8,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "ярким!",
+      "start": 14.92,
+      "end": 15.44,
+      "confidence": 0.8919,
+      "low_conf": true
+    },
+    {
+      "word": "Согласен.",
+      "start": 15.8,
+      "end": 16.4,
+      "confidence": 0.8703,
+      "low_conf": true
+    },
+    {
+      "word": "Я",
+      "start": 16.84,
+      "end": 16.88,
+      "confidence": 0.6738,
+      "low_conf": true
+    },
+    {
+      "word": "тоже",
+      "start": 17.04,
+      "end": 17.2,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "обожаю",
+      "start": 17.36,
+      "end": 17.68,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "весну.",
+      "start": 17.88,
+      "end": 18.36,
+      "confidence": 0.9831,
+      "low_conf": false
+    },
+    {
+      "word": "Особенно",
+      "start": 18.72,
+      "end": 19.12,
+      "confidence": 0.9879,
+      "low_conf": false
+    },
+    {
+      "word": "нравится,",
+      "start": 19.32,
+      "end": 19.76,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "когда",
+      "start": 19.88,
+      "end": 20.12,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "деревья",
+      "start": 20.24,
+      "end": 20.56,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "начинают",
+      "start": 20.68,
+      "end": 21.04,
+      "confidence": 0.9974,
+      "low_conf": false
+    },
+    {
+      "word": "цвести,",
+      "start": 21.16,
+      "end": 21.8,
+      "confidence": 0.9839,
+      "low_conf": false
+    },
+    {
+      "word": "и",
+      "start": 22.08,
+      "end": 22.12,
+      "confidence": 0.9953,
+      "low_conf": false
+    },
+    {
+      "word": "воздух",
+      "start": 22.28,
+      "end": 22.56,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "становится",
+      "start": 22.72,
+      "end": 23.16,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "таким",
+      "start": 23.28,
+      "end": 23.52,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "свежим!",
+      "start": 23.72,
+      "end": 24.4,
+      "confidence": 0.9303,
+      "low_conf": false
+    },
+    {
+      "word": "Да.",
+      "start": 24.76,
+      "end": 25.16,
+      "confidence": 0.836,
+      "low_conf": true
+    },
+    {
+      "word": "И",
+      "start": 25.52,
+      "end": 25.56,
+      "confidence": 0.6689,
+      "low_conf": true
+    },
+    {
+      "word": "ещё",
+      "start": 25.68,
+      "end": 25.8,
+      "confidence": 0.9894,
+      "low_conf": false
+    },
+    {
+      "word": "эти",
+      "start": 26.04,
+      "end": 26.2,
+      "confidence": 0.9983,
+      "low_conf": false
+    },
+    {
+      "word": "первые",
+      "start": 26.36,
+      "end": 26.6,
+      "confidence": 0.9997,
+      "low_conf": false
+    },
+    {
+      "word": "тёплые",
+      "start": 26.72,
+      "end": 27.0,
+      "confidence": 0.9988,
+      "low_conf": false
+    },
+    {
+      "word": "деньки",
+      "start": 27.04,
+      "end": 27.36,
+      "confidence": 0.9823,
+      "low_conf": false
+    },
+    {
+      "word": "после",
+      "start": 27.56,
+      "end": 27.76,
+      "confidence": 0.9994,
+      "low_conf": false
+    },
+    {
+      "word": "зимы.",
+      "start": 27.84,
+      "end": 28.2,
+      "confidence": 0.8802,
+      "low_conf": true
+    },
+    {
+      "word": "можно",
+      "start": 28.44,
+      "end": 28.64,
+      "confidence": 0.8922,
+      "low_conf": true
+    },
+    {
+      "word": "наконец-то",
+      "start": 28.76,
+      "end": 29.24,
+      "confidence": 0.9589,
+      "low_conf": false
+    },
+    {
+      "word": "снять",
+      "start": 29.4,
+      "end": 29.64,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "тёплую",
+      "start": 29.76,
+      "end": 30.04,
+      "confidence": 0.9553,
+      "low_conf": false
+    },
+    {
+      "word": "одежду",
+      "start": 30.08,
+      "end": 30.36,
+      "confidence": 0.9626,
+      "low_conf": false
+    },
+    {
+      "word": "и",
+      "start": 30.48,
+      "end": 30.52,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "выйти",
+      "start": 30.6,
+      "end": 30.84,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "на",
+      "start": 30.92,
+      "end": 31.0,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "прогулку",
+      "start": 31.04,
+      "end": 31.4,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "без",
+      "start": 31.52,
+      "end": 31.64,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "куртки.",
+      "start": 31.76,
+      "end": 32.2,
+      "confidence": 0.9539,
+      "low_conf": false
+    },
+    {
+      "word": "Точно!",
+      "start": 32.44,
+      "end": 32.92,
+      "confidence": 0.8974,
+      "low_conf": true
+    },
+    {
+      "word": "А",
+      "start": 33.48,
+      "end": 33.52,
+      "confidence": 0.9964,
+      "low_conf": false
+    },
+    {
+      "word": "ещё",
+      "start": 33.6,
+      "end": 33.76,
+      "confidence": 0.872,
+      "low_conf": true
+    },
+    {
+      "word": "весной",
+      "start": 34.0,
+      "end": 34.28,
+      "confidence": 0.9996,
+      "low_conf": false
+    },
+    {
+      "word": "появляются",
+      "start": 34.48,
+      "end": 34.96,
+      "confidence": 0.9986,
+      "low_conf": false
+    },
+    {
+      "word": "первые",
+      "start": 35.12,
+      "end": 35.4,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "цветы.",
+      "start": 35.52,
+      "end": 36.0,
+      "confidence": 0.9636,
+      "low_conf": false
+    },
+    {
+      "word": "У",
+      "start": 36.44,
+      "end": 36.48,
+      "confidence": 0.9894,
+      "low_conf": false
+    },
+    {
+      "word": "нас",
+      "start": 36.52,
+      "end": 36.68,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "в",
+      "start": 36.84,
+      "end": 36.88,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "парке",
+      "start": 36.96,
+      "end": 37.2,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "уже",
+      "start": 37.36,
+      "end": 37.48,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "расцвели",
+      "start": 37.64,
+      "end": 38.08,
+      "confidence": 0.9997,
+      "low_conf": false
+    },
+    {
+      "word": "подснежники.",
+      "start": 38.2,
+      "end": 38.96,
+      "confidence": 0.9279,
+      "low_conf": false
+    },
+    {
+      "word": "Правда?",
+      "start": 39.2,
+      "end": 39.72,
+      "confidence": 0.984,
+      "low_conf": false
+    },
+    {
+      "word": "Как",
+      "start": 40.08,
+      "end": 40.2,
+      "confidence": 0.9748,
+      "low_conf": false
+    },
+    {
+      "word": "здорово!",
+      "start": 40.4,
+      "end": 41.0,
+      "confidence": 0.9992,
+      "low_conf": false
+    },
+    {
+      "word": "Надо",
+      "start": 41.64,
+      "end": 41.8,
+      "confidence": 0.9936,
+      "low_conf": false
+    },
+    {
+      "word": "будет",
+      "start": 41.92,
+      "end": 42.12,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "как-нибудь",
+      "start": 42.32,
+      "end": 42.72,
+      "confidence": 0.9523,
+      "low_conf": false
+    },
+    {
+      "word": "сходить",
+      "start": 42.88,
+      "end": 43.2,
+      "confidence": 0.9996,
+      "low_conf": false
+    },
+    {
+      "word": "посмотреть.",
+      "start": 43.32,
+      "end": 43.88,
+      "confidence": 0.9959,
+      "low_conf": false
+    },
+    {
+      "word": "Кстати,",
+      "start": 44.08,
+      "end": 44.44,
+      "confidence": 0.9952,
+      "low_conf": false
+    },
+    {
+      "word": "ты",
+      "start": 44.6,
+      "end": 44.68,
+      "confidence": 0.9995,
+      "low_conf": false
+    },
+    {
+      "word": "любишь",
+      "start": 44.76,
+      "end": 45.04,
+      "confidence": 0.9856,
+      "low_conf": false
+    },
+    {
+      "word": "гулять",
+      "start": 45.12,
+      "end": 45.4,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "в",
+      "start": 45.48,
+      "end": 45.52,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "парке?",
+      "start": 45.6,
+      "end": 46.0,
+      "confidence": 0.9997,
+      "low_conf": false
+    },
+    {
+      "word": "Да,",
+      "start": 46.28,
+      "end": 46.64,
+      "confidence": 0.8758,
+      "low_conf": true
+    },
+    {
+      "word": "обожаю.",
+      "start": 47.2,
+      "end": 47.84,
+      "confidence": 0.887,
+      "low_conf": true
+    },
+    {
+      "word": "Особенно",
+      "start": 48.32,
+      "end": 48.76,
+      "confidence": 0.9501,
+      "low_conf": false
+    },
+    {
+      "word": "весной,",
+      "start": 49.0,
+      "end": 49.52,
+      "confidence": 0.999,
+      "low_conf": false
+    },
+    {
+      "word": "когда",
+      "start": 49.92,
+      "end": 50.12,
+      "confidence": 0.9992,
+      "low_conf": false
+    },
+    {
+      "word": "там",
+      "start": 50.32,
+      "end": 50.44,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "так",
+      "start": 50.72,
+      "end": 50.84,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "красиво",
+      "start": 51.0,
+      "end": 51.36,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "и",
+      "start": 51.6,
+      "end": 51.64,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "много",
+      "start": 51.72,
+      "end": 51.96,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "зелени.",
+      "start": 52.08,
+      "end": 52.6,
+      "confidence": 0.9314,
+      "low_conf": false
+    },
+    {
+      "word": "А",
+      "start": 52.96,
+      "end": 53.0,
+      "confidence": 0.998,
+      "low_conf": false
+    },
+    {
+      "word": "ты?",
+      "start": 53.12,
+      "end": 53.44,
+      "confidence": 0.9802,
+      "low_conf": false
+    },
+    {
+      "word": "Я",
+      "start": 53.8,
+      "end": 53.84,
+      "confidence": 0.9801,
+      "low_conf": false
+    },
+    {
+      "word": "тоже",
+      "start": 54.04,
+      "end": 54.2,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "люблю.",
+      "start": 54.36,
+      "end": 54.8,
+      "confidence": 0.9723,
+      "low_conf": false
+    },
+    {
+      "word": "Особенно",
+      "start": 55.12,
+      "end": 55.52,
+      "confidence": 0.9979,
+      "low_conf": false
+    },
+    {
+      "word": "нравится",
+      "start": 55.68,
+      "end": 56.08,
+      "confidence": 0.9994,
+      "low_conf": false
+    },
+    {
+      "word": "сидеть",
+      "start": 56.24,
+      "end": 56.48,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "на",
+      "start": 56.56,
+      "end": 56.64,
+      "confidence": 1.0,
+      "low_conf": false
+    },
+    {
+      "word": "лавочке",
+      "start": 56.72,
+      "end": 57.08,
+      "confidence": 0.9993,
+      "low_conf": false
+    },
+    {
+      "word": "с",
+      "start": 57.16,
+      "end": 57.2,
+      "confidence": 0.9996,
+      "low_conf": false
+    },
+    {
+      "word": "книжкой",
+      "start": 57.32,
+      "end": 57.72,
+      "confidence": 0.9906,
+      "low_conf": false
+    },
+    {
+      "word": "или",
+      "start": 58.08,
+      "end": 58.2,
+      "confidence": 0.9962,
+      "low_conf": false
+    },
+    {
+      "word": "просто",
+      "start": 58.28,
+      "end": 58.56,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "наслаждаться",
+      "start": 58.68,
+      "end": 59.24,
+      "confidence": 0.9991,
+      "low_conf": false
+    },
+    {
+      "word": "природой.",
+      "start": 59.32,
+      "end": 59.92,
+      "confidence": 0.9482,
+      "low_conf": false
+    },
+    {
+      "word": "Отличный",
+      "start": 60.36,
+      "end": 60.76,
+      "confidence": 0.9973,
+      "low_conf": false
+    },
+    {
+      "word": "способ",
+      "start": 60.88,
+      "end": 61.16,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "провести",
+      "start": 61.36,
+      "end": 61.72,
+      "confidence": 0.968,
+      "low_conf": false
+    },
+    {
+      "word": "время.",
+      "start": 61.84,
+      "end": 62.32,
+      "confidence": 0.9124,
+      "low_conf": false
+    },
+    {
+      "word": "Может,",
+      "start": 62.76,
+      "end": 63.08,
+      "confidence": 0.9925,
+      "low_conf": false
+    },
+    {
+      "word": "как-нибудь",
+      "start": 63.32,
+      "end": 63.76,
+      "confidence": 0.9929,
+      "low_conf": false
+    },
+    {
+      "word": "вместе",
+      "start": 64.24,
+      "end": 64.52,
+      "confidence": 0.9676,
+      "low_conf": false
+    },
+    {
+      "word": "погуляем?",
+      "start": 64.68,
+      "end": 65.24,
+      "confidence": 0.9853,
+      "low_conf": false
+    },
+    {
+      "word": "Звучит",
+      "start": 65.6,
+      "end": 65.92,
+      "confidence": 0.9976,
+      "low_conf": false
+    },
+    {
+      "word": "замечательно!",
+      "start": 66.08,
+      "end": 66.84,
+      "confidence": 0.9682,
+      "low_conf": false
+    },
+    {
+      "word": "Давай",
+      "start": 67.32,
+      "end": 67.56,
+      "confidence": 0.9677,
+      "low_conf": false
+    },
+    {
+      "word": "договоримся",
+      "start": 67.72,
+      "end": 68.24,
+      "confidence": 0.9886,
+      "low_conf": false
+    },
+    {
+      "word": "на",
+      "start": 68.44,
+      "end": 68.52,
+      "confidence": 0.9999,
+      "low_conf": false
+    },
+    {
+      "word": "выходные!",
+      "start": 68.6,
+      "end": 69.08,
+      "confidence": 0.9339,
+      "low_conf": false
+    },
+    {
+      "word": "Отличная",
+      "start": 69.44,
+      "end": 69.84,
+      "confidence": 0.9349,
+      "low_conf": false
+    },
+    {
+      "word": "идея!",
+      "start": 69.92,
+      "end": 70.36,
+      "confidence": 0.9875,
+      "low_conf": false
+    },
+    {
+      "word": "Суббота",
+      "start": 70.8,
+      "end": 71.2,
+      "confidence": 0.9195,
+      "low_conf": false
+    },
+    {
+      "word": "подойдёт?",
+      "start": 71.48,
+      "end": 71.96,
+      "confidence": 0.9943,
+      "low_conf": false
+    },
+    {
+      "word": "Да,",
+      "start": 72.12,
+      "end": 72.28,
+      "confidence": 0.9972,
+      "low_conf": false
+    },
+    {
+      "word": "давай",
+      "start": 72.4,
+      "end": 72.6,
+      "confidence": 0.9998,
+      "low_conf": false
+    },
+    {
+      "word": "в",
+      "start": 72.76,
+      "end": 72.8,
+      "confidence": 0.9969,
+      "low_conf": false
+    },
+    {
+      "word": "субботу.",
+      "start": 72.88,
+      "end": 73.4,
+      "confidence": 0.9526,
+      "low_conf": false
+    },
+    {
+      "word": "Жду",
+      "start": 73.92,
+      "end": 74.04,
+      "confidence": 0.9754,
+      "low_conf": false
+    },
+    {
+      "word": "с",
+      "start": 74.24,
+      "end": 74.28,
+      "confidence": 0.9994,
+      "low_conf": false
+    },
+    {
+      "word": "нетерпением.",
+      "start": 74.36,
+      "end": 75.08,
+      "confidence": 0.9367,
+      "low_conf": false
+    },
+    {
+      "word": "Я",
+      "start": 75.36,
+      "end": 75.4,
+      "confidence": 0.949,
+      "low_conf": false
+    },
+    {
+      "word": "тоже.",
+      "start": 75.52,
+      "end": 75.96,
+      "confidence": 0.962,
+      "low_conf": false
+    },
+    {
+      "word": "Тогда",
+      "start": 76.56,
+      "end": 76.8,
+      "confidence": 0.9912,
+      "low_conf": false
+    },
+    {
+      "word": "до",
+      "start": 77.04,
+      "end": 77.12,
+      "confidence": 0.9981,
+      "low_conf": false
+    },
+    {
+      "word": "встречи,",
+      "start": 77.2,
+      "end": 77.8,
+      "confidence": 0.8965,
+      "low_conf": true
+    },
+    {
+      "word": "Маша.",
+      "start": 78.24,
+      "end": 78.64,
+      "confidence": 0.8552,
+      "low_conf": true
+    },
+    {
+      "word": "До",
+      "start": 78.92,
+      "end": 79.0,
+      "confidence": 0.9233,
+      "low_conf": false
+    },
+    {
+      "word": "встречи,",
+      "start": 79.08,
+      "end": 79.56,
+      "confidence": 0.9969,
+      "low_conf": false
+    },
+    {
+      "word": "Дима.",
+      "start": 79.76,
+      "end": 80.2,
+      "confidence": 0.8869,
+      "low_conf": true
+    }
+  ],
+  "frames": 2005,
+  "audio_sec": 80.18
+}
