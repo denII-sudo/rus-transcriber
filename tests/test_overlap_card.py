@@ -139,6 +139,14 @@ class GenerationTests(CardCase):
         self.assertEqual(ov["preselected_word_ids"], ["w4", "w6", "w7"])
         self.assertEqual(ov["duplicate_word_id"], "w5")
 
+    def test_saved_duplicate_before_zone_is_checked_first(self):
+        """F4 приёмки №396: сохранённый дубль перед зоной не отбрасывается проверкой пересечения зоны."""
+        data = fixture(flat_indexes=(5, 6), duplicate=4)     # w5 «водки.» перед зоной, повтор у w7
+        data["review"][0]["overlap_zone"].update({"start": 1.75, "end": 2.3})
+        q = core._overlap_card_question(data, data["review"][0], transcript)
+        self.assertIsNotNone(q)
+        self.assertEqual(q["overlap_card"]["duplicate_word_id"], "w5")
+
     def test_overlap_card_in_card_fingerprint(self):
         """Смена содержимого окна — другой вопрос: прежний ответ не переносится (_same_question)."""
         jp, _md = self.record()

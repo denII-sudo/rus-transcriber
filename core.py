@@ -1452,26 +1452,25 @@ def _overlap_card_question(data, place, transcript):
     seg_of = {w["word_id"]: sj for sj, sg in enumerate(data.get("segments") or [])
               for w in sg.get("words") or [] if w.get("word_id")}
 
-    def mapped(index):
-        """flat[index] -> word_id, только если слово подтвердилось: сегмент места, окно, пересечение зоны."""
+    def mapped(index, require_zone=True):
+        """flat[index] -> word_id, только если слово подтвердилось: сегмент места, окно и (require_zone)
+        пересечение зоны. Для дубля зона не обязательна: он бывает на границе перед ней."""
         if type(index) is not int or not 0 <= index < len(flat):
             return None
         entry = flat[index]
         wid = entry["word_id"]
-        if not wid or entry["seg"] != si or wid not in window_ids or not hits_zone(entry["word"]):
+        if not wid or entry["seg"] != si or wid not in window_ids:
+            return None
+        if require_zone and not hits_zone(entry["word"]):
             return None
         return wid
 
-    preselected = []
-    for index in zone.get("flat_indexes") or []:
-        wid = mapped(index)
-        if wid and wid not in preselected:
-            preselected.append(wid)
-    # Предвыбор по определению — пересечение с зоной: подтверждённые индексы его не сужают и не расширяют.
+    # Предвыбор по определению — пересечение с зоной: сохранённые индексы его не сужают и не расширяют.
     preselected = [wid for wid in window_ids if wid in {ws[k]["word_id"] for k in hit}]
     import words as W
     norms = [W.norm_word(w.get("w", "")) for w in window_src]
-    duplicate = mapped(zone.get("duplicate_flat_index"))
+    # Сначала сохранённый дубль (он мог быть перед зоной), потом поиск по окну.
+    duplicate = mapped(zone.get("duplicate_flat_index"), require_zone=False)
     if duplicate is not None:
         at = window_ids.index(duplicate)
         if not (norms[at] and norms[at] in norms[at + 1:]):
