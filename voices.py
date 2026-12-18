@@ -1103,14 +1103,3 @@ def reassign(turns, embs, pvecs, name_of, label_of, fixes, debug=None, new_label
                 t = {**t, "label": lbl, "fix": f"голос реплики: {own or t['label']}→{best}"}
         out.append(t)
     return out
-
-
-def merge_adjacent(turns, gap=0.3):
-    out = []
-    for t in sorted(turns, key=lambda x: x["s"]):
-        if out and out[-1]["label"] == t["label"] and t["s"] - out[-1]["e"] < gap and not t.get("fix") \
-                and not out[-1].get("fix"):
-            out[-1] = {**out[-1], "e": max(out[-1]["e"], t["e"])}
-        else:
-            out.append(dict(t))
-    return out

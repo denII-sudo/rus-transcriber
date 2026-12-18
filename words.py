@@ -23,7 +23,6 @@ import bisect
 import difflib
 import re
 import sys
-import time
 
 import numpy as np
 
@@ -902,14 +901,6 @@ def assign_voices(audio, words, refs, embedder, prior=None, info=None, progress=
 
 
 # ---------- 5. реплики ----------
-def _is_backchannel(ws, prev=None):
-    """Короткое «угу / да / ага» поверх чужой речи — поддержка (вставка без своего имени в потоке).
-    Но ответ на вопрос («…правда? — Да») несёт свой смысл: это отдельная реплика со своим именем."""
-    if prev is not None and str(prev.get("w", "")).rstrip().endswith("?"):
-        return False
-    return len(ws) <= 2 and all(norm_word(w["w"]) in BACKCHANNEL for w in ws)
-
-
 def build_replies(words, with_log=False):
     result = grouping.reply_groups(words, REPLY_GAP, BACKCHANNEL, with_log=with_log)
     updated, replies = result[:2]

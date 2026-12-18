@@ -9,7 +9,6 @@
 """
 from contextlib import contextmanager, nullcontext
 import hashlib
-import io
 import json
 import os
 import re

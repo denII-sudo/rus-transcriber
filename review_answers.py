@@ -1103,7 +1103,6 @@ def _apply_free_locked(json_path, md_path, free, dry_run=False):
             missing_reasons[aid] = reason
     vocab_words = []
     try:
-        import vocab as V
         vp = (data.get("quality") or {}).get("vocab")
         vd = json.loads(Path(vp).read_text(encoding="utf-8-sig")) if vp and Path(vp).exists() else {}
         vocab_words = list(vd.get("terms") or []) + [p.get("name") for p in vd.get("participants") or [] if p.get("name")]

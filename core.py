@@ -8,9 +8,6 @@ rt.py (командная строка) — только вызывают эти
 Опасные действия (выгрузка, загрузка, удаление, очистка, перенос) здесь только исполняются; решение человека
 получает слой управления (confirm.py для MCP, ввод в терминале для rt.py).
 """
-import bisect
-import collections
-import difflib
 import json
 import hashlib
 import os
