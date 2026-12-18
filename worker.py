@@ -1027,16 +1027,10 @@ def _segments_from_replies(replies, refs, label_name, label_of, taken=()):
     """Реплики -> сегменты расшифровки. Голосам без метки (из профиля) даются метки «Спикер N» — только
     свободные: не занятые ни опознанным кластером, ни неопознанным (taken — все метки разметки), ни словами
     реплик; иначе имя участника без кластера оказалось бы на метке чужого кластера."""
-    used = (set(label_name) | set(label_of.values()) | set(taken) | {r["spk"] for r in replies}
-            | {str(x) for x in refs if str(x).startswith("Спикер")})
-    for nm in refs:
-        if nm not in label_of and not str(nm).startswith("Спикер"):
-            k = 1
-            while f"Спикер {k}" in used:
-                k += 1
-            label_of[nm] = f"Спикер {k}"
-            label_name[f"Спикер {k}"] = nm
-            used.add(f"Спикер {k}")
+    import grouping
+    names, labels = grouping.segment_labels(replies, refs, label_name, label_of, taken)
+    label_name.update(names)
+    label_of.update(labels)
     segments = []
     for r in replies:
         ws = r["words"]
@@ -2055,6 +2049,8 @@ def main():
                 cents = voices.centroids(work, embs)
                 pvecs = voices.voice_vectors(prof, exclude_audio=src)
                 mapping = voices.match(cents, pvecs, allowed or None)
+                mapping = grouping.separate_overlapping_matches(
+                    mapping, [(s, e, order[spk]) for s, e, spk in raw])
                 new_refs, new_label_of = voices.references(cents, work, mapping)
                 merged_voice_spans = {}
                 if pipeline == "words":

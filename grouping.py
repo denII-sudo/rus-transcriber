@@ -18,11 +18,45 @@ def match_scores(scores, minimum, margin):
     return out
 
 
+def separate_overlapping_matches(mapping, spans):
+    """Не объединять одноимённые кластеры, которые звучали одновременно.
+
+    При противоречии обе метки остаются неопознанными: сходство не позволяет
+    безопасно выбрать, кто из двух говорящих действительно владелец профиля.
+    """
+    conflicts = set()
+    intervals = sorted((start, end, label) for start, end, label in spans if label in mapping)
+    for i, (start, end, label) in enumerate(intervals):
+        for other_start, other_end, other in intervals[i + 1:]:
+            if other_start >= end:
+                break
+            if label != other and other_end > start and mapping[label][0] == mapping[other][0]:
+                conflicts.update((label, other))
+    return {label: value for label, value in mapping.items() if label not in conflicts}
+
+
 def cluster_order(raw):
     order = {}
     for _, _, speaker in sorted(raw):
         order.setdefault(speaker, f"Спикер {len(order) + 1}")
     return order
+
+
+def segment_labels(replies, references, label_name, label_of, taken=()):
+    """Вернуть новые словари меток, не меняя входные данные."""
+    names, labels = dict(label_name), dict(label_of)
+    used = (set(names) | set(labels.values()) | set(taken) | {r["spk"] for r in replies}
+            | {str(x) for x in references if str(x).startswith("Спикер")})
+    for name in references:
+        if name not in labels and not str(name).startswith("Спикер"):
+            k = 1
+            while f"Спикер {k}" in used:
+                k += 1
+            label = f"Спикер {k}"
+            labels[name] = label
+            names[label] = name
+            used.add(label)
+    return names, labels
 
 
 class LabelAt:

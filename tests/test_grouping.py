@@ -5,6 +5,14 @@ import grouping
 
 
 class MatchScoresTests(unittest.TestCase):
+    def test_simultaneous_clusters_with_same_profile_are_unknown(self):
+        matches = {"a": ("Anna", .9), "b": ("Anna", .8), "c": ("Boris", .9)}
+        spans = [(0, 2, "a"), (1, 3, "b"), (1, 2, "c")]
+        self.assertEqual(grouping.separate_overlapping_matches(matches, spans), {"c": ("Boris", .9)})
+        self.assertEqual(len(matches), 3)
+        self.assertEqual(grouping.separate_overlapping_matches(matches, [(0, 1, "a"), (1, 2, "b")]), matches)
+        self.assertEqual(grouping.separate_overlapping_matches(matches, [(0, 2, "a"), (1, 2, "c")]), matches)
+
     def test_threshold_margin_unknown_and_repeated_person(self):
         scores = {
             "first": {"A": 0.8, "B": 0.6},
@@ -23,6 +31,17 @@ class MatchScoresTests(unittest.TestCase):
 
 
 class ExistingDecisionsTests(unittest.TestCase):
+    def test_segment_labels_reserve_all_existing_labels_without_mutation(self):
+        names = {"Спикер 1": "a"}
+        labels = {"a": "Спикер 1"}
+        refs = {"a": None, "b": None, "c": None, "Спикер 5": None}
+        new_names, new_labels = grouping.segment_labels(
+            [{"spk": "Спикер 3"}], refs, names, labels, {"Спикер 2"})
+        self.assertEqual(new_labels, {"a": "Спикер 1", "b": "Спикер 4", "c": "Спикер 6"})
+        self.assertEqual(new_names, {"Спикер 1": "a", "Спикер 4": "b", "Спикер 6": "c"})
+        self.assertEqual(names, {"Спикер 1": "a"})
+        self.assertEqual(labels, {"a": "Спикер 1"})
+
     def test_order_and_prior(self):
         self.assertEqual(grouping.cluster_order([(2, 3, "b"), (0, 1, "a"), (0.5, 1, "a")]),
                          {"a": "Спикер 1", "b": "Спикер 2"})
