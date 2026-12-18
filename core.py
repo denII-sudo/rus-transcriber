@@ -1392,11 +1392,13 @@ def _overlap_card_question(data, place, transcript):
 
     Окно — слова сегмента места, пересекающие зону, и по одному соседу с каждой стороны внутри
     сегмента: то самое расширенное окно, которое сервер проверяет при применении (PR-2). Предвыбор —
-    пересечение с зоной. Сохранённые flat_indexes относились к плоскому списку сборки до сохранения:
+    слова, пересекающие любую зону из сохранённых worker интервалов zones (при нескольких зонах без
+    слов из промежутка); у старой записи без zones — по охватывающему интервалу start..end.
+    Сохранённые flat_indexes относились к плоскому списку сборки до сохранения:
     после _ensure_ids слова сегментов лежат с word_id, а поддакивание из inserts в сегменты не попадает,
-    поэтому сопоставление делается явно: плоский список восстанавливается из сегментов с вставками
-    по времени, индекс принимается только если слово реально в сегменте места, в окне и пересекается
-    с зоной; отсутствующие (вставки) в окно не попадают и генерацию не ломают. Дубль-кандидат —
+    поэтому сопоставление дубля делается явно: плоский список восстанавливается из сегментов с вставками
+    по времени, индекс принимается только если слово реально в сегменте места и в окне; отсутствующие
+    (вставки) в окно не попадают и генерацию не ломают. Дубль-кандидат —
     тот же приём для duplicate_flat_index, с повторной проверкой повтора в окне; если индекс не
     подтвердился, кандидат ищется заново по окну, как в worker._overlap_zone_hint.
     Говорящий вставки: сегментный, чей сегмент пересекает окно и не равен основному; если таких нет —
@@ -1408,6 +1410,14 @@ def _overlap_card_question(data, place, transcript):
     if not (transcript._finite_number(zs) and transcript._finite_number(ze) and zs <= ze):
         return None
     zs, ze = float(zs), float(ze)
+    # Все зоны наложения места (worker пишет их в zones): предвыбор и окно — по объединению зон,
+    # а не по охватывающему интервалу, иначе слова из промежутка между зонами попадают в подсказку.
+    zones = [(float(s), float(e)) for s, e in (zone.get("zones") or [])
+             if isinstance(s, (int, float)) and isinstance(e, (int, float))
+             and not isinstance(s, bool) and not isinstance(e, bool)
+             and transcript._finite_number(s) and transcript._finite_number(e) and s <= e]
+    zones = zones or [(zs, ze)]
+    zs, ze = min(s for s, _ in zones), max(e for _, e in zones)
     found = transcript.place_words(data, place)
     if not found or found[1] or not found[0]:
         return None
@@ -1425,7 +1435,7 @@ def _overlap_card_question(data, place, transcript):
 
     def hits_zone(w):
         return (transcript._finite_number(w.get("s")) and transcript._finite_number(w.get("e"))
-                and w["s"] < ze and w["e"] > zs)
+                and any(w["s"] < e and w["e"] > s for s, e in zones))
 
     hit = [k for k, w in enumerate(ws) if hits_zone(w)]
     if not hit:
@@ -1465,7 +1475,9 @@ def _overlap_card_question(data, place, transcript):
             return None
         return wid
 
-    # Предвыбор по определению — пересечение с зоной: сохранённые индексы его не сужают и не расширяют.
+    # Предвыбор по определению — пересечение с зоной (любой из нескольких), а не с охватывающим
+    # интервалом: worker сохраняет сами интервалы зон в поле zones, промежуток между ними в предвыбор
+    # не попадает. Старая запись без zones — прежнее поведение по одному интервалу.
     preselected = [wid for wid in window_ids if wid in {ws[k]["word_id"] for k in hit}]
     import words as W
     norms = [W.norm_word(w.get("w", "")) for w in window_src]

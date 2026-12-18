@@ -79,6 +79,7 @@ class OverlapZoneHintTests(unittest.TestCase):
         tracks = [(0.0, 1.0, "A"), (2.0, 3.0, "B"), (4.0, 5.0, "C")]
         hint = worker._overlap_zone_hint(ws, [(0.2, 0.8), (2.2, 2.8)], tracks, 0.0, 3.0)
         self.assertEqual((hint["start"], hint["end"]), (0.2, 2.8))
+        self.assertEqual(hint["zones"], [[0.2, 0.8], [2.2, 2.8]])
         self.assertEqual(hint["flat_indexes"], [0, 2])
         self.assertEqual([t["label"] for t in hint["tracks"]], ["A", "B"])
 
