@@ -1958,9 +1958,8 @@ def main():
         label_name, label_of, refs, emb, t_voice = {}, {}, {}, None, 0.0
         voice_ctx = {}
         pipeline = cfg.get("pipeline", "words")
-        if pipeline == "words" and pipe is not None:
-            # Silero-only не создаёт pyannote pipeline: без голосов слова наследуют единственную VAD-метку.
-            # В остальных запусках words эмбеддер нужен для опорных голосов и назначения слов.
+        if pipeline == "words" and diar_info.get("vad_path") != "silero":
+            # Только подтверждённый Silero-only путь обходится без эмбеддера; pipe=None сам по себе этого не означает.
             import voices
             emb = voices.Embedder(pipe)
         if not a.no_voices and cfg.get("voices", True):

@@ -1,6 +1,10 @@
 """Опциональные границы речи для одноголосого запуска worker."""
 import argparse
+import atexit
+import os
+import shutil
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -8,7 +12,11 @@ from unittest import mock
 
 import numpy as np
 
+if "paths" not in sys.modules:
+    os.environ["RUS_TRANSCRIBER_DATA"] = tempfile.mkdtemp(prefix="rt-single-vad-data-")
+    atexit.register(shutil.rmtree, os.environ["RUS_TRANSCRIBER_DATA"], ignore_errors=True)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import settings  # noqa: E402
 import worker  # noqa: E402
 
