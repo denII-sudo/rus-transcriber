@@ -1,11 +1,19 @@
+import atexit
 import contextlib
 import gzip
 import io
 import json
+import os
+import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+if "paths" not in sys.modules:
+    os.environ["RUS_TRANSCRIBER_DATA"] = tempfile.mkdtemp(prefix="rt-grouping-data-")
+    atexit.register(shutil.rmtree, os.environ["RUS_TRANSCRIBER_DATA"], ignore_errors=True)
 
 import settings
 import worker
