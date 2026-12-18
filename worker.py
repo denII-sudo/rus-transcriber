@@ -1653,9 +1653,6 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
                       cfg.get("grouping_capture", "full"),
                       Path(a.status).stem if getattr(a, "status", "") else None,
                       getattr(st, "data", {}).get("recording_id"), quality)
-    for segment in segments:
-        for word in segment["words"]:
-            word.pop("margin", None)
     _interaction_layer(audio, raw, full_ann, overlaps, cfg, quality, timing)
     _emotions(audio, segments, cfg, a, quality, timing)
 

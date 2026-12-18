@@ -321,12 +321,12 @@ class RunWordsLayerTests(unittest.TestCase):
             self.assertIn("grouping", data["quality"])
             self.assertNotIn("words", quality["grouping"])
 
-    def test_transcript_does_not_save_word_voice_scores(self):
+    def test_transcript_preserves_existing_margin(self):
         reply = {"spk": "L0", "words": [{"w": "тест", "s": .1, "e": .5, "margin": .02,
                                          "sims": {"L0": .9}}]}
         data, _ = self.run_words({"grouping_capture": "off"}, replies=[reply])
         word = data["segments"][0]["words"][0]
-        self.assertNotIn("margin", word)
+        self.assertEqual(word["margin"], .02)
         self.assertNotIn("sims", word)
 
     def run_words(self, cfg_extra=None, emotions=False, full_ann=None, replies=None):
