@@ -2667,6 +2667,19 @@ def apply_review(json_path, md_path, decisions, by="claude"):
             if outside:
                 ov_refuse("слова вне окна зоны места: " + ", ".join(outside))
                 continue
+            # Отметки расширяются до непрерывного диапазона внутри реплики: слова между
+            # отмеченными тоже вставка второго говорящего, а не тихо остаются в основной речи.
+            # Дубль в диапазон не входит: он удаляется отдельной правкой. Отметки через
+            # другую реплику отклонены выше («не в одной реплике»), промежуток в реплике
+            # расширяется только её же словами.
+            positions = sorted(where[x][1] for x in ov_ids)
+            if positions != list(range(positions[0], positions[-1] + 1)):
+                drop_set = set(drop_ids)
+                span = [w.get("word_id") for w in pws[positions[0]:positions[-1] + 1]]
+                added = [x for x in span if x and x not in set(ov_ids) and x not in drop_set]
+                if added:
+                    ov_ids = [x for x in span if x and x not in drop_set]
+                    report.setdefault("added_between_word_ids", []).extend(added)
             seg = data["segments"][si]
             if new_spk == seg["speaker"]:
                 ov_refuse("говорящий вставки совпадает с говорящим реплики")
