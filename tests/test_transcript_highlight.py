@@ -1,4 +1,5 @@
 """Прототип бегущей подсветки стенограммы: локальный api/transcript, страницы и привязки (синтетика)."""
+import atexit
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
+if "paths" not in sys.modules:   # изоляция до первого импорта программы (правило test_import_isolation_guard)
+    os.environ["RUS_TRANSCRIBER_DATA"] = tempfile.mkdtemp(prefix="rt-highlight-data-")
+    atexit.register(shutil.rmtree, os.environ["RUS_TRANSCRIBER_DATA"], ignore_errors=True)
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
