@@ -90,17 +90,23 @@ def consistent_matches(mapping, *, cluster_genders=None, cluster_sides=None):
     return {label: value for label, value in mapping.items() if label in kept}
 
 
-def unanchored_labels(words, label_at, anchored):
-    """Метки слов, у которых нет ни центра, ни имени: оставлять им чужое имя нельзя.
+def unanchored_labels(words, label_at, anchored, minimum, margin):
+    """Метки без центра, где отпечаток не даёт явной поддержки имени.
 
-    anchored — метки с центром (или уже опознанные). Слово такой метки получало бы
-    ближайшее имя участника, хотя своя опора у кластера не доказана.
+    anchored — метки с центром (или уже опознанные). Слово кластера без центра
+    получало бы имя участника по слабому сходству или при почти равных кандидатах.
+    Явная поддержка (лучшее сходство не ниже minimum и отрыв не меньше margin)
+    считается достаточной: прежняя подпись по отпечатку сохраняется (Т-1-Н1, №243).
     -> множество меток.
     """
     out = set()
     for word in words:
         label = label_at(word["s"])
-        if label is not None and label not in anchored and word.get("spk") != label:
+        if label is None or label in anchored or word.get("spk") == label:
+            continue
+        best = max((word.get("sims") or {}).values(), default=0.0)
+        gap = 1.0 if word.get("margin_unmeasured") else word.get("margin", 1.0)
+        if best < minimum or gap < margin:
             out.add(label)
     return out
 

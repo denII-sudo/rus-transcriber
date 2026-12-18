@@ -100,10 +100,18 @@ class MatchScoresTests(unittest.TestCase):
         self.assertEqual(grouping.turn_support([("z", 1.0, {"A": .5, "B": .5})]), {"z": {"B": 1.0}})
 
     def test_unanchored_cluster_keeps_its_label(self):
-        words = [{"s": 0, "spk": "Анна"}, {"s": 1, "spk": "Спикер 2"},
-                 {"s": 2, "spk": "Борис"}, {"s": 3, "spk": "Анна"}]
-        label_at = {0: "c1", 1: "c2", 2: "c3", 3: "c2"}.__getitem__
-        self.assertEqual(grouping.unanchored_labels(words, label_at, {"c1", "c2"}), {"c3"})
+        words = [{"s": 0, "spk": "Анна", "sims": {"Анна": .9}, "margin": .8},
+                 {"s": 1, "spk": "Анна", "sims": {"Анна": .3}, "margin": .2},
+                 {"s": 2, "spk": "Анна", "sims": {"Анна": .6, "Борис": .58}, "margin": .02},
+                 {"s": 3, "spk": "Спикер 2"}]
+        label_at = {0: "c1", 1: "c1", 2: "c1", 3: "c2"}.__getitem__
+        # c1: первое слово поддержано, второе ниже порога, у третьего нет отрыва
+        self.assertEqual(grouping.unanchored_labels(words, label_at, {"c2"}, .5, .08), {"c1"})
+        # явная поддержка сохраняет прежнюю подпись по отпечатку (Т-1-Н1, №243)
+        self.assertEqual(grouping.unanchored_labels(words[:1], label_at, set(), .5, .08), set())
+        # одна опора: отрыв не измерялся и не мешает
+        one = [{"s": 0, "spk": "Анна", "sims": {"Анна": .9}, "margin": 1.0, "margin_unmeasured": True}]
+        self.assertEqual(grouping.unanchored_labels(one, label_at, set(), .5, .08), set())
 
     def test_gender_evidence_can_take_back_a_name(self):
         words = [{"w": "я", "s": 0, "spk": "Анна"}, {"w": "сказал", "s": 1, "spk": "Анна"},

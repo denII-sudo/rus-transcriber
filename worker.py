@@ -1686,10 +1686,13 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
                            progress=prog(75, 85, "голос для каждого слова"))
     cluster_at = W.LabelAt([(s, e, order[spk]) for s, e, spk in raw])
     import grouping
-    # Кластер без центра и имени не получает чужое имя: его слова остаются под меткой разметки,
-    # имя подтверждает человек. Кластеры с центром (в том числе короткий гость) не меняются.
+    import voices
+    # Кластер без центра и имени не получает чужое имя, если отпечаток не даёт явной поддержки:
+    # его слова остаются под меткой разметки, имя подтверждает человек. Явная поддержка
+    # (сходство и отрыв как у сопоставления профилю) сохраняет прежнюю подпись по отпечатку (Т-1-Н1, №243).
     anchored = set(voice_ctx.get("cents") or ()) | set(mapping)
-    lost = grouping.unanchored_labels(words, lambda t: cluster_at(t + W.WORD_OFFSET), anchored)
+    lost = grouping.unanchored_labels(words, lambda t: cluster_at(t + W.WORD_OFFSET), anchored,
+                                      voices.MATCH_MIN, voices.MATCH_MARGIN)
     if lost:
         for w in words:
             label = cluster_at(w["s"] + W.WORD_OFFSET)
