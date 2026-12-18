@@ -371,7 +371,52 @@ def diarization_bounds(a, allowed, names):
     return max_spk, min_spk
 
 
-def diarize(audio, num_speakers, token, cfg, status, max_speakers=0, min_speakers=0):
+def single_speaker_vad_requested(cfg, args):
+    """VAD вместо разделения голосов включается только для точного одноголосого запуска без профилей."""
+    return (bool(cfg.get("single_speaker_vad", False))
+            and getattr(args, "speakers", 0) == 1
+            and bool(getattr(args, "no_voices", False)))
+
+
+def _pyannote_speech_spans(annotation):
+    """Объединяет найденные pyannote интервалы речи в разметку одного говорящего."""
+    spans = sorted((float(segment.start), float(segment.end))
+                   for segment, _, _ in annotation.itertracks(yield_label=True)
+                   if segment.end > segment.start)
+    merged = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end, "SPEAKER_00") for start, end in merged]
+
+
+def single_speaker_vad_boundaries(audio, annotation, torch):
+    """Возвращает интервалы одного говорящего и сведения о пути VAD.
+
+    Silero остаётся необязательным: `silero-vad` отсутствует в lock, а звук к этому этапу
+    уже приведён `load_audio` к 16 кГц моно. При сравнении путей наблюдать границы речи
+    по каждому каналу, ложную речь в паузах, время работы и тихие/шумные записи; при
+    расхождении сравнивать оба пути на одной записи и решать по числам.
+    """
+    try:
+        from silero_vad import get_speech_timestamps, load_silero_vad
+    except ImportError:
+        return _pyannote_speech_spans(annotation), {
+            "vad_path": "pyannote", "vad_fallback": "silero_vad_unavailable"}
+
+    try:
+        stamps = get_speech_timestamps(torch.from_numpy(audio), load_silero_vad(),
+                                       sampling_rate=SR, return_seconds=True)
+        return [(float(stamp["start"]), float(stamp["end"]), "SPEAKER_00") for stamp in stamps], {
+            "vad_path": "silero"}
+    except Exception as ex:
+        return _pyannote_speech_spans(annotation), {
+            "vad_path": "pyannote", "vad_fallback": f"{type(ex).__name__}: {ex}"[:300]}
+
+
+def diarize(audio, num_speakers, token, cfg, status, max_speakers=0, min_speakers=0, vad_only=False):
     import torch
     from pyannote.audio import Pipeline
 
@@ -416,6 +461,10 @@ def diarize(audio, num_speakers, token, cfg, status, max_speakers=0, min_speaker
     ann = (getattr(out, "exclusive_speaker_diarization", None)
            or getattr(out, "speaker_diarization", None) or out)
     full = getattr(out, "speaker_diarization", None)   # с наложениями — для меток «говорят одновременно»
+    if vad_only:
+        raw, vad_info = single_speaker_vad_boundaries(audio, full or ann, torch)
+        info.update(vad_info)
+        return raw, info, pipe, None
     return [(seg.start, seg.end, spk) for seg, _, spk in ann.itertracks(yield_label=True)], info, pipe, full
 
 
@@ -1886,8 +1935,10 @@ def main():
         st.set(stage="разделение по спикерам", progress=5, duration=hms(duration))
         # участники известны: не меньше их числа и запас на один посторонний голос; точное число — только --speakers
         max_spk, min_spk = diarization_bounds(a, allowed, names)
-        raw, diar_info, pipe, full_ann = diarize(audio, a.speakers, token, cfg, st, max_speakers=max_spk,
-                                                 min_speakers=min_spk)
+        diar_args = {"max_speakers": max_spk, "min_speakers": min_spk}
+        if single_speaker_vad_requested(cfg, a):
+            diar_args["vad_only"] = True
+        raw, diar_info, pipe, full_ann = diarize(audio, a.speakers, token, cfg, st, **diar_args)
         order = {}
         for _, _, spk in sorted(raw):
             order.setdefault(spk, f"Спикер {len(order) + 1}")
@@ -1898,6 +1949,10 @@ def main():
         quality = {"vocab": str(vocab_path) if vocab_path else None,
                    "vocab_resolution": resolution["report"], "speaker_fixes": [], "vocab_fixes": [],
                    "review": []}
+        if diar_info.get("vad_path"):
+            quality["diarization"] = {"vad_path": diar_info["vad_path"]}
+            if diar_info.get("vad_fallback"):
+                quality["diarization"]["vad_fallback"] = diar_info["vad_fallback"]
         label_name, label_of, refs, emb, t_voice = {}, {}, {}, None, 0.0
         voice_ctx = {}
         pipeline = cfg.get("pipeline", "words")

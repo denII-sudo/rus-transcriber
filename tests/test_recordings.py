@@ -1211,10 +1211,11 @@ class BackendSelectionTests(unittest.TestCase):
                                       return_value={"path": None, "vocab": {}, "group": None, "report": {}}), \
                     mock.patch.object(worker, "load_audio", return_value=[0] * worker.SR), \
                     mock.patch.object(worker, "diarize",
-                                      return_value=([(0.0, 1.0, "s1")], {}, None, None)), \
+                                      return_value=([(0.0, 1.0, "s1")], {}, None, None)) as diarize, \
                     mock.patch.object(voices, "Embedder", FakeEmbedder), \
                     mock.patch.object(worker, "run_words", return_value=db_record.with_place_uids(data)):
                 worker.main()
+            self.assertNotIn("vad_only", diarize.call_args.kwargs)
             result = json.loads(status.read_text(encoding="utf-8"))
             self.assertEqual(result["state"], "done")
             self.assertEqual(result["document_sync"], "synced")
