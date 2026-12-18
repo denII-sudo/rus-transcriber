@@ -69,6 +69,8 @@ audio{width:100%;height:36px}
 .ov-word[data-state="insert"]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
 .ov-word[data-state="drop"]{text-decoration:line-through;color:var(--muted);border-color:var(--warn)}
 .ov-spk select,.ov-spk input{font:inherit;padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--fg)}
+.ov-preview{font-size:.9em;color:var(--muted);margin:0}
+.ov-warn{font-size:.9em;color:var(--warn);margin:0}
 .card[data-applied="1"] .overlap-card{display:none}
 .opt:disabled{opacity:.55;cursor:not-allowed}
 .opt{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:flex-start;text-align:left;width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--fg);font:inherit;cursor:pointer}
@@ -970,6 +972,32 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     if ((ov.drop_word_ids || []).length) text += `, дубль убрать (${ov.drop_word_ids.length})`;
     return text;
   }
+  // Превью карточки «Наложение» до применения: как будет выглядеть реплика. Сервер расширяет
+  // отметки до непрерывного диапазона внутри реплики, поэтому и здесь показываем объединённую
+  // вставку от первого до последнего отмеченного слова, а слова промежутка называем отдельно.
+  function overlapPreview(ovCard, st) {
+    const words = (ovCard && ovCard.words) || [];
+    const insert = new Set(st.insert || []), drop = new Set(st.drop || []);
+    const insertSpeaker = String(st.speaker || "").trim();
+    const mainSpeaker = ovCard && ovCard.segment_speaker;
+    if (!words.length || words.some(w => !w.word_id)) return {text: "", warning: ""};
+    const marked = words.map((w, i) => insert.has(w.word_id) ? i : -1).filter(i => i >= 0);
+    if (marked.length && (!mainSpeaker || !insertSpeaker)) return {text: "будет вставка из отметок", warning: ""};
+    const lo = marked.length ? Math.min(...marked) : Infinity;
+    const hi = marked.length ? Math.max(...marked) : -Infinity;
+    const parts = [], added = [];
+    words.forEach((w, i) => {
+      if (drop.has(w.word_id)) return;
+      const isInsert = i >= lo && i <= hi;
+      if (isInsert && !insert.has(w.word_id)) added.push(w.w || w.word_id);
+      const speaker = isInsert ? insertSpeaker : mainSpeaker;
+      const last = parts[parts.length - 1];
+      if (last && last.speaker === speaker) last.words.push(w.w || "");
+      else parts.push({speaker, words: [w.w || ""]});
+    });
+    return {text: parts.map(p => `${p.speaker}: ${p.words.join(" ")}`).join(" / "),
+            warning: added.join(" ")};
+  }
   function overlapState(it, a) {
     const key = `${it.id}#${revOf(it)}#${man.version}`;
     let s = overlapMarks.get(key);
@@ -1539,6 +1567,9 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       const st = overlapState(it, a);
       const applyBtn = document.createElement("button"); applyBtn.className = "btn primary"; applyBtn.type = "button";
       applyBtn.textContent = "Применить разметку";
+      // превью результата: части реплики с говорящими; сервер не меняется, всё по данным карточки
+      const prevBox = document.createElement("p"); prevBox.className = "ov-preview";
+      const warnBox = document.createElement("p"); warnBox.className = "ov-warn";
       const refreshOv = () => {
         wordsBox.querySelectorAll(".ov-word").forEach(chip => {
           const wid = chip.dataset.wordId;
@@ -1548,6 +1579,11 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         });
         applyBtn.disabled = !st.insert.length || !String(st.speaker || "").trim() ||
           (needsListen && !heardNow);
+        const pv = overlapPreview(ovCard, st);
+        prevBox.textContent = pv.text ? `Как будет: ${pv.text}` : "";
+        prevBox.hidden = !pv.text;
+        warnBox.textContent = pv.warning ? `Слова между отметками включены во вставку: ${pv.warning}` : "";
+        warnBox.hidden = !pv.warning;
       };
       ovCard.words.forEach(w => {
         const chip = document.createElement("button"); chip.className = "ov-word"; chip.type = "button";
@@ -1603,7 +1639,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         speaker: String(st.speaker || (candidates[0] || "")).trim(), drop_word_ids: []});
       const acts = document.createElement("div"); acts.className = "row";
       acts.append(applyBtn, oneBtn);
-      box.append(hint, wordsBox, spkRow, acts);
+      box.append(hint, wordsBox, spkRow, prevBox, warnBox, acts);
       if (needsListen) {
         // F2: подтверждение прослушивания рядом с разметкой — отдельной кнопкой «как есть» карточку не закрыть
         const listenRow = document.createElement("div"); listenRow.className = "row";
