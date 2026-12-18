@@ -188,7 +188,7 @@ class _Status:
         pass
 
 
-def run_words(raw, label_name, pvecs, cents, allowed, border, extra_words=(), unmatched_labels=()):
+def run_words(raw, label_name, pvecs, cents, allowed, border, extra_words=()):
     """Настоящий worker.run_words: проходы моделей подменены словами по репликам raw. -> данные расшифровки."""
     order = {}
     for _, _, spk in sorted(raw):
@@ -199,8 +199,7 @@ def run_words(raw, label_name, pvecs, cents, allowed, border, extra_words=(), un
     dur = max(e for _, e, _ in raw) + 1.0
     audio = np.zeros(int(dur * W.SR), dtype=np.float32)
     mapping = {lbl: (nm, 0.9) for lbl, nm in label_name.items()}
-    voice_ctx = {"pvecs": pvecs, "cents": cents, "mapping": mapping, "confusions": {},
-                 "unmatched_labels": unmatched_labels}
+    voice_ctx = {"pvecs": pvecs, "cents": cents, "mapping": mapping, "confusions": {}}
     quality = {"vocab": None, "speaker_fixes": [], "vocab_fixes": [], "review": [], "asr_diagnostics": {}}
     fused = {"quality": {}, "evidence": {"whisper": [], "other": []}}
     with mock.patch.object(worker, "primary_pass", return_value=ws),             mock.patch.object(worker, "second_pass", return_value=None),             mock.patch.object(worker, "whisper_plan", return_value={"model": None}),             mock.patch.object(worker.W, "combine_hypotheses", return_value=fused),             mock.patch.object(worker, "_check_gender"),             mock.patch.object(worker, "_review_places", return_value=([], 0.5, [])),             mock.patch.object(worker, "_interaction_layer"), mock.patch.object(worker, "_emotions"):
@@ -226,13 +225,6 @@ class RunWordsTests(unittest.TestCase):
         self.raw = RAW_A + [(21.0, 22.2, "SPEAKER_01"), (22.6, 23.8, "SPEAKER_01")]   # B: опоры нет
         self.label_name = {S1: "Анна"}
         self.cents = {S1: VA}
-
-    def test_rejected_profile_cluster_remains_unknown_after_word_scoring(self):
-        data = run_words(self.raw, self.label_name, {"Анна": VA, "Борис": VB},
-                         {S1: VA, S2: VB}, ["Анна", "Борис"], 21.0, unmatched_labels={S2})
-        self.assertEqual(spoken_by(data, 21.0, 23.8), {(S2, S2)})
-        self.assertEqual(data["quality"]["voice_refs"]["without_reference"], [S2])
-        self.assertNotIn(S2, data.get("speaker_names", {}))
 
     def test_profile_name_gets_free_label(self):
         """Голос B — Борис (в профиле, своего опознанного кластера нет): его слова уходят Борису по отпечатку,

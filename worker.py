@@ -974,7 +974,7 @@ def _voice_references(audio, turns, emb, label_name, voice_ctx, allowed, speech=
     из этой записи: такой центр ближе и уводил бы слова участника под «Спикер N».
     speech — секунды речи по меткам (сумма отрезков разметки, без пауз); без него — длина реплик.
     Кластеры без опоры (короче или без центра) называет _without_reference: без профилей их слова остаются под
-    меткой разметки. При профилях отказанные при сопоставлении кластеры также сохраняют метку в run_words."""
+    меткой разметки; при профилях — по отпечатку к ближайшей опоре (run_words)."""
     import voices
     pvecs = voice_ctx.get("pvecs") or {}
     min_sec = REF_MIN_SEC_PROFILE if _has_profiles(voice_ctx, allowed) else REF_MIN_SEC
@@ -1603,8 +1603,6 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
 
     prior = W.LabelAt([(s, e, name_of_label(order[spk])) for s, e, spk in raw])
     unref = set() if _has_profiles(voice_ctx, allowed) else _without_reference(turns, label_name, refs)
-    # Не превращать отказ сопоставления профилю обратно в чужое имя на пословном проходе.
-    unref.update(voice_ctx.get("unmatched_labels", ()))
     if unref or not refs:
         # голос этих слов назначает программа по разметке речи, без сверки отпечатков (Т-1-Н5, Т-1-Н1)
         quality["voice_refs"] = {"refs": len(refs), "without_reference": sorted(unref), "assigned_by": "diarization"}
@@ -2080,8 +2078,6 @@ def main():
                         t["label"] = new_label_of[nm]
                 new_label_name = {lbl: nm for nm, lbl in new_label_of.items()}
                 new_ctx = dict(pvecs=pvecs, cents=cents, mapping=mapping,
-                                unmatched_labels=(set(cents) - set(mapping)) if _has_profiles(
-                                    {"pvecs": pvecs}, allowed) else set(),
                                 grouping_log=grouping_log,
                                merged_voice_spans=merged_voice_spans,
                                confusions=voices.confusions(prof, exclude_audio=src))

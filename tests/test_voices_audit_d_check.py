@@ -378,7 +378,6 @@ class MergeTests(unittest.TestCase):
             out = run_main(None)
         self.addCleanup(out.cleanup)
         ctx = out.captured["voice_ctx"]
-        self.assertIn("Спикер 2", ctx["unmatched_labels"])
         self.assertNotIn("Спикер 2", ctx["mapping"])
         self.assertEqual(ctx["mapping"]["Спикер 1"][0], "Анна")
         self.assertEqual(next(x for x in ctx["grouping_log"] if x["cluster"] == "Спикер 2")["decision"],
