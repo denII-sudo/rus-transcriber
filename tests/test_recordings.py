@@ -1179,12 +1179,6 @@ class BackendSelectionTests(unittest.TestCase):
         import voices
         import tmpfiles
 
-        class FakeEmbedder:
-            seconds = 0
-
-            def __init__(self, _pipe):
-                pass
-
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             db = root / "state.sqlite3"
@@ -1212,12 +1206,14 @@ class BackendSelectionTests(unittest.TestCase):
                     mock.patch.object(worker, "load_audio", return_value=[0] * worker.SR), \
                     mock.patch.object(worker, "diarize",
                                       return_value=([(0.0, 1.0, "s1")], {}, None, None)) as diarize, \
-                    mock.patch.object(voices, "Embedder", FakeEmbedder), \
+                    mock.patch.object(voices, "Embedder") as embedder, \
                     mock.patch.object(worker, "run_words", return_value=db_record.with_place_uids(data)):
                 worker.main()
+            embedder.assert_not_called()
             self.assertNotIn("vad_only", diarize.call_args.kwargs)
             result = json.loads(status.read_text(encoding="utf-8"))
             self.assertEqual(result["state"], "done")
+            self.assertEqual(result["timing"]["embeddings_sec"], 0.0)
             self.assertEqual(result["document_sync"], "synced")
             with mock.patch.object(settings.paths, "STATE_DB", db), \
                     mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
