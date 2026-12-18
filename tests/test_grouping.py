@@ -5,6 +5,25 @@ import grouping
 
 
 class MatchScoresTests(unittest.TestCase):
+    def test_guest_with_small_margin_and_confident_person(self):
+        scores = {"guest": {"A": .8, "B": .76}, "person": {"A": .9, "B": .6},
+                  "low": {"A": .49, "B": .1}}
+        matches = grouping.match_scores(scores, .5, .08)
+        self.assertEqual(matches, {"person": ("A", .9)})
+        log = grouping.profile_decision_log(scores, matches, matches, .5, .08)
+        self.assertEqual([entry["decision"] for entry in log],
+                         ["insufficient_margin", "matched", "below_threshold"])
+        self.assertIsNone(log[0]["speaker"])
+
+    def test_profile_log_overlap_and_merge(self):
+        scores = {"a": {"A": .9}, "b": {"A": .8}, "c": {"B": .8}, "empty": {}}
+        initial = grouping.match_scores(scores, .5, .08)
+        final = grouping.separate_overlapping_matches(initial, [(0, 2, "a"), (1, 3, "b")])
+        log = grouping.profile_decision_log(scores, initial, final, .5, .08)
+        self.assertEqual([entry["decision"] for entry in log],
+                         ["excluded_overlap", "excluded_overlap", "matched", "no_profile"])
+        self.assertEqual(grouping.profile_decision_log(scores, initial, initial, .5, .08)[0]["decision"], "merged")
+
     def test_simultaneous_clusters_with_same_profile_are_unknown(self):
         matches = {"a": ("Anna", .9), "b": ("Anna", .8), "c": ("Boris", .9)}
         spans = [(0, 2, "a"), (1, 3, "b"), (1, 2, "c")]
@@ -92,6 +111,16 @@ class ExistingDecisionsTests(unittest.TestCase):
         back[0]["w"] = "hello?"
         _, replies = grouping.reply_groups(back, 1.5, {"да"})
         self.assertEqual(len(replies), 3)
+
+    def test_reply_log_reports_real_rules_without_text(self):
+        words = [{"w": "secret", "spk": "a", "s": 0, "e": 1},
+                 {"w": "word", "spk": "b", "s": 1, "e": 1.1, "margin": .01},
+                 {"w": "more", "spk": "a", "s": 1.1, "e": 2}]
+        _, replies, log = grouping.reply_groups(words, 1.5, {"да"}, with_log=True)
+        self.assertEqual(replies[0]["words"], [0, 1, 2])
+        self.assertIn({"decision": "merged", "reason": "short_low_margin",
+                       "first_word_id": 1, "last_word_id": 1}, log)
+        self.assertNotIn("secret", str(log))
 
 
 if __name__ == "__main__":

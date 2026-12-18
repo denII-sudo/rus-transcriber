@@ -974,7 +974,7 @@ def _voice_references(audio, turns, emb, label_name, voice_ctx, allowed, speech=
     из этой записи: такой центр ближе и уводил бы слова участника под «Спикер N».
     speech — секунды речи по меткам (сумма отрезков разметки, без пауз); без него — длина реплик.
     Кластеры без опоры (короче или без центра) называет _without_reference: без профилей их слова остаются под
-    меткой разметки; при профилях — как до Т-1-Н1, по отпечатку к ближайшей опоре (run_words)."""
+    меткой разметки. При профилях отказанные при сопоставлении кластеры также сохраняют метку в run_words."""
     import voices
     pvecs = voice_ctx.get("pvecs") or {}
     min_sec = REF_MIN_SEC_PROFILE if _has_profiles(voice_ctx, allowed) else REF_MIN_SEC
@@ -1529,7 +1529,8 @@ def _save_hypotheses(cap, quality, timing, vocab, recording_id=None):
     return saved
 
 
-def _capture_grouping(words, marks, genders, overlaps, threshold, mode, job_id, recording_id, quality):
+def _capture_grouping(words, marks, genders, overlaps, threshold, mode, job_id, recording_id, quality,
+                      decision_log=()):
     """Диагностика без текста и аудио; ошибка записи не мешает результату."""
     if mode == "off":
         return
@@ -1571,7 +1572,8 @@ def _capture_grouping(words, marks, genders, overlaps, threshold, mode, job_id, 
         with (folder / (job_id + ".json.gz")).open("xb") as raw_file:
             with gzip.GzipFile(filename="", mode="wb", fileobj=raw_file, mtime=0) as compressed:
                 with io.TextIOWrapper(compressed, encoding="utf-8", newline="\n") as f:
-                    json.dump({"mode": mode, "threshold": threshold, "aggregates": aggregates, "words": selected},
+                    json.dump({"mode": mode, "threshold": threshold, "aggregates": aggregates, "words": selected,
+                               "decisions": list(decision_log)},
                               f, ensure_ascii=False)
     except Exception as ex:
         print(f"[grouping] предупреждение: захват не сохранён: {type(ex).__name__}: {ex}",
@@ -1600,8 +1602,9 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
         return (mapping.get(lbl) or (label_name.get(lbl),))[0] or lbl
 
     prior = W.LabelAt([(s, e, name_of_label(order[spk])) for s, e, spk in raw])
-    # при голосовых профилях — прежнее поведение: слова кластера без опоры идут по отпечатку к ближайшей опоре
     unref = set() if _has_profiles(voice_ctx, allowed) else _without_reference(turns, label_name, refs)
+    # Не превращать отказ сопоставления профилю обратно в чужое имя на пословном проходе.
+    unref.update(voice_ctx.get("unmatched_labels", ()))
     if unref or not refs:
         # голос этих слов назначает программа по разметке речи, без сверки отпечатков (Т-1-Н5, Т-1-Н1)
         quality["voice_refs"] = {"refs": len(refs), "without_reference": sorted(unref), "assigned_by": "diarization"}
@@ -1637,7 +1640,8 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
     cluster_at = W.LabelAt([(s, e, order[spk]) for s, e, spk in raw])
     capture_marks = [cluster_at(w["s"] + W.WORD_OFFSET) for w in words]
     timing.update(word_voice_sec=round(time.time() - t3, 1), word_windows=nwin)
-    segments = _segments_from_replies(W.build_replies(words), refs, label_name, label_of,
+    replies, reply_log = W.build_replies(words, with_log=True)
+    segments = _segments_from_replies(replies, refs, label_name, label_of,
                                       taken={t["label"] for t in turns} | set(order.values()))
     _check_gender(segments, genders_by_name, refs, label_of, quality)
     items, thr, overlaps = _review_places(words, segments, turns, full_ann, cfg, label_name,
@@ -1646,7 +1650,8 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
     _capture_grouping(capture_words, capture_marks, genders_by_name, overlaps, thr,
                       cfg.get("grouping_capture", "full"),
                       Path(a.status).stem if getattr(a, "status", "") else None,
-                      getattr(st, "data", {}).get("recording_id"), quality)
+                      getattr(st, "data", {}).get("recording_id"), quality,
+                      decision_log=[*voice_ctx.get("grouping_log", ()), *reply_log])
     _interaction_layer(audio, raw, full_ann, overlaps, cfg, quality, timing)
     _emotions(audio, segments, cfg, a, quality, timing)
 
@@ -2048,9 +2053,16 @@ def main():
                                                          for t, v in zip(work, embs)]}, ensure_ascii=False), encoding="utf-8")
                 cents = voices.centroids(work, embs)
                 pvecs = voices.voice_vectors(prof, exclude_audio=src)
-                mapping = voices.match(cents, pvecs, allowed or None)
+                initial_mapping = voices.match(cents, pvecs, allowed or None)
                 mapping = grouping.separate_overlapping_matches(
-                    mapping, [(s, e, order[spk]) for s, e, spk in raw])
+                    initial_mapping, [(s, e, order[spk]) for s, e, spk in raw])
+                profile_scores = {
+                    lbl: {name: float(center @ vector) for name, vector in pvecs.items()
+                          if not allowed or name in allowed}
+                    for lbl, center in cents.items()
+                }
+                grouping_log = grouping.profile_decision_log(
+                    profile_scores, initial_mapping, mapping, voices.MATCH_MIN, voices.MATCH_MARGIN)
                 new_refs, new_label_of = voices.references(cents, work, mapping)
                 merged_voice_spans = {}
                 if pipeline == "words":
@@ -2068,6 +2080,9 @@ def main():
                         t["label"] = new_label_of[nm]
                 new_label_name = {lbl: nm for nm, lbl in new_label_of.items()}
                 new_ctx = dict(pvecs=pvecs, cents=cents, mapping=mapping,
+                                unmatched_labels=(set(cents) - set(mapping)) if _has_profiles(
+                                    {"pvecs": pvecs}, allowed) else set(),
+                                grouping_log=grouping_log,
                                merged_voice_spans=merged_voice_spans,
                                confusions=voices.confusions(prof, exclude_audio=src))
                 report = {}

@@ -35,6 +35,31 @@ def separate_overlapping_matches(mapping, spans):
     return {label: value for label, value in mapping.items() if label not in conflicts}
 
 
+def profile_decision_log(scores, initial, final, minimum, margin):
+    """Объяснить реально принятые решения о кластерах, не пересчитывая их."""
+    counts = {}
+    for name, _ in final.values():
+        counts[name] = counts.get(name, 0) + 1
+    result = []
+    for label, candidates in scores.items():
+        ranked = sorted((float(value) for value in candidates.values()), reverse=True)
+        if label in initial and label not in final:
+            reason = "excluded_overlap"
+        elif label in final:
+            reason = "merged" if counts[final[label][0]] > 1 else "matched"
+        elif not ranked:
+            reason = "no_profile"
+        elif ranked[0] < minimum:
+            reason = "below_threshold"
+        elif len(ranked) > 1 and ranked[0] - ranked[1] < margin:
+            reason = "insufficient_margin"
+        else:
+            reason = "unmatched"
+        result.append({"cluster": label, "decision": reason,
+                       "speaker": final[label][0] if label in final else None})
+    return result
+
+
 def cluster_order(raw):
     order = {}
     for _, _, speaker in sorted(raw):
@@ -114,10 +139,11 @@ def weak_voice_words(words, found, minimum):
     return out, weak
 
 
-def reply_groups(words, gap, backchannel):
+def reply_groups(words, gap, backchannel, with_log=False):
     """Копии обновлённых слов и реплики с индексами слов вместо ссылок на них."""
     words = [dict(w) for w in words]
     indices = {id(w): i for i, w in enumerate(words)}
+    log = []
 
     def is_backchannel(ws, prev):
         if prev is not None and str(prev.get("w", "")).rstrip().endswith("?"):
@@ -141,20 +167,33 @@ def reply_groups(words, gap, backchannel):
                 and r["words"][0]["s"] - out[-1]["words"][-1]["e"] < gap \
                 and runs[i + 1]["words"][0]["s"] - r["words"][-1]["e"] < gap:
             if is_backchannel(r["words"], out[-1]["words"][-1]):
+                log.append({"decision": "separated", "reason": "backchannel",
+                            "first_word_id": indices[id(r["words"][0])],
+                            "last_word_id": indices[id(r["words"][-1])]})
                 out[-1].setdefault("inserts", []).append(
                     {"t": r["words"][0]["s"], "speaker": r["spk"], "text": " ".join(w["w"] for w in r["words"])})
                 out[-1]["words"] += runs[i + 1]["words"]
                 i += 2
                 continue
             if len(r["words"]) == 1 and r["words"][0].get("margin", 1) < 0.05:
+                log.append({"decision": "merged", "reason": "short_low_margin",
+                            "first_word_id": indices[id(r["words"][0])],
+                            "last_word_id": indices[id(r["words"][0])]})
                 r["words"][0]["spk"] = out[-1]["spk"]
                 r["words"][0]["voice_doubt"] = True
                 out[-1]["words"] += r["words"] + runs[i + 1]["words"]
                 i += 2
                 continue
         if out and out[-1]["spk"] == r["spk"] and r["words"][0]["s"] - out[-1]["words"][-1]["e"] < gap:
+            log.append({"decision": "merged", "reason": "same_speaker",
+                        "first_word_id": indices[id(r["words"][0])],
+                        "last_word_id": indices[id(r["words"][-1])]})
             out[-1]["words"] += r["words"]
         else:
+            log.append({"decision": "kept", "reason": "separate_run",
+                        "first_word_id": indices[id(r["words"][0])],
+                        "last_word_id": indices[id(r["words"][-1])]})
             out.append({**r, "words": list(r["words"])})
         i += 1
-    return words, [{**r, "words": [indices[id(w)] for w in r["words"]]} for r in out]
+    result = (words, [{**r, "words": [indices[id(w)] for w in r["words"]]} for r in out])
+    return (*result, log) if with_log else result
