@@ -67,23 +67,87 @@ def _best(part, seq, first_index):
     return best
 
 
-def candidates(part, toks, speaker=None, min_score=0.6):
+def _index(toks):
+    """Плоский список слов стенограммы: строится один раз на проверку."""
+    return [t[0] for t in toks]
+
+
+def _window_keeps(seq, counts, length, threshold):
+    """Позиции i, где пересечение мультимножеств окна seq[i:i+length] с цитатой не ниже порога.
+
+    Это верхняя граница числа совпавших символов SequenceMatcher, поэтому отсев точный:
+    ниже порога похожесть заведомо меньше нужной и сравнение не меняет результат.
+    """
+    win = {}
+    common = 0
+    for w in seq[:length]:
+        win[w] = win.get(w, 0) + 1
+        if w in counts and win[w] <= counts[w]:
+            common += 1
+    keep = []
+    for i in range(0, len(seq) - length + 1):
+        if i:
+            out = seq[i - 1]
+            win[out] -= 1
+            if out in counts and win[out] < counts[out]:
+                common -= 1
+            inn = seq[i + length - 1]
+            win[inn] = win.get(inn, 0) + 1
+            if inn in counts and win[inn] <= counts[inn]:
+                common += 1
+        if common >= threshold:
+            keep.append(i)
+    return keep
+
+
+def _lcs_at_least(part, span, need):
+    """Общая подпоследовательность part и span не короче need (битовый параллельный счёт).
+
+    SequenceMatcher складывает только непересекающиеся по порядку блоки, то есть общую
+    подпоследовательность: её длина не больше LCS. LCS ниже порога значит и похожесть ниже.
+    """
+    masks = {}
+    bit = 1
+    for w in span:
+        masks[w] = masks.get(w, 0) | bit
+        bit <<= 1
+    full = bit - 1
+    v = full
+    for w in part:
+        u = v & masks.get(w, 0)
+        v = (v + u) | (v - u)
+    return len(span) - (v & full).bit_count() >= need
+
+
+def candidates(part, toks, speaker=None, min_score=0.6, index=None, ratios=None):
     """Лучшие различные совпадения в пределах одного говорящего, без выбора при равенстве."""
     if not part:
         return []
-    seq = [t[0] for t in toks]
+    index = _index(toks) if index is None else index
+    seq = index
     scores = []
     n = len(part)
-    for i in range(len(seq)):
-        if seq[i] not in part:
-            continue
-        for length in range(max(1, n - 1), n + 3):
+    counts = Counter(part)
+    lengths = [length for length in range(max(1, n - 1), n + 3)]
+    for length in lengths:
+        threshold = min_score * (n + length) / 2
+        for i in _window_keeps(seq, counts, length, threshold):
+            if seq[i] not in part:
+                continue
             span = toks[i:i + length]
             if len(span) != length or len({t[1] for t in span}) != 1:
                 continue
             if speaker and span[0][1] != speaker:
                 continue
-            score = difflib.SequenceMatcher(None, part, seq[i:i + length], autojunk=False).ratio()
+            if not _lcs_at_least(part, seq[i:i + length], threshold):
+                continue
+            key = (tuple(part), i, length)
+            if ratios is not None and key in ratios:
+                score = ratios[key]
+            else:
+                score = difflib.SequenceMatcher(None, part, seq[i:i + length], autojunk=False).ratio()
+                if ratios is not None:
+                    ratios[key] = score
             if score >= min_score:
                 scores.append((score, i, length))
     if not scores:
@@ -94,10 +158,8 @@ def candidates(part, toks, speaker=None, min_score=0.6):
 
 def check(conspect_text, data, names=None):
     toks = _tokens(data)
-    seq = [t[0] for t in toks]
-    first = {}
-    for i, w in enumerate(seq):
-        first.setdefault(w, []).append(i)
+    seq = _index(toks)
+    ratios = {}
     names = set(names or {seg["speaker"] for seg in data["segments"]})
     flat = re.sub(r"\s+", " ", conspect_text)
     rows = []
@@ -115,7 +177,7 @@ def check(conspect_text, data, names=None):
         score, where, spks, doubt = 0.0, None, Counter(), set()
         ambiguous = False
         for p in parts:
-            all_candidates = candidates(p, toks)
+            all_candidates = candidates(p, toks, index=seq, ratios=ratios)
             named = [x for x in all_candidates if toks[x[1]][1] == spk] if spk else all_candidates
             matches = named or all_candidates
             if not matches:

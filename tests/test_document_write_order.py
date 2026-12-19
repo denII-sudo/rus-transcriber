@@ -201,6 +201,20 @@ class AllThreeFilesAreCheckedBeforeTheFirstReplacement(WriteOrderCase):
         self.assertEqual(env.versions(first), {"md": 0, "json": 1, "manifest": 1})
         self.assertEqual(env.versions(second), {"md": 2, "json": 2, "manifest": 2})
 
+    def test_verify_files_limited_to_one_recording_checks_only_its_files(self):
+        env, first = self.synced("verify-one", revised=False)
+        second = env.create("tag2")
+        env.materialize()
+        full = documents.verify_files(env.store, env.root_id, env.root)
+        one = documents.verify_files(env.store, env.root_id, env.root, recording_id=first)
+        self.assertEqual(one["entries"], [entry for entry in full["entries"]
+                                          if entry["recording_id"] == first])
+        self.assertTrue(one["consistent"])
+        env.file(second, "md").write_bytes(b"damaged")
+        one = documents.verify_files(env.store, env.root_id, env.root, recording_id=first)
+        self.assertTrue(one["consistent"])
+        self.assertFalse(documents.verify_files(env.store, env.root_id, env.root)["consistent"])
+
     def test_repeat_after_refusal_registers_no_second_conflict_and_writes_nothing(self):
         env, rid = self.synced()
         env.file(rid, "json").write_bytes(b"external")

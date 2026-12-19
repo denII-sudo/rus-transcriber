@@ -663,7 +663,8 @@ def workflow_status(request_id):
             sync = row["state"] if row else "not_started"
             if sync == "synced":
                 binding = recordings.document_binding(store, recording_id)
-                verified = documents.verify_files(store, binding["root_id"], binding["root"])
+                verified = documents.verify_files(store, binding["root_id"], binding["root"],
+                                                  recording_id=recording_id)
                 entries = [entry for entry in verified["entries"]
                            if entry["recording_id"] == recording_id and entry["kind"] in ("md", "json", "manifest")]
                 if len(entries) != 3 or any(entry["status"] != "ok" for entry in entries):
@@ -1384,7 +1385,34 @@ def _portion_report(jp, info, built):
     return rep
 
 
-def _overlap_card_question(data, place, transcript):
+def _overlap_context(data, transcript):
+    """where, flat и seg_of для карточек наложения: собираются один раз на снимок стенограммы.
+
+    where: word_id -> (сегмент, слово); flat: плоский список сборки до build_replies (слова
+    сегментов вперемешку с вставками inserts по времени начала); seg_of: word_id -> сегмент.
+    Карточка только читает их, поэтому общий контекст на весь пакет безопасен.
+    """
+    where = {}
+    for si, seg in enumerate(data.get("segments") or []):
+        for wi, w in enumerate(seg.get("words") or []):
+            if w.get("word_id"):
+                where[w["word_id"]] = (si, wi)
+    flat = []
+    for sj, sg in enumerate(data.get("segments") or []):
+        for w in sg.get("words") or []:
+            flat.append({"s": w.get("s") if transcript._finite_number(w.get("s")) else 0.0,
+                         "word_id": w.get("word_id"), "seg": sj, "word": w})
+        for ins in sg.get("inserts") or []:
+            t = ins.get("t") if isinstance(ins, dict) and transcript._finite_number(ins.get("t")) else 0.0
+            for n, _token in enumerate(str((ins or {}).get("text") or "").split()):
+                flat.append({"s": float(t) + n * 0.001, "word_id": None, "seg": sj, "word": None})
+    flat.sort(key=lambda e: e["s"])                     # стабильно: при равном времени — прежний порядок
+    seg_of = {w["word_id"]: sj for sj, sg in enumerate(data.get("segments") or [])
+              for w in sg.get("words") or [] if w.get("word_id")}
+    return {"where": where, "flat": flat, "seg_of": seg_of}
+
+
+def _overlap_card_question(data, place, transcript, context=None):
     """Вопрос карточки «Наложение» для места с причиной overlap и сохранённой зоной, иначе None.
 
     Окно — слова сегмента места, пересекающие зону, и по одному соседу с каждой стороны внутри
@@ -1418,11 +1446,8 @@ def _overlap_card_question(data, place, transcript):
     found = transcript.place_words(data, place)
     if not found or found[1] or not found[0]:
         return None
-    where = {}
-    for si, seg in enumerate(data.get("segments") or []):
-        for wi, w in enumerate(seg.get("words") or []):
-            if w.get("word_id"):
-                where[w["word_id"]] = (si, wi)
+    context = context or _overlap_context(data, transcript)
+    where, flat, seg_of = context["where"], context["flat"], context["seg_of"]
     place_segs = {where[x][0] for x in found[0] if x in where}
     if len(place_segs) != 1:
         return None
@@ -1444,20 +1469,6 @@ def _overlap_card_question(data, place, transcript):
     window = [{"word_id": w["word_id"], "w": w.get("w", ""), "s": w.get("s"), "e": w.get("e")}
               for w in window_src]
     window_ids = [w["word_id"] for w in window]
-    # Восстановленный плоский список: слова сегментов (с word_id) вперемешку с вставками inserts
-    # по времени начала — как плоский список сборки до build_replies. Вставка — запись без word_id.
-    flat = []
-    for sj, sg in enumerate(data.get("segments") or []):
-        for w in sg.get("words") or []:
-            flat.append({"s": w.get("s") if transcript._finite_number(w.get("s")) else 0.0,
-                         "word_id": w.get("word_id"), "seg": sj, "word": w})
-        for ins in sg.get("inserts") or []:
-            t = ins.get("t") if isinstance(ins, dict) and transcript._finite_number(ins.get("t")) else 0.0
-            for n, _token in enumerate(str((ins or {}).get("text") or "").split()):
-                flat.append({"s": float(t) + n * 0.001, "word_id": None, "seg": sj, "word": None})
-    flat.sort(key=lambda e: e["s"])                     # стабильно: при равном времени — прежний порядок
-    seg_of = {w["word_id"]: sj for sj, sg in enumerate(data.get("segments") or [])
-              for w in sg.get("words") or [] if w.get("word_id")}
 
     def mapped(index, require_zone=True):
         """flat[index] -> word_id, только если слово подтвердилось: сегмент места, окно и (require_zone)
@@ -1546,8 +1557,9 @@ def _build_review_pack(job_id, items, rebuild, minutes=None):
         if minutes is not None:
             places, portion = _portion_places(jp, data, places, context, minutes, rebuild)
         items = []
+        overlap_context = _overlap_context(data, transcript)
         for place in places:
-            card = _overlap_card_question(data, place, transcript) or \
+            card = _overlap_card_question(data, place, transcript, context=overlap_context) or \
                 {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",
                  "options": [{"label": "Оставить как есть", "decision": {}}]}
             if place.get("merged_voice") and place.get("reasons") == ["voice"]:
