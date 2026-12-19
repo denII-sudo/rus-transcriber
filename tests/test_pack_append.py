@@ -253,17 +253,37 @@ class Risky(Base):
         pack_rev и имена клипов не повторяются."""
         import threading
         with files(qs=first()) as (jp, _md, _version):
-            barrier = threading.Barrier(2, timeout=20)
+            barrier = threading.Barrier(2, timeout=10)
+            barrier_positions = []
 
             def cut(_src, t1, _t2, out):
                 Path(out).write_bytes(b"clip")
-                try:
-                    barrier.wait()          # обе порции режут одновременно
-                except threading.BrokenBarrierError:
-                    pass
+                barrier_positions.append(barrier.wait())  # по одному новому клипу в каждой параллельной порции
                 return t1
 
             reps, errors = [], []
+            active_writes, write_calls = [0], [0]
+            write_guard = threading.Lock()
+            both_writes_entered = threading.Event()
+            overlapping_writes = threading.Event()
+            real_append_locked = review_pack._append_locked
+
+            def observe_write(*args, **kwargs):
+                with write_guard:
+                    if active_writes[0]:
+                        overlapping_writes.set()
+                    active_writes[0] += 1
+                    write_calls[0] += 1
+                    first_call = write_calls[0] == 1
+                try:
+                    if first_call:
+                        both_writes_entered.wait(0.25)
+                    else:
+                        both_writes_entered.set()
+                    return real_append_locked(*args, **kwargs)
+                finally:
+                    with write_guard:
+                        active_writes[0] -= 1
 
             def run(qs):
                 try:
@@ -272,13 +292,16 @@ class Risky(Base):
                     errors.append(ex)
 
             r3, r4 = ([q for q in six.questions() if q["id"] == rid] for rid in ("r3", "r4"))
-            with mock.patch.object(review_pack, "cut_clip", side_effect=cut):
-                threads = [threading.Thread(target=run, args=(qs,)) for qs in (r3 + r4, r4)]
+            with mock.patch.object(review_pack, "cut_clip", side_effect=cut), \
+                    mock.patch.object(review_pack, "_append_locked", side_effect=observe_write):
+                threads = [threading.Thread(target=run, args=(qs,)) for qs in (r3, r4)]
                 for th in threads:
                     th.start()
                 for th in threads:
                     th.join(30)
             self.assertEqual(errors, [])
+            self.assertEqual(sorted(barrier_positions), [0, 1])
+            self.assertFalse(overlapping_writes.is_set(), "the answers lock must serialize manifest writes")
             man = review_pack.manifest(jp)
             self.assertEqual(sorted(ids(jp)), ["r1", "r2", "r3", "r4"])
             self.assertEqual(sorted(r["pack_rev"] for r in reps), [1, 2])
