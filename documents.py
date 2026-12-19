@@ -712,8 +712,14 @@ VERIFY_STATUSES = ("ok", "missing", "modified", "unconfirmed", "unresolved_confl
                    "unknown_document")
 
 
-def verify_files(store, root_id, root_path):
-    """Сверить file_locations, версии документов и файлы корня; только чтение, без починки."""
+def verify_files(store, root_id, root_path, recording_id=None):
+    """Сверить file_locations, версии документов и файлы корня; только чтение, без починки.
+
+    recording_id ограничивает проверку одной записью: для статуса записи не нужно читать и
+    хэшировать весь корень. Записи file_locations принадлежат записи по relative_path
+    (первичный ключ (root_id, relative_path)), поэтому отбор по recording_id не меняет
+    ни её собственные строки, ни зазоры реестра этой записи.
+    """
     owns_transaction = not store.db.in_transaction
     if owns_transaction:
         try:
@@ -723,7 +729,7 @@ def verify_files(store, root_id, root_path):
                 raise storage.Busy("database is busy") from exc
             raise storage.StorageError("cannot begin verification snapshot") from exc
     try:
-        return _verify_files_snapshot(store, root_id, root_path)
+        return _verify_files_snapshot(store, root_id, root_path, recording_id)
     except storage.sqlite3.DatabaseError as exc:
         if storage._is_busy(exc):
             raise storage.Busy("database is busy") from exc
@@ -733,16 +739,21 @@ def verify_files(store, root_id, root_path):
             store.db.execute("ROLLBACK")
 
 
-def _verify_files_snapshot(store, root_id, root_path):
+def _verify_files_snapshot(store, root_id, root_path, recording_id=None):
     root = _authorized_root(store, root_id, root_path)
-    states = _latest_outbox_states(store, root_id)
+    states = _latest_outbox_states(store, root_id, recording_id)
+    if recording_id is None:
+        rows = store.db.execute("SELECT * FROM file_locations WHERE root_id=? "
+                               "ORDER BY recording_id, relative_path", (root_id,)).fetchall()
+    else:
+        rows = store.db.execute("SELECT * FROM file_locations WHERE root_id=? AND recording_id=? "
+                               "ORDER BY recording_id, relative_path", (root_id, recording_id)).fetchall()
     entries = []
     seen = set()
-    for loc in store.db.execute("SELECT * FROM file_locations WHERE root_id=? "
-                                "ORDER BY recording_id, relative_path", (root_id,)).fetchall():
+    for loc in rows:
         entries.append(_verify_location(store, root, loc, states.get(loc["recording_id"])))
         seen.add((loc["recording_id"], loc["relative_path"]))
-    entries += _registry_gaps(store, root_id, seen, states)
+    entries += _registry_gaps(store, root_id, seen, states, recording_id)
     counts = {status: 0 for status in VERIFY_STATUSES}
     for entry in entries:
         counts[entry["status"]] += 1
@@ -751,10 +762,16 @@ def _verify_files_snapshot(store, root_id, root_path):
             "checked": len(entries), "counts": counts, "entries": entries}
 
 
-def _latest_outbox_states(store, root_id):
+def _latest_outbox_states(store, root_id, recording_id=None):
     states = {}
-    for row in store.db.execute("SELECT recording_id, state FROM document_outbox WHERE root_id=? "
-                                "ORDER BY recording_id, document_revision", (root_id,)):
+    if recording_id is None:
+        rows = store.db.execute("SELECT recording_id, state FROM document_outbox WHERE root_id=? "
+                                "ORDER BY recording_id, document_revision", (root_id,))
+    else:
+        rows = store.db.execute("SELECT recording_id, state FROM document_outbox WHERE root_id=? "
+                                "AND recording_id=? ORDER BY recording_id, document_revision",
+                                (root_id, recording_id))
+    for row in rows:
         states[row["recording_id"]] = row["state"]
     return states
 
@@ -820,11 +837,17 @@ def _verify_location(store, root, loc, outbox_state):
     return entry
 
 
-def _registry_gaps(store, root_id, seen, states):
+def _registry_gaps(store, root_id, seen, states, recording_id=None):
     gaps = []
-    for row in store.db.execute("SELECT recording_id, document_revision FROM document_outbox "
+    if recording_id is None:
+        rows = store.db.execute("SELECT recording_id, document_revision FROM document_outbox "
                                 "WHERE root_id=? ORDER BY recording_id, document_revision",
-                                (root_id,)).fetchall():
+                                (root_id,)).fetchall()
+    else:
+        rows = store.db.execute("SELECT recording_id, document_revision FROM document_outbox "
+                                "WHERE root_id=? AND recording_id=? ORDER BY recording_id, document_revision",
+                                (root_id, recording_id)).fetchall()
+    for row in rows:
         rid, revision = row["recording_id"], row["document_revision"]
         try:
             saved = store.get_document(rid, revision, fields=("json",))
