@@ -427,6 +427,11 @@ jobs:
             echo "Таблица длительностей не изменилась."
             exit 0
           fi
+          can_create="$(gh api "repos/$GITHUB_REPOSITORY/actions/permissions/workflow" --jq '.can_approve_pull_request_reviews' 2>/dev/null || true)"
+          if [ "$can_create" != "true" ]; then
+            echo "::warning::GitHub Actions не может создавать PR (can_approve_pull_request_reviews=$can_create): включите Settings → Actions → General → Workflow permissions → «Allow GitHub Actions to create and approve pull requests» или примените tests/parallel_durations.json из артефакта parallel-durations вручную. Ветка не создавалась."
+            exit 0
+          fi
           branch="bot/durations-$(date -u +%F)"
           if [ "$(gh pr list --head "$branch" --state open --json number --jq 'length')" != "0" ]; then
             echo "::notice::PR для $branch уже открыт."

@@ -391,7 +391,8 @@ class RunTests(Synthetic):
         code, text = self.run_launcher("--jobs", "2", "--timeout", "4")
         self.assertEqual(code, 1, text)
         self.assertLess(time.time() - started, 60)
-        self.assertIn("превышен срок 4 с, группа убита", text)
+        self.assertIn("Timeout (", text)                          # дамп стека, а не тихое убийство
+        self.assertRegex(text, r"модуль test_hangs не уложился в \d+ с")
 
     def test_every_group_gets_its_own_sandbox_which_is_removed(self):
         for name in ("test_a", "test_b", "test_c"):
@@ -580,6 +581,29 @@ class TimeoutAndFlakyTests(Synthetic):
         self.assertEqual(code, 1, text)
         self.assertIn("модуль test_two_slow не уложился в 2 с", text)
 
+    def test_the_common_deadline_shorter_than_the_module_limit_dumps_the_stack_without_a_cascade(self):
+        # F1: с умолчаниями дедлайн группы наступал раньше таймера модуля: дампа не было, а после дедлайна
+        # запускались и тут же убивались следующие модули (по «НАРУШЕНИЮ» на каждый).
+        for name in ("test_a", "test_b", "test_c"):
+            self.module(name, SLEEP_MODULE)
+        started = time.time()
+        code, text = self.run_launcher("--jobs", "1", "--timeout", "3", "--module-timeout", "60")
+        self.assertEqual(code, 1, text)
+        self.assertLess(time.time() - started, 20)
+        self.assertEqual(text.count("Timeout ("), 1, text)       # дамп у единственного запущенного модуля
+        self.assertRegex(text, r"модуль test_a не уложился в \d+ с")
+        self.assertIn("не запущены модули: test_b, test_c", text)
+        self.assertEqual(text.count("НАРУШЕНИЕ"), 2, text)       # таймаут и не запущенные, без каскада по каждому
+
+    def test_a_group_continues_with_the_next_module_after_one_times_out(self):
+        self.module("test_1_slow", SLEEP_MODULE)                # порядок в группе алфавитный: медленный первым
+        self.module("test_2_good")
+        code, text = self.run_launcher("--jobs", "1", "--module-timeout", "2")
+        self.assertEqual(code, 1, text)
+        self.assertIn("модуль test_1_slow не уложился в 2 с", text)
+        self.assertRegex(text, r"Ran 2 tests")                   # test_2_good прошёл после убитого модуля
+        self.assertIn("запусков модулей 2", text)
+
     def test_a_known_flake_is_repeated_once_and_a_pass_makes_the_run_green(self):
         self.module("test_flaky", FLAKY_MODULE)
         self.flaky_file("test_flaky")
@@ -696,6 +720,15 @@ class ConvenienceFlagsTests(Synthetic):
         self.assertEqual(code, 0, text)
         lefts = re.findall(r"^g\d: Ran \d+ за [\d.]+ с, OK \(по часам [\d.]+ с\); осталось групп: (\d)$", text, re.M)
         self.assertEqual(sorted(lefts), ["0", "1", "2"], text)
+
+    def test_the_group_line_counts_groups_not_module_runs(self):
+        # selfcheck.py читает «групп N» как tests.groups: это число групп раскладки, а не запусков модулей
+        for name in ("test_a", "test_b", "test_c", "test_d"):
+            self.module(name)
+        code, text = self.run_launcher("--jobs", "2")
+        self.assertEqual(code, 0, text)
+        self.assertIn("\nгрупп 2;", text)
+        self.assertIn("запусков модулей 4", text)
 
     def test_conflicting_pickers_are_refused(self):
         self.two_modules()

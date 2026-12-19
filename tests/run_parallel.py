@@ -1,31 +1,34 @@
-"""Параллельный запуск набора тестов: модули делятся на группы, каждая группа — свой процесс unittest.
+"""Параллельный запуск набора тестов: модули делятся на группы (до 4 параллельных слотов), каждый модуль идёт
+своим процессом unittest, а модули одной группы — по очереди.
 
 Запуск из корня клона (или откуда угодно: путь к репозиторию берётся от этого файла):
 
     python -B tests/run_parallel.py            # N = min(4, число ядер) групп
-    python -B tests/run_parallel.py -v         # подробный вывод, строки групп с метками [g1] … [g4]
+    python -B tests/run_parallel.py -v         # подробный вывод, строки модулей с метками g1 … g4
     python -B tests/run_parallel.py --shuffle  # случайный порядок модулей внутри групп (состав групп прежний); seed печатается
     python -B tests/run_parallel.py --shuffle 12345   # повторить тот же порядок
     python -B tests/run_parallel.py --sequential      # прежний путь: один процесс, `unittest discover -s tests`
 
 Что гарантирует запуск (иначе итог — FAILED и код выхода 1):
   * каждый модуль набора попал ровно в одну группу (сверка до запуска);
-  * список модулей и число тестов в каждой группе совпали с тем, что находит `discover` (отдельный процесс);
-  * у каждой группы есть итоговая строка unittest (убитая, зависшая или вылетевшая группа — отказ);
+  * список модулей и число тестов каждого модуля совпали с тем, что находит `discover` (отдельный процесс);
+  * у каждого модуля есть итоговая строка unittest (убитый, зависший или вылетевший модуль — отказ);
   * дерево репозитория после запуска то же, что до него (`git status --porcelain --ignored`); без Git (установленная
     копия) эту сверку выполнить нельзя: об этом печатается одна строка «предупреждение: …», код выхода не меняется.
-Остаток файлов во временной папке группы — предупреждение (`--strict-tmp` делает его отказом).
+Остаток файлов во временной папке модуля — предупреждение (`--strict-tmp` делает его отказом).
 
-У каждой группы свои каталоги `data` и `tmp` в новой песочнице: `RUS_TRANSCRIBER_DATA`, `TEMP`, `TMP`, а также кэши
-моделей `HF_HOME` и `TORCH_HOME` (тесты не видят кэш установленной программы). Успешный запуск песочницу убирает;
-неудачный, исключение или Ctrl-C (группы при этом убиваются) оставляют её, путь печатается последней строкой итога.
-Группа с ненулевым кодом выхода считается упавшей, даже если unittest напечатал OK.
-Переменные окружения, патчи и модульные кэши между группами не делятся (разные процессы); общее вне процесса
+У каждого модуля свои каталоги `data` и `tmp` в его песочнице: `RUS_TRANSCRIBER_DATA`, `TEMP`, `TMP`, а также кэши
+моделей `HF_HOME` и `TORCH_HOME` (тесты не видят кэш установленной программы). Успешный запуск песочницу модуля убирает;
+неудачный, исключение или Ctrl-C (процессы при этом убиваются) оставляют её; корень песочниц печатается последней
+строкой итога.
+Модуль с ненулевым кодом выхода считается упавшим, даже если unittest напечатал OK.
+Переменные окружения, патчи и модульные кэши между модулями не делятся (разные процессы); общее вне процесса
 (порты, файлы, git) разобрано в аудите плана ускорения тестов; для git задано GIT_OPTIONAL_LOCKS=0.
 
 Имя файла не подходит под `test*.py`, поэтому `discover` его не подхватывает. Таблица длительностей модулей —
 `tests/parallel_durations.json` (только для баланса: устаревшая таблица портит скорость, не результат);
-обновить: `--update-table` (после прогона) или `--table-from ЖУРНАЛ` (из сохранённого вывода с `--durations`).
+обновить: `--update-table` (после прогона; при упавшей группе или модуле таблица не пишется) или `--table-from ЖУРНАЛ`
+(из сохранённого вывода с `--durations`).
 
 
 `--plan` печатает раскладку и ожидаемую нагрузку групп, ничего не запуская.
@@ -39,12 +42,14 @@
 `--sandbox [КОРЕНЬ]` — корень прогона создаётся новым в КОРНЕ (по умолчанию во временной папке системы) с `data/` и
 `tmp/`; результат песочницы тот же (убирается после успеха, остаётся после неудачи, путь печатается). `last-failed.txt`
 (упавшие модули, по одному в строке) пишется в песочницу при любой неудаче. `--durations-out ФАЙЛ` пишет секунды по
-тестам независимо от `-v`. Каждая группа по завершении печатает строку с числом тестов, секундами и остатком групп.
+тестам независимо от `-v`. Каждый модуль по завершении печатает строку с числом тестов, секундами и остатком групп.
 `--modules-file ФАЙЛ` запускает только названные модули (по одному в строке; выборка PR — `tests/select_tests.py`).
 Сверка с `discover` при этом прежняя: весь список модулей и число тестов каждого запущенного модуля.
 
 `--module-timeout СЕК` (по умолчанию 900, 0 — без предела) ограничивает каждый модуль отдельно: модуль идёт своим
-процессом с `faulthandler`, и зависший убивается с дампом стека, а остальные модули группы продолжаются.
+процессом с `faulthandler`, и зависший убивается с дампом стека, а остальные модули группы продолжаются. Таймер
+модуля не длиннее остатка до общего срока группы (`--timeout`): дамп успевает напечататься раньше жёсткого убийства,
+после общего срока новые модули не запускаются, а модуль с урезанным таймером по таймауту заканчивает очередь группы.
 `--flaky-list ФАЙЛ` (по умолчанию `tests/flaky_modules.json`) повторяет модуль из списка один раз после падения:
 прошёл — прогон зелёный с пометкой «повтор после флейка: … прошёл», упал снова — красный. Список — JSON
 `{"modules": [...]}` или список строк; нет файла — повторов нет.
@@ -71,13 +76,14 @@ PATTERN = "test*.py"                  # как у `unittest discover` по ум�
 MAX_JOBS = 4
 GROUP_TIMEOUT = 900                   # секунд на группу; предел CI — 20 минут на всё задание
 MODULE_TIMEOUT = 900                  # секунд на модуль внутри группы; зависший модуль убивается с дампом стека
+KILL_GRACE = 5                        # запас после общего срока: таймер модуля должен успеть напечатать дамп стека
 FLAKY_FILE = "flaky_modules.json"      # список модулей для одного повтора после падения (рядом с этим файлом)
 SUMMARY_RAN = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s\s*$", re.M)
 SUMMARY_STATUS = re.compile(r"^(OK|FAILED)(?: \((.*)\))?\s*$", re.M)
 # класс или модуль, пропущенный целиком (SkipTest в setUpClass/setUpModule): unittest не засчитывает их тесты в «Ran»
 SETUP_SKIPPED = re.compile(r"(setUpClass|setUpModule) \(([\w.]+)\) \.\.\. skipped")
 DURATION_LINE = re.compile(r"(?:^|\s)(\d+\.\d+)s\s+\S+ \(([\w.]+)\)\s*$", re.M)
-DATA_SUBDIR = "data"                  # папка данных группы внутри её TEMP
+DATA_SUBDIR = "data"                  # папка данных модуля внутри его TEMP
 TIMEOUT_MARK = "Timeout ("
 
 # Один модуль в своём процессе: предел времени ставится до загрузки (импорт, фикстуры, тесты) и по превышении
@@ -440,7 +446,7 @@ FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): \S+ \(([\w.]+)\)", re.M)      # у s
 
 
 def failed_modules_of(bad_runs, known):
-    """Модули упавших тестов по строкам `FAIL:`/`ERROR:`; группа без итога (убита, вылетела) — все её модули."""
+    """Модули упавших тестов по строкам `FAIL:`/`ERROR:`; запуск без итога (убит, вылетел) — все его модули."""
     names = set()
     for r in bad_runs:
         found = set()
@@ -459,7 +465,7 @@ def timed_out_module(r):
 
 
 def shown_output(r, verbose):
-    """Вывод группы для людей: без строк «… ok» подробного режима, который включён ради сверки (иначе — как есть)."""
+    """Вывод запуска для людей: без строк «… ok» подробного режима, который включён ради сверки (иначе — как есть)."""
     if verbose:
         return r.output
     return "\n".join(line for line in r.lines if not line.endswith(" ... ok")) + "\n"
@@ -607,6 +613,7 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     want_times = args.update_table or args.durations or bool(args.durations_out)
     extra = (["-v"] if args.verbose else []) + (["--durations", "0"] if want_times else [])
     runs, retries, counter, clean = [], [], None, False
+    not_run = []                              # модули, которые не запускались: общий срок группы истёк
     try:
         if args.sequential:
             runs.append(Run("seq", [py, "-B", "-m", "unittest", "discover", "-s", "tests", *extra], repo, tests_dir, root,
@@ -640,29 +647,47 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             # дамп стека), а следующая группа не ждёт зависший модуль дольше его предела.
             queues = {i: list(g) for i, g in enumerate(groups, 1)}
             numbers, active = dict.fromkeys(queues, 0), {}
+            kill_deadline = deadline + KILL_GRACE   # жёсткая страховка после срока: таймер модуля успевает напечатать дамп
 
             def launch(i):
+                """Запускает следующий модуль группы. -> имя модуля или None, если общий срок уже истёк."""
+                left = deadline - time.time()
+                if left <= 0:
+                    return None
                 module = queues[i].pop(0)
+                # таймер модуля не длиннее остатка до общего срока: иначе дедлайн убил бы процесс раньше дампа
+                limit = max(1, int(min(args.module_timeout, left))) if args.module_timeout > 0 else 0
                 numbers[i] += 1
                 label = f"g{i}" if numbers[i] == 1 else f"g{i}-{numbers[i]}"
-                r = Run(label, module_command(py, module, want_times, args.module_timeout),
+                r = Run(label, module_command(py, module, want_times, limit),
                         repo, tests_dir, root, [module], args.verbose, say)
+                r.limit = limit
+                r.capped = args.module_timeout <= 0 or left < args.module_timeout
                 runs.append(r)
                 active[i] = r
                 r.start()
-                say(f"{label}: начата, модуль {module}")
+                say(f"{label}: начата, модуль {module}" + (f" (предел {limit} с)" if limit else ""))
+                return module
+
+            def skip_rest(i):
+                if queues[i]:
+                    problems.append(f"g{i}: после общего срока не запущены модули: " + ", ".join(queues[i]))
+                    not_run.extend(queues[i])
+                    queues[i] = []
 
             for i in queues:
                 launch(i)
             while active:                           # строка прогресса — в порядке завершения, не запуска
                 now = time.time()
                 ready = [i for i, r in active.items() if r.proc.poll() is not None] or (
-                    list(active) if now >= deadline else [])
+                    list(active) if now >= kill_deadline else [])
                 for i in ready:
                     r = active.pop(i)
-                    r.wait(deadline)
-                    if queues[i]:
-                        launch(i)
+                    r.wait(kill_deadline)
+                    # модуль, чей таймер был урезан остатком срока, по таймауту заканчивает очередь группы:
+                    # иначе следующие модули стартовали бы на секунды и тут же умирали
+                    if queues[i] and ((r.capped and (r.timed_out or timed_out_module(r))) or launch(i) is None):
+                        skip_rest(i)
                     report(r, len(active))
                 if active and not ready:
                     time.sleep(0.2)
@@ -681,8 +706,8 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
                 if hung and hung in flaky:         # сообщение решает повтор: прошёл — нарушения нет
                     retry_timeouts.append((r, hung))
                 else:
-                    problems.append(f"{r.label}: модуль {hung} не уложился в {args.module_timeout} с, дамп стека в выводе"
-                                    if hung else
+                    problems.append(f"{r.label}: модуль {hung} не уложился в {getattr(r, 'limit', args.module_timeout)} с, "
+                                    "дамп стека в выводе" if hung else
                                     f"{r.label}: нет итоговой строки unittest (процесс вылетел или вывод оборван)")
             else:
                 for k in totals:
@@ -760,8 +785,9 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
                             totals[key] -= r.summary[key]
         for r, hung in retry_timeouts:
             if hung not in recovered:
-                problems.append(f"{r.label}: модуль {hung} не уложился в {args.module_timeout} с, дамп стека в выводе")
-        failed_modules = [m for m in failed_modules_of(bad, modules) if m not in recovered]
+                problems.append(f"{r.label}: модуль {hung} не уложился в {getattr(r, 'limit', args.module_timeout)} с, "
+                                "дамп стека в выводе")
+        failed_modules = [m for m in dict.fromkeys(failed_modules_of(bad, modules) + not_run) if m not in recovered]
         if args.update_table and not bad and not problems:
             times = {}
             for r in runs:
@@ -792,8 +818,9 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
         say(f"Ran {totals['ran']} tests in {wall:.3f}s\n")
         say(("FAILED" if failed else "OK") + (f" ({', '.join(parts)})" if parts else ""))
         if not args.sequential:
-            say(f"групп {len(runs)}" + (f", seed {seed}" if seed is not None else "") +
-                "; суммарное время групп " + f"{sum(r.seconds for r in runs):.0f} с")
+            say(f"групп {len(groups)}" + (f", seed {seed}" if seed is not None else "") +
+                "; суммарное время процессов " + f"{sum(r.seconds for r in runs):.0f} с")
+            say(f"запусков модулей {len(runs)}")
         if failed and not failed_modules:           # упало не в тесте (нарушение запуска): повтор — весь выбор
             failed_modules = sorted(modules)
         if failed:
