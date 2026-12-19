@@ -237,11 +237,12 @@ jobs:
           }
           "modules=$(if (Test-Path $out) { $out } else { '' })" >> $env:GITHUB_OUTPUT
           exit 0
-      # tests/run_parallel.py делит модули на 4 группы (по процессу unittest, у каждой своя песочница). Состав групп
-      # детерминирован (по tests/parallel_durations.json), --shuffle меняет только порядок модулей внутри групп; его seed
-      # печатается в журнале (повтор — --shuffle SEED). Число тестов и состав модулей запускатель сверяет с discover;
-      # при падении печатает полный вывод группы. --durations: секунды по тестам остаются в журнале, из него таблица
-      # раскладки пересчитывается одной командой: python tests/run_parallel.py --table-from журнал.log
+      # tests/run_parallel.py делит модули на 4 группы: модули группы идут по очереди, каждый своим процессом unittest
+      # и со своей песочницей. Состав групп детерминирован (по tests/parallel_durations.json), --shuffle меняет только
+      # порядок модулей внутри групп; его seed печатается в журнале (повтор — --shuffle SEED). Число тестов и состав
+      # модулей запускатель сверяет с discover; при падении печатает полный вывод модуля. --durations: секунды по тестам
+      # остаются в журнале, из него таблица раскладки пересчитывается одной командой:
+      # python tests/run_parallel.py --table-from журнал.log
       - name: Run unit tests (pull request selection, parallel groups)
         if: steps.scope.outputs.scope == 'pr'
         shell: pwsh
@@ -256,7 +257,7 @@ jobs:
       - name: Run unit tests (control 1 of 2, sequential)
         if: steps.scope.outputs.scope == 'full'
         run: python -B -m unittest discover -s tests -v
-      # Шаг 2 — весь набор ещё раз, группами в отдельных процессах, в случайном порядке модулей (seed в журнале):
+      # Шаг 2 — весь набор ещё раз, группами, каждый модуль в отдельном процессе, в случайном порядке модулей (seed в журнале):
       # ловит тест, который проходит только благодаря соседу по процессу, и зависимость от порядка. Идёт и после
       # упавшего шага 1 (!cancelled()), чтобы разбор видел оба результата.
       - name: Run unit tests (control 2 of 2, parallel, shuffled)
@@ -397,7 +398,8 @@ jobs:
 
   # Ночная балансировка: после зелёного полного контроля таблица длительностей могла измениться. Правим её только
   # через PR (main защищён от прямого push): ветка bot/durations-ГГГГ-ММ-ДД и «gh pr create» токеном Actions. Если
-  # права токена не позволяют, шаг мягко пропускает с предупреждением, а таблица остаётся артефактом прогона.
+  # токен не может создать PR, отправленная ветка удаляется, шаг пишет предупреждение и завершается успешно, а
+  # таблица остаётся артефактом прогона.
   durations-pr:
     name: durations-pr
     needs: tests
@@ -427,11 +429,6 @@ jobs:
             echo "Таблица длительностей не изменилась."
             exit 0
           fi
-          can_create="$(gh api "repos/$GITHUB_REPOSITORY/actions/permissions/workflow" --jq '.can_approve_pull_request_reviews' 2>/dev/null || true)"
-          if [ "$can_create" != "true" ]; then
-            echo "::warning::GitHub Actions не может создавать PR (can_approve_pull_request_reviews=$can_create): включите Settings → Actions → General → Workflow permissions → «Allow GitHub Actions to create and approve pull requests» или примените tests/parallel_durations.json из артефакта parallel-durations вручную. Ветка не создавалась."
-            exit 0
-          fi
           branch="bot/durations-$(date -u +%F)"
           if [ "$(gh pr list --head "$branch" --state open --json number --jq 'length')" != "0" ]; then
             echo "::notice::PR для $branch уже открыт."
@@ -449,5 +446,6 @@ jobs:
           if ! gh pr create --base main --head "$branch" \
               --title "Обновить таблицу длительностей тестов" \
               --body "Таблица tests/parallel_durations.json пересобрана зелёным полным контролем main (run $GITHUB_RUN_ID). Меняется только таблица балансировки групп, тесты не менялись."; then
-            echo "::warning::Не удалось открыть PR для $branch (права токена); ветка и артефакт остаются."
+            git push origin --delete "$branch" || true
+            echo "::warning::PR не создан: у токена Actions нет права создавать PR; включите \"Allow GitHub Actions to create and approve pull requests\" или примените таблицу из артефакта parallel-durations вручную."
           fi
