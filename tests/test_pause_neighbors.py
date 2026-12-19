@@ -7,6 +7,7 @@ places_overlap / word_in_place. Все данные синтетические.
 import atexit
 import contextlib
 import copy
+import json
 import os
 import shutil
 import sys
@@ -30,6 +31,7 @@ import quotes  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
 import settings  # noqa: E402
+import support_world_cache as world_cache  # noqa: E402
 import transcript  # noqa: E402
 import workflow  # noqa: E402
 
@@ -252,13 +254,14 @@ def pause_questions(r1_decision=None):
 
 @contextlib.contextmanager
 def pause_files(data=None, questions=None):
-    """Пара файлов стенограммы записи в базе и собранный пакет: (jp, md, версия)."""
-    with tempfile.TemporaryDirectory(dir=_TMP) as temp:
-        root = Path(temp)
+    """Пара файлов стенограммы записи в базе и собранный пакет: (jp, md, версия).
+
+    Одинаковый мир собирается один раз на модуль, а на каждый тест восстанавливается копией."""
+    def build(root):
         db, audio = root / "state.sqlite3", root / "sample.wav"
         audio.write_bytes(b"synthetic")
-        data = copy.deepcopy(data or pause_result())
-        data["file"] = str(audio)
+        prepared = copy.deepcopy(data or pause_result())
+        prepared["file"] = str(audio)
         layout = recordings.document_layout(audio)
         layout["root"].mkdir()
         store = None
@@ -269,16 +272,23 @@ def pause_files(data=None, questions=None):
                 root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
+                    store, db_record.with_place_uids(prepared), audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()),
                     generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                 recordings.materialize_recording(store, rid)
                 jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
                 pack = review_pack.build(jp, copy.deepcopy(pause_questions() if questions is None else questions))
-                yield jp, md, pack.get("version")
             finally:
                 if store:
                     store.close()
+        return jp, md, pack.get("version"), db
+
+    key = ("pause_files", json.dumps(data, ensure_ascii=False, sort_keys=True, default=repr),
+           json.dumps(questions, ensure_ascii=False, sort_keys=True, default=repr))
+    jp, md, version, db = world_cache.prepare(key, build, _TMP).extra
+    with mock.patch.object(settings.paths, "STATE_DB", db), \
+            mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
+        yield jp, md, version
 
 
 class PauseCase(unittest.TestCase):

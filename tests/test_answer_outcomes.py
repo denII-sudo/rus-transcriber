@@ -37,6 +37,7 @@ import core_apply  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
 import settings  # noqa: E402
+import support_world_cache as world_cache  # noqa: E402
 import transcript  # noqa: E402
 
 
@@ -68,9 +69,10 @@ QUESTIONS = [
 
 @contextlib.contextmanager
 def answer_files():
-    """Пара файлов стенограммы в базе и собранный пакет: (jp, md, версия)."""
-    with tempfile.TemporaryDirectory(dir=_TMP) as temp:
-        root = Path(temp)
+    """Пара файлов стенограммы в базе и собранный пакет: (jp, md, версия).
+
+    Одинаковый мир собирается один раз на модуль, а на каждый тест восстанавливается копией."""
+    def build(root):
         db, audio = root / "state.sqlite3", root / "sample.wav"
         audio.write_bytes(b"synthetic")
         data = result_data()
@@ -91,10 +93,16 @@ def answer_files():
                 recordings.materialize_recording(store, rid)
                 jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
                 pack = review_pack.build(jp, copy.deepcopy(QUESTIONS))
-                yield jp, md, pack["version"]
             finally:
                 if store:
                     store.close()
+        return jp, md, pack["version"], db
+
+    key = ("answer_files", json.dumps(result_data(), ensure_ascii=False, sort_keys=True, default=repr))
+    jp, md, version, db = world_cache.prepare(key, build, _TMP).extra
+    with mock.patch.object(settings.paths, "STATE_DB", db), \
+            mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
+        yield jp, md, version
 
 
 class AnswerOutcomeCase(unittest.TestCase):

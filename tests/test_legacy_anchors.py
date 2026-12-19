@@ -38,6 +38,7 @@ import core  # noqa: E402
 import db_record  # noqa: E402
 import review_answers  # noqa: E402
 import core_apply  # noqa: E402
+import support_world_cache as world_cache  # noqa: E402
 import legacy_anchors as LA  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
@@ -143,15 +144,28 @@ def add_recording(db, folder, name, migrated=True, mutate=None, pack=True, new_s
     return jp, md, built["version"], rid
 
 
+_WORLDS = {}
+
+
 @contextlib.contextmanager
 def record(migrated=True, mutate=None, pack=True):
-    """Запись в базе с собранным пакетом (pack=False — без пакета): (jp, md, версия, путь базы, recording_id)."""
-    with tempfile.TemporaryDirectory(dir=_TMP) as temp:
-        db = Path(temp) / "state.sqlite3"
+    """Запись в базе с собранным пакетом (pack=False — без пакета): (jp, md, версия, путь базы, recording_id).
+
+    Одинаковый случай собирается один раз на модуль, а на каждый тест восстанавливается копией:
+    сама сборка записи и пакета от теста не зависит, тест меняет только свою копию."""
+    key = ("record", migrated, pack, None if mutate is None else id(mutate))
+
+    def build(root):
+        db = root / "state.sqlite3"
         with mock.patch.object(settings.paths, "STATE_DB", db), \
                 mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
-            jp, md, version, rid = add_recording(db, temp, "sample.wav", migrated, mutate, pack, new_store=True)
-            yield jp, md, version, db, rid
+            jp, md, version, rid = add_recording(db, root, "sample.wav", migrated, mutate, pack, new_store=True)
+        return jp, md, version, db, rid
+
+    jp, md, version, db, rid = world_cache.prepare(key, build, _TMP).extra
+    with mock.patch.object(settings.paths, "STATE_DB", db), \
+            mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
+        yield jp, md, version, db, rid
 
 
 def mismatches(db, rid):
