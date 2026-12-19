@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import paths  # noqa: E402,F401
+import http_common  # noqa: E402
 import review_pack as P  # noqa: E402
 
 SKELETON = ('<!doctype html><html lang="ru"><head><meta charset="utf-8">'
@@ -40,9 +41,6 @@ SKELETON = ('<!doctype html><html lang="ru"><head><meta charset="utf-8">'
 mimetypes.add_type("audio/mpeg", ".mp3")
 MAX_ANSWER_BYTES = 64 * 1024
 MAX_VOICE_BYTES = 16 * 1024 * 1024
-MAX_DRAIN_BYTES = 1024 * 1024   # слишком большое, но не больше этого тело дочитывается и отбрасывается перед ответом 413
-DRAIN_TIMEOUT = 2               # секунд на всё такое дочитывание вместе (общий срок, а не на одно чтение)
-# Тот же приём — в workflow_page.py (там свои копии констант и _refuse): правя один, смотри и другой.
 
 # Причины, которые страница может показать человеку дословно: в них нет путей, текста ответов и
 # чужих данных. Сообщение с таким началом и подробностями после «:» показывается без подробностей.
@@ -1084,7 +1082,7 @@ def main():
     token = secrets.token_urlsafe(32)
     prefix = f"/{token}/"
 
-    class H(BaseHTTPRequestHandler):
+    class H(http_common.HttpGuard, BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             # URL содержит секрет сессии: не записывать запрос целиком в журнал.
             pass
@@ -1105,56 +1103,9 @@ def main():
             self.end_headers()
             self.wfile.write(b)
 
-        def _length(self):
-            """Объявленная длина тела POST или None, если заголовок неверен или тело идёт частями."""
-            length = self.headers.get("Content-Length", "")
-            if len(length) > 12 or not length.isascii() or not length.isdecimal() or self.headers.get("Transfer-Encoding"):
-                return None
-            return int(length)
-
-        def _refuse(self, code, body):
-            """Ранний отказ на POST, пока тело ещё не прочитано. Закрытие соединения с непрочитанным телом в Windows
-            даёт клиенту сброс (WinError 10053) вместо ответа: браузер видит обрыв, а не отказ. Поэтому объявленное
-            тело до MAX_DRAIN_BYTES дочитывается и отбрасывается, всё вместе не дольше DRAIN_TIMEOUT от начала (общий
-            срок: перед каждым куском сокету ставится остаток), потом идёт ответ; больше, без длины или не пришедшее
-            в срок — отвечаем сразу, соединение закрывается. Тот же приём — в workflow_page.py."""
-            n = self._length()
-            if n and n <= MAX_DRAIN_BYTES:
-                deadline = time.monotonic() + DRAIN_TIMEOUT
-                left = n
-                try:
-                    while left > 0:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        self.connection.settimeout(remaining)
-                        chunk = self.rfile.read1(min(65536, left))
-                        if not chunk:
-                            break
-                        left -= len(chunk)
-                except OSError:
-                    pass
-                self.connection.settimeout(DRAIN_TIMEOUT)     # запись ответа — со своим запасом, не с остатком срока
-            self._send(code, body, close=True)
-
-        def _path(self, post=False):
-            refuse = self._refuse if post else self._send
-            host = f"127.0.0.1:{self.server.server_port}"
-            if self.headers.get("Host") != host:
-                refuse(403, {"error": "недопустимый адрес"})
-                return None
-            if post and self.headers.get("Origin") != f"http://{host}":
-                refuse(403, {"error": "недопустимый источник"})
-                return None
-            u = urlparse(self.path)
-            if not u.path.startswith(prefix):
-                refuse(403, {"error": "недействительная сессия"})
-                return None
-            return u.path[len(prefix):]
-
         def do_GET(self):
             try:
-                u = self._path()
+                u = self._path(prefix)
                 if u is None:
                     return
                 last[0] = time.time()
@@ -1206,7 +1157,7 @@ def main():
                 "Content-Range": f"bytes {start}-{end}/{len(data)}", "Accept-Ranges": "bytes"})
 
         def do_POST(self):
-            u = self._path(post=True)
+            u = self._path(prefix, post=True)
             if u is None:
                 return
             if u not in ("api/answer", "api/voice", "api/apply", "api/preview", "api/plan", "api/event",

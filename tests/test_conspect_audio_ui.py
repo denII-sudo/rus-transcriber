@@ -258,6 +258,15 @@ class ConspectAudioHTTPTests(ConspectAudioUICase):
         self.assertEqual(status, 200)
         self.assertIn("token", prepared)
 
+    def test_clip_tokens_are_bounded(self):
+        self.create_recording()
+        self.save_conspect(self.conspect_payload())
+        place = self.place(self.screen_places(), section_index=0)
+        with mock.patch.object(workflow_page, "CONSPECT_CLIP_TOKENS_MAX", 3):
+            tokens = [self.prepare(place)[1]["token"] for _ in range(5)]
+        self.assertEqual(self.clip(tokens[-1], 0)[0], 200, "свежий токен действует")
+        self.assertEqual(self.clip(tokens[0], 0)[0], 404, "старый вытеснен пределом")
+
     def test_missing_fingerprint_is_strict_refusal_without_cutting(self):
         self.create_recording(audio_sha=None)
         self.save_conspect(self.conspect_payload())

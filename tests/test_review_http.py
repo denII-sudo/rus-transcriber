@@ -275,7 +275,8 @@ class ReviewHTTP(unittest.TestCase):
 
     def test_a_body_that_trickles_in_does_not_hold_the_refusal_longer_than_the_drain_timeout(self):
         # DRAIN_TIMEOUT — общий срок на всё дочитывание, а не на каждое чтение: байт раз в полсекунды не продлевает его
-        from review_page import DRAIN_TIMEOUT, MAX_ANSWER_BYTES
+        from http_common import DRAIN_TIMEOUT
+        from review_page import MAX_ANSWER_BYTES
         started = time.time()
         status = None
         with socket.create_connection(("127.0.0.1", self.url.port), timeout=10) as sock:
@@ -298,7 +299,7 @@ class ReviewHTTP(unittest.TestCase):
         self.assertIn(status, (413, None))                        # ответ, если соединение его ещё принимает
 
     def test_body_over_the_drain_limit_is_refused_at_once_and_not_read(self):
-        from review_page import MAX_DRAIN_BYTES
+        from http_common import MAX_DRAIN_BYTES
         status, headers, _, seconds = self.raw_post("api/answer", MAX_DRAIN_BYTES + 1, [b""])
         self.assertEqual((status, headers["connection"]), (413, "close"))
         self.assertLess(seconds, 1.5)                         # тело, которого никто не ждёт, сервер не дожидается

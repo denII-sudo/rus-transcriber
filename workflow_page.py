@@ -30,6 +30,7 @@ sys.path.insert(0, str(HERE))
 import paths  # noqa: E402,F401
 import core  # noqa: E402
 import core_screen  # noqa: E402  (список записей — напрямую, без переотдачи через core.py)
+import http_common  # noqa: E402
 import llm_provider  # noqa: E402
 import storage  # noqa: E402
 
@@ -40,12 +41,10 @@ SKELETON = ('<!doctype html><html lang="ru"><head><meta charset="utf-8">'
             '[hidden]{display:none!important}</style></head><body>{BODY}</body></html>')
 mimetypes.add_type("audio/mpeg", ".mp3")
 MAX_BODY_BYTES = 64 * 1024
-MAX_DRAIN_BYTES = 1024 * 1024   # отказанное тело до этого размера дочитывается и отбрасывается перед ответом
 CLOUD_TICKET_TTL = 30 * 60      # секунд: билет вопроса об облачной папке (БД-8б (а))
 CLOUD_TICKETS_MAX = 64
-DRAIN_TIMEOUT = 2               # секунд на всё такое дочитывание вместе (общий срок, а не на одно чтение)
 CONSPECT_CLIP_TOKEN_TTL = 10 * 60   # секунд: непрозрачный токен ссылки на звук свёртки (шаг D2)
-# Тот же приём — в review_page.py (там свои копии констант и _refuse): правя один, смотри и другой.
+CONSPECT_CLIP_TOKENS_MAX = 64       # предел числа таких токенов: старые вытесняются, просроченные удаляются при выдаче
 
 
 class ExclusiveHTTPServer(ThreadingHTTPServer):
@@ -246,12 +245,11 @@ def make_server(port):
         now = time.monotonic()
         ticket = secrets.token_urlsafe(16)
         with tickets_lock:
-            for key in [k for k, t in cloud_tickets.items() if t["expires"] < now]:
-                cloud_tickets.pop(key, None)
-            while len(cloud_tickets) >= CLOUD_TICKETS_MAX:
-                cloud_tickets.pop(next(iter(cloud_tickets)))
-            cloud_tickets[ticket] = {"audio": audio, "folder": question["folder"],
-                                     "scopes": list(question["scopes"]), "expires": now + CLOUD_TICKET_TTL}
+            http_common.remember_token(
+                cloud_tickets, ticket,
+                {"audio": audio, "folder": question["folder"],
+                 "scopes": list(question["scopes"]), "expires": now + CLOUD_TICKET_TTL},
+                CLOUD_TICKETS_MAX, now)
         return {**question, "ticket": ticket}
 
     def _take_ticket(ticket):
@@ -265,9 +263,9 @@ def make_server(port):
         now = time.monotonic()
         token = secrets.token_urlsafe(24)
         with clip_tokens_lock:
-            for key in [k for k, t in clip_tokens.items() if t["expires"] < now]:
-                clip_tokens.pop(key, None)
-            clip_tokens[token] = {**selector, "expires": now + CONSPECT_CLIP_TOKEN_TTL}
+            http_common.remember_token(clip_tokens, token,
+                                       {**selector, "expires": now + CONSPECT_CLIP_TOKEN_TTL},
+                                       CONSPECT_CLIP_TOKENS_MAX, now)
         return token
 
     def _clip_token(token):
@@ -293,7 +291,7 @@ def make_server(port):
         return {"conspect_id": conspect_id, "conspect_revision": body["conspect_revision"],
                 "section_index": section_index, "quote_id": quote_id}
 
-    class H(BaseHTTPRequestHandler):
+    class H(http_common.HttpGuard, BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             # URL содержит секрет сессии: не записывать запрос целиком в журнал.
             pass
@@ -314,55 +312,8 @@ def make_server(port):
             self.end_headers()
             self.wfile.write(b)
 
-        def _length(self):
-            """Объявленная длина тела POST или None, если заголовок неверен или тело идёт частями."""
-            length = self.headers.get("Content-Length", "")
-            if len(length) > 12 or not length.isascii() or not length.isdecimal() or self.headers.get("Transfer-Encoding"):
-                return None
-            return int(length)
-
-        def _refuse(self, code, body):
-            """Ранний отказ на POST, пока тело ещё не прочитано. Закрытие соединения с непрочитанным телом в Windows
-            даёт клиенту сброс (WinError 10053) вместо ответа: браузер видит обрыв, а не отказ. Поэтому объявленное
-            тело до MAX_DRAIN_BYTES дочитывается и отбрасывается, всё вместе не дольше DRAIN_TIMEOUT от начала (общий
-            срок: перед каждым куском сокету ставится остаток), потом идёт ответ; больше, без длины или не пришедшее
-            в срок — отвечаем сразу, соединение закрывается. Тот же приём — в review_page.py."""
-            n = self._length()
-            if n and n <= MAX_DRAIN_BYTES:
-                deadline = time.monotonic() + DRAIN_TIMEOUT
-                left = n
-                try:
-                    while left > 0:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        self.connection.settimeout(remaining)
-                        chunk = self.rfile.read1(min(65536, left))
-                        if not chunk:
-                            break
-                        left -= len(chunk)
-                except OSError:
-                    pass
-                self.connection.settimeout(DRAIN_TIMEOUT)     # запись ответа — со своим запасом, не с остатком срока
-            self._send(code, body, close=True)
-
-        def _path(self, post=False):
-            refuse = self._refuse if post else self._send
-            host = f"127.0.0.1:{self.server.server_port}"
-            if self.headers.get("Host") != host:
-                refuse(403, {"error": "недопустимый адрес"})
-                return None
-            if post and self.headers.get("Origin") != f"http://{host}":
-                refuse(403, {"error": "недопустимый источник"})
-                return None
-            u = urlparse(self.path)
-            if not u.path.startswith(prefix):
-                refuse(403, {"error": "недействительная сессия"})
-                return None
-            return u.path[len(prefix):]
-
         def do_GET(self):
-            u = self._path()
+            u = self._path(prefix)
             if u is None:
                 return
             last[0] = time.time()
@@ -466,7 +417,7 @@ def make_server(port):
                 return self._send(500, {"error": core.explain_error(ex)})
 
         def do_POST(self):
-            u = self._path(post=True)
+            u = self._path(prefix, post=True)
             if u is None:
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()

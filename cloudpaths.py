@@ -64,6 +64,7 @@ _NAME_HINTS = (("onedrive", "OneDrive"), ("yandexdisk", "Яндекс Диск")
                ("облако mail.ru", "Облако Mail.ru"), ("cloud mail.ru", "Облако Mail.ru"))
 
 _cache = {}
+_CACHE_MAX = 256   # предел числа путей в кэше: давние вытесняются, ответ от этого не меняется, только пересчитывается
 
 
 def clear_cache():
@@ -379,13 +380,17 @@ def classify(path):
         return early
     resolved = _absolute(path)
     key = _norm(resolved)
-    if key in _cache:
-        return dict(_cache[key])
+    cached = _cache.pop(key, None)
+    if cached is not None:
+        _cache[key] = cached             # недавно спрошенный путь — в конец, чтобы вытеснялись давние
+        return dict(cached)
     try:
         result = _classify_windows(resolved)
     except Exception:                    # детектор не должен ломать вызывающего: неизвестно — без предупреждения
         result = _result(UNKNOWN)
     if result["kind"] != UNKNOWN:
+        while len(_cache) >= _CACHE_MAX:
+            _cache.pop(next(iter(_cache)), None)
         _cache[key] = result
     return dict(result)
 

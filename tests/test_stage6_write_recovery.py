@@ -110,6 +110,23 @@ class ConspectRecovery(unittest.TestCase):
             self.assertEqual(process.returncode, 0, stderr)
             self.assertIn("acquired", stdout)
 
+    def test_thread_locks_are_bounded_and_a_held_lock_survives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            with patch.object(conspect, "_LOCKS_MAX", 4):
+                for i in range(20):
+                    with conspect.write_lock(base / f"item{i}.json"):
+                        pass
+                self.assertLessEqual(len(conspect._thread_locks), conspect._LOCKS_MAX, "рост ограничен пределом")
+                with conspect.write_lock(base / "held.json"):
+                    held = os.path.normcase(str((base / "held.json").resolve()))
+                    for i in range(20):
+                        with conspect.write_lock(base / f"other{i}.json"):
+                            pass
+                    self.assertIn(held, conspect._thread_locks, "блокировку, которую держат, не убирают")
+                    with conspect.write_lock(base / "held.json"):
+                        pass                       # вложенный вызов того же потока не блокирует сам себя
+
     def test_concurrent_creators_do_not_overwrite_one_another(self):
         """Два процесса создают конспект с одним названием: в базе один создаёт, второй получает отказ «уже есть»."""
         with tempfile.TemporaryDirectory() as directory:

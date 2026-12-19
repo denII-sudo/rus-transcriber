@@ -43,8 +43,23 @@ import quotes as Q
 SLOT = re.compile(r"\{\{([qu]):(\d+)\}\}")
 SLOT_MARKS = ("{{q:", "{{u:")           # служебные знаки шаблона: в тексте ответа модели их быть не может
 _locks_guard = threading.Lock()
-_thread_locks = {}
+_thread_locks = {}          # ключ пути → [RLock, сколько вызовов им пользуется]
+_LOCKS_MAX = 64             # предел числа блокировок: простаивающие сверх предела убираются
 _held_locks = threading.local()
+
+
+def _lock_for(key):
+    """RLock для пути; счётчик пользователей не даёт убрать блокировку, пока её держат или ждут."""
+    entry = _thread_locks.get(key)
+    if entry is None:
+        entry = _thread_locks[key] = [threading.RLock(), 0]
+    entry[1] += 1
+    if len(_thread_locks) > _LOCKS_MAX:
+        for old in [k for k, e in _thread_locks.items() if e[1] == 0 and k != key]:
+            del _thread_locks[old]
+            if len(_thread_locks) <= _LOCKS_MAX:
+                break
+    return entry
 
 
 @contextmanager
@@ -53,23 +68,28 @@ def write_lock(json_path):
     import jobslots
     key = os.path.normcase(str(Path(json_path).resolve()))
     with _locks_guard:
-        lock = _thread_locks.setdefault(key, threading.RLock())
-    with lock:
-        held = getattr(_held_locks, "keys", None)
-        if held is None:
-            held = _held_locks.keys = set()
-        if key in held:
-            yield
-            return
-        path = Path(key + ".conspect.lock")
-        with path.open("a+b") as f:
-            while not jobslots._try_lock(f):
-                time.sleep(0.1)
-            held.add(key)
-            try:
+        entry = _lock_for(key)
+    lock = entry[0]
+    try:
+        with lock:
+            held = getattr(_held_locks, "keys", None)
+            if held is None:
+                held = _held_locks.keys = set()
+            if key in held:
                 yield
-            finally:
-                held.remove(key)
+                return
+            path = Path(key + ".conspect.lock")
+            with path.open("a+b") as f:
+                while not jobslots._try_lock(f):
+                    time.sleep(0.1)
+                held.add(key)
+                try:
+                    yield
+                finally:
+                    held.remove(key)
+    finally:
+        with _locks_guard:
+            entry[1] -= 1
 
 
 def _digest(value):

@@ -326,6 +326,19 @@ class TestClassify(unittest.TestCase):
             self.assertEqual(inner.call_count, 2)
 
     @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_cache_size_is_bounded_and_recent_paths_survive(self):
+        base = Path(_DATA_TMP)
+        with mock.patch.object(cloudpaths, "_classify_windows",
+                               return_value={"kind": "local", "client": None, "basis": None}):
+            for i in range(cloudpaths._CACHE_MAX + 5):
+                cloudpaths.classify(base / f"sub{i}" / "data")
+            self.assertEqual(len(cloudpaths._cache), cloudpaths._CACHE_MAX, "рост ограничен пределом")
+            oldest = next(iter(cloudpaths._cache))
+            self.assertEqual(cloudpaths.classify(Path(oldest))["kind"], "local", "ответ не меняется")
+            cloudpaths.classify(base / "one-more")
+            self.assertIn(oldest, cloudpaths._cache, "недавно спрошенный путь не вытесняется")
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
     def test_incomplete_answer_is_not_cached_t268_3(self):
         answers = [{"kind": "unknown", "client": None, "basis": "incomplete"},
                    {"kind": "cloud", "client": "OneDrive", "basis": "tag"}]
