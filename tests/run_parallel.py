@@ -42,6 +42,12 @@
 тестам независимо от `-v`. Каждая группа по завершении печатает строку с числом тестов, секундами и остатком групп.
 `--modules-file ФАЙЛ` запускает только названные модули (по одному в строке; выборка PR — `tests/select_tests.py`).
 Сверка с `discover` при этом прежняя: весь список модулей и число тестов каждого запущенного модуля.
+
+`--module-timeout СЕК` (по умолчанию 900, 0 — без предела) ограничивает каждый модуль отдельно: модуль идёт своим
+процессом с `faulthandler`, и зависший убивается с дампом стека, а остальные модули группы продолжаются.
+`--flaky-list ФАЙЛ` (по умолчанию `tests/flaky_modules.json`) повторяет модуль из списка один раз после падения:
+прошёл — прогон зелёный с пометкой «повтор после флейка: … прошёл», упал снова — красный. Список — JSON
+`{"modules": [...]}` или список строк; нет файла — повторов нет.
 """
 import argparse
 import fnmatch
@@ -64,12 +70,29 @@ REPO = TESTS.parent
 PATTERN = "test*.py"                  # как у `unittest discover` по умолчанию
 MAX_JOBS = 4
 GROUP_TIMEOUT = 900                   # секунд на группу; предел CI — 20 минут на всё задание
+MODULE_TIMEOUT = 900                  # секунд на модуль внутри группы; зависший модуль убивается с дампом стека
+FLAKY_FILE = "flaky_modules.json"      # список модулей для одного повтора после падения (рядом с этим файлом)
 SUMMARY_RAN = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s\s*$", re.M)
 SUMMARY_STATUS = re.compile(r"^(OK|FAILED)(?: \((.*)\))?\s*$", re.M)
 # класс или модуль, пропущенный целиком (SkipTest в setUpClass/setUpModule): unittest не засчитывает их тесты в «Ran»
 SETUP_SKIPPED = re.compile(r"(setUpClass|setUpModule) \(([\w.]+)\) \.\.\. skipped")
 DURATION_LINE = re.compile(r"(?:^|\s)(\d+\.\d+)s\s+\S+ \(([\w.]+)\)\s*$", re.M)
 DATA_SUBDIR = "data"                  # папка данных группы внутри её TEMP
+TIMEOUT_MARK = "Timeout ("
+
+# Один модуль в своём процессе: предел времени ставится до загрузки (импорт, фикстуры, тесты) и по превышении
+# faulthandler печатает стек и завершает процесс (exit=True). Аргументы: предел модуля в секундах (0 — без
+# предела), печатать длительности (1/0), имя модуля.
+MODULE_CODE = r'''
+import faulthandler, runpy, sys
+timeout = float(sys.argv[1])
+durations = int(sys.argv[2])
+name = sys.argv[3]
+if timeout > 0:
+    faulthandler.dump_traceback_later(timeout, repeat=False, exit=True)
+sys.argv = ["unittest", "-v", name] + (["--durations", "0"] if durations else [])
+runpy.run_module("unittest", run_name="__main__")
+'''
 
 
 def default_jobs():
@@ -108,6 +131,21 @@ def load_table(path):
     """-> (секунды по модулям, списки модулей, которые держать в одной группе)."""
     data = _read_table(path)
     return _seconds(data.get("modules")), [list(g) for g in (data.get("together") or []) if isinstance(g, list)]
+
+
+def load_flaky(path):
+    """Модули для одного повтора после падения: JSON {"modules": [...]} или список строк.
+
+    Нет файла или он испорчен — пусто (повтор просто не включается): обычный прогон из-за этого не падает."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if isinstance(data, dict):
+        data = data.get("modules") or []
+    if not isinstance(data, list):
+        return set()
+    return {m for m in data if isinstance(m, str) and m}
 
 
 def plan_groups(modules, seconds, jobs, together=(), seed=None):
@@ -269,6 +307,12 @@ def group_env(sandbox, tests_dir):
     return env, temp
 
 
+def module_command(py, module, want_times, module_timeout):
+    """Команда одного модуля: unittest по имени плюс предел времени и дамп стека (faulthandler)."""
+    return [py, "-B", "-X", "faulthandler", "-c", MODULE_CODE, str(module_timeout),
+            "1" if want_times else "0", module]
+
+
 def spawn(argv, cwd, env):
     kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {"start_new_session": True}
     return subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -407,6 +451,13 @@ def failed_modules_of(bad_runs, known):
     return sorted(names)
 
 
+def timed_out_module(r):
+    """Имя модуля, если его процесс завершился по пределу времени (faulthandler напечатал дамп стека), иначе None."""
+    if r.summary is not None or TIMEOUT_MARK not in r.output or not r.modules:
+        return None
+    return r.modules[0]
+
+
 def shown_output(r, verbose):
     """Вывод группы для людей: без строк «… ok» подробного режима, который включён ради сверки (иначе — как есть)."""
     if verbose:
@@ -442,6 +493,11 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
                     help="случайный порядок модулей внутри групп (состав групп не меняется); без числа — seed выбирается и печатается")
     ap.add_argument("--sequential", action="store_true", help="один процесс: unittest discover -s tests")
     ap.add_argument("--timeout", type=int, default=GROUP_TIMEOUT, help="секунд на группу (по умолчанию %(default)s)")
+    ap.add_argument("--module-timeout", type=int, default=MODULE_TIMEOUT,
+                    help="секунд на модуль внутри группы, 0 — без предела (по умолчанию %(default)s): зависший модуль "
+                         "убивается с дампом стека")
+    ap.add_argument("--flaky-list", metavar="ФАЙЛ",
+                    help=f"список модулей для одного повтора после падения (по умолчанию tests/{FLAKY_FILE})")
     ap.add_argument("--table", help="таблица длительностей модулей (по умолчанию tests/parallel_durations.json)")
     ap.add_argument("--update-table", action="store_true", help="записать длительности модулей этого запуска в таблицу")
     ap.add_argument("--table-from", metavar="ЖУРНАЛ", help="пересчитать таблицу из сохранённого вывода запуска с "
@@ -504,6 +560,7 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     py = sys.executable
 
     seconds, together = load_table(table_path)
+    flaky = load_flaky(Path(args.flaky_list) if args.flaky_list else tests_dir / FLAKY_FILE)
     if args.table_from:
         times = test_durations(Path(args.table_from).read_text(encoding="utf-8", errors="replace"))
         if not times:
@@ -549,53 +606,84 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     tree_before = tree_state(repo)
     want_times = args.update_table or args.durations or bool(args.durations_out)
     extra = (["-v"] if args.verbose else []) + (["--durations", "0"] if want_times else [])
-    runs, counter, clean = [], None, False
+    runs, retries, counter, clean = [], [], None, False
     try:
         if args.sequential:
             runs.append(Run("seq", [py, "-B", "-m", "unittest", "discover", "-s", "tests", *extra], repo, tests_dir, root,
                             modules, args.verbose, say))
-        else:
-            for i, g in enumerate(groups, 1):
-                runs.append(Run(f"g{i}", [py, "-B", "-m", "unittest", *([] if args.verbose else ["-v"]), *extra, *g], repo, tests_dir, root, g,
-                                args.verbose, say))
         if not args.sequential and not args.no_count:
             counter = Run("count", [py, "-B", "-c", COUNT_CODE], repo, tests_dir, root, [], False, say)
         started = time.time()
         if seed is not None:
             say(f"порядок модулей в группах: seed={seed} (повтор: python -B tests/run_parallel.py --jobs {len(groups)} --shuffle {seed})")
-        say(f"запуск: {'последовательно, один процесс' if args.sequential else f'{len(runs)} групп(ы) параллельно'}"
+        say(f"запуск: {'последовательно, один процесс' if args.sequential else f'{len(groups)} групп(ы) параллельно'}"
             f", модулей {len(modules)}" + (f" из {len(all_modules)} (выборка)" if modules != all_modules else ""))
-        for r in runs:
-            r.start()
-            say(f"{r.label}: начата" + ("" if args.sequential else f", модулей {len(r.modules)}"))
         if counter:
             counter.start()
         deadline = started + args.timeout
-        pending = list(runs)
-        while pending:                              # строка прогресса — в порядке завершения, не запуска
-            now = time.time()
-            ready = [r for r in pending if r.proc.poll() is not None] or (pending if now >= deadline else [])
-            for r in ready:
-                pending.remove(r)
-                r.wait(deadline)
-                s = r.summary
-                say(f"{r.label}: " + ("не уложилась в %d с, убита" % args.timeout if r.timed_out else
-                                      "нет итоговой строки unittest" if not s else
-                                      f"Ran {s['ran']} за {s['seconds']:.1f} с, {'OK' if s['ok'] else 'FAILED'}")
-                    + f" (по часам {r.seconds:.1f} с); осталось групп: {len(pending)}")
-            if pending and not ready:
-                time.sleep(0.2)
+
+        def report(r, left):
+            s = r.summary
+            say(f"{r.label}: " + ("не уложилась в %d с, убита" % args.timeout if r.timed_out else
+                                  "нет итоговой строки unittest" if not s else
+                                  f"Ran {s['ran']} за {s['seconds']:.1f} с, {'OK' if s['ok'] else 'FAILED'}")
+                + f" (по часам {r.seconds:.1f} с); осталось групп: {left}")
+
+        if args.sequential:
+            r = runs[0]
+            r.start()
+            say("seq: начата")
+            r.wait(deadline)
+            report(r, 0)
+        else:
+            # Группа — очередь модулей на один слот: каждый модуль идёт своим процессом (свой предел времени и
+            # дамп стека), а следующая группа не ждёт зависший модуль дольше его предела.
+            queues = {i: list(g) for i, g in enumerate(groups, 1)}
+            numbers, active = dict.fromkeys(queues, 0), {}
+
+            def launch(i):
+                module = queues[i].pop(0)
+                numbers[i] += 1
+                label = f"g{i}" if numbers[i] == 1 else f"g{i}-{numbers[i]}"
+                r = Run(label, module_command(py, module, want_times, args.module_timeout),
+                        repo, tests_dir, root, [module], args.verbose, say)
+                runs.append(r)
+                active[i] = r
+                r.start()
+                say(f"{label}: начата, модуль {module}")
+
+            for i in queues:
+                launch(i)
+            while active:                           # строка прогресса — в порядке завершения, не запуска
+                now = time.time()
+                ready = [i for i, r in active.items() if r.proc.poll() is not None] or (
+                    list(active) if now >= deadline else [])
+                for i in ready:
+                    r = active.pop(i)
+                    r.wait(deadline)
+                    if queues[i]:
+                        launch(i)
+                    report(r, len(active))
+                if active and not ready:
+                    time.sleep(0.2)
         if counter:
             counter.wait(time.time() + args.timeout)
         wall = time.time() - started
 
         # сверки
+        retry_timeouts = []                     # модули, упавшие по пределу времени и стоящие в списке флейков
         totals = dict.fromkeys(("ran", "failures", "errors", "skipped", "expected", "unexpected"), 0)
         for r in runs:
             if r.timed_out:
                 problems.append(f"{r.label}: превышен срок {args.timeout} с, группа убита")
             elif not r.summary:
-                problems.append(f"{r.label}: нет итоговой строки unittest (процесс вылетел или вывод оборван)")
+                hung = timed_out_module(r)
+                if hung and hung in flaky:         # сообщение решает повтор: прошёл — нарушения нет
+                    retry_timeouts.append((r, hung))
+                else:
+                    problems.append(f"{r.label}: модуль {hung} не уложился в {args.module_timeout} с, дамп стека в выводе"
+                                    if hung else
+                                    f"{r.label}: нет итоговой строки unittest (процесс вылетел или вывод оборван)")
             else:
                 for k in totals:
                     totals[k] += r.summary[k]
@@ -646,7 +734,34 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
                 "".join(f"{secs:.3f} {test_id}\n" for test_id, secs in sorted(times.items(), key=lambda kv: (-kv[1], kv[0]))),
                 encoding="utf-8", newline="\n")
             say(f"секунды по тестам записаны: {args.durations_out}")
-        failed_modules = failed_modules_of(bad, modules)
+        recovered = set()
+        if flaky:                                  # известный флейк: один повтор отдельным процессом, второй провал остаётся красным
+            for r in list(bad):
+                suspects = failed_modules_of([r], modules) if r.summary else list(r.modules)
+                for name in sorted(set(suspects) & flaky):
+                    retry = Run(f"{r.label}-retry-{name}", module_command(py, name, want_times, args.module_timeout),
+                                repo, tests_dir, root, [name], args.verbose, say)
+                    retries.append(retry)
+                    retry.start()
+                    retry.wait(time.time() + args.timeout)
+                    passed = bool(retry.summary and retry.summary["ok"] and retry.returncode == 0)
+                    say(f"повтор после флейка: {name} " + ("прошёл" if passed else "упал снова, итог красный"))
+                    if passed:
+                        recovered.add(name)
+                    else:
+                        say(f"===== {name}: вывод повтора =====")
+                        say(shown_output(retry, args.verbose).rstrip("\n"))
+            for r in list(bad):
+                suspects = failed_modules_of([r], modules) if r.summary else list(r.modules)
+                if suspects and set(suspects) <= recovered:
+                    bad.remove(r)
+                    if r.summary:                  # первый круг зачёл падения в итог: снимаем только их
+                        for key in ("failures", "errors"):
+                            totals[key] -= r.summary[key]
+        for r, hung in retry_timeouts:
+            if hung not in recovered:
+                problems.append(f"{r.label}: модуль {hung} не уложился в {args.module_timeout} с, дамп стека в выводе")
+        failed_modules = [m for m in failed_modules_of(bad, modules) if m not in recovered]
         if args.update_table and not bad and not problems:
             times = {}
             for r in runs:
@@ -687,7 +802,7 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
         clean = not failed
         return 1 if failed else 0
     finally:
-        for r in runs + ([counter] if counter else []):    # Ctrl-C или исключение: группы не остаются работать
+        for r in runs + retries + ([counter] if counter else []):    # Ctrl-C или исключение: группы не остаются работать
             if r.proc is not None and r.proc.poll() is None:
                 kill_tree(r.proc)
         if clean:

@@ -1,0 +1,6 @@
+{
+ "modules": [
+  "test_recordings"
+ ],
+ "_note": "Модуль повторяется один раз после падения (tests/run_parallel.py --flaky-list, docs/guide-tests.md). Вносить только известные флейки с доказательством (private ops research/); второй провал остаётся красным. test_recordings: известный Linux-флейк worker/SQLite, на Windows не воспроизведён."
+}
