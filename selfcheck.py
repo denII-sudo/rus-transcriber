@@ -13,16 +13,19 @@ import importlib.util
 import json
 import os
 import platform
+import queue
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path, PureWindowsPath
 
 HERE = Path(__file__).resolve().parent
 TESTS_TIMEOUT = 720            # 12 мин: предел, о котором пишет шаг 11 install.ps1 (решение владельца 24.11.2026)
 SMOKE_TIMEOUT = 120           # предел одной части смоука установки (короткая проверка среды, шаг 11)
+SERVER_TIMEOUT = 60          # предел обмена со MCP-сервером: импорт и ответ на два запроса с запасом
 JOBS_ENV = "RT_SELFCHECK_JOBS"  # число процессов с тестами: 1 — по-старому, одним процессом; без значения — по ядрам (до 4)
 GROUP_MARGIN = 60              # запас: группы запускателя должны закончиться (и быть убиты) раньше предела самопроверки
 MORPH_SAMPLE = ["Если", "Есть", "Тетрадями", "Quartzline", "Москва"]
@@ -418,11 +421,10 @@ def _smoke_env(root):
                 PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
 
 
-def _run_smoke(cmd, env, timeout, input_text=None):
-    """Запуск части смоука с закрытым (или заданным) вводом и своим текстовым выводом."""
-    return subprocess.run(cmd, cwd=str(HERE), env=env, input=input_text, text=True, encoding="utf-8",
-                          errors="replace", capture_output=True, timeout=timeout,
-                          stdin=subprocess.DEVNULL if input_text is None else None,
+def _run_smoke(cmd, env, timeout):
+    """Запуск части смоука с закрытым вводом и своим текстовым выводом."""
+    return subprocess.run(cmd, cwd=str(HERE), env=env, text=True, encoding="utf-8",
+                          errors="replace", capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
                           creationflags=0x08000000 if os.name == "nt" else 0)
 
 
@@ -485,31 +487,106 @@ SERVER_INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                           "clientInfo": {"name": "install-smoke", "version": "1"}}}
 SERVER_READY = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 SERVER_TOOLS = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+SERVER_CODE = "import server; server.mcp.run()"
 
 
-def run_server_smoke(root, timeout=SMOKE_TIMEOUT):
-    """Старт и останов MCP-сервера: ответы на initialize и tools/list, затем выход по концу ввода.
-    Запускается как `import server; server.mcp.run()` на временной папке данных: без авторезерва
-    и записи в настоящую папку данных."""
-    payload = "\n".join(json.dumps(m) for m in (SERVER_INIT, SERVER_READY, SERVER_TOOLS)) + "\n"
+def _read_lines(stream, lines):
+    """Читатель одного потока сервера: строки в очередь, конец потока закрывает её."""
     try:
-        r = _run_smoke([sys.executable, "-B", "-c", "import server; server.mcp.run()"],
-                       _smoke_env(root), timeout, input_text=payload)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"сервер не остановился за {timeout} с"}
+        for line in stream:
+            lines.put(line)
+    except (OSError, ValueError):
+        pass
+    finally:
+        lines.put(None)
+
+
+def run_server_smoke(root, timeout=SERVER_TIMEOUT):
+    """Старт и останов MCP-сервера пошаговым обменом: initialize → ответ id 1 → notifications/initialized →
+    tools/list → ответ id 2, и только потом закрывается stdin. Чтение с общим пределом по времени: зависший
+    сервер не держит установку. Запускается как `import server; server.mcp.run()` на временной папке данных:
+    без авторезерва и записи в настоящую папку данных."""
+    env = _smoke_env(root)
+    try:
+        proc = subprocess.Popen([sys.executable, "-B", "-c", SERVER_CODE], cwd=str(HERE), env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace",
+                                creationflags=0x08000000 if os.name == "nt" else 0)
     except OSError as ex:
-        return {"ok": False, "error": f"не удалось запустить сервер: {ex}"[:300]}
-    answers = {}
-    for line in r.stdout.splitlines():
-        try:
-            message = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(message, dict) and message.get("id") in (1, 2):
-            answers[message["id"]] = message
-    ok = (r.returncode == 0 and "result" in answers.get(1, {}) and "result" in answers.get(2, {}))
-    return {"ok": ok, "initialize": "result" in answers.get(1, {}), "tools": "result" in answers.get(2, {}),
-            "error": None if ok else ((r.stderr or r.stdout).strip()[-500:] or f"код {r.returncode}")}
+        return {"ok": False, "initialize": False, "tools": False, "error": f"не удалось запустить сервер: {ex}"[:300]}
+    out_lines, err_lines = queue.Queue(), queue.Queue()
+    readers = [threading.Thread(target=_read_lines, args=(proc.stdout, out_lines), daemon=True),
+               threading.Thread(target=_read_lines, args=(proc.stderr, err_lines), daemon=True)]
+    for reader in readers:
+        reader.start()
+    stderr_text = []
+
+    def drain_errors():
+        while True:
+            try:
+                line = err_lines.get_nowait()
+            except queue.Empty:
+                return
+            if line is None:
+                return
+            stderr_text.append(line)
+
+    deadline = time.time() + timeout
+
+    def send(message):
+        proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.flush()
+
+    def answer(wanted):
+        """Ответ сервера с нужным id до общего предела; None — не дождались."""
+        while time.time() < deadline:
+            try:
+                line = out_lines.get(timeout=min(5.0, max(0.1, deadline - time.time())))
+            except queue.Empty:
+                if proc.poll() is not None and out_lines.empty():
+                    return None
+                continue
+            if line is None:
+                return None
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get("id") == wanted:
+                return message
+        return None
+
+    first = second = None
+    reason = None
+    try:
+        send(SERVER_INIT)
+        first = answer(1)
+        if first is None or "result" not in first:
+            reason = f"сервер не ответил на initialize за {timeout} с"
+        else:
+            send(SERVER_READY)
+            send(SERVER_TOOLS)
+            second = answer(2)
+            if second is None or "result" not in second:
+                reason = f"сервер не ответил на tools/list за {timeout} с"
+    except (OSError, ValueError) as ex:
+        reason = f"обмен с сервером прервался: {type(ex).__name__}: {ex}"[:300]
+    ok = "result" in (first or {}) and "result" in (second or {})
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10 if ok else 2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    for reader in readers:
+        reader.join(timeout=2)
+    drain_errors()
+    errors = "".join(stderr_text).strip()[-500:]
+    return {"ok": ok, "initialize": "result" in (first or {}), "tools": "result" in (second or {}),
+            "error": None if ok else (reason or "нет ответа") + (f"; stderr: {errors}" if errors else "")}
 
 
 def run_runtime_smoke():

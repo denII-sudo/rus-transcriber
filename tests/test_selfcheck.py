@@ -1,5 +1,4 @@
 import io
-import json
 import shutil
 import sys
 import tempfile
@@ -33,6 +32,44 @@ ModuleNotFoundError: No module named 'nope'
 Ran 5 tests in 0.012s
 
 FAILED (failures=1, errors=1, skipped=2)
+"""
+
+
+FAKE_SERVER = """\
+import json, sys, threading
+def answer(message):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {}}) + "\\n")
+    sys.stdout.flush()
+class MCP:
+    def run(self):
+        line = sys.stdin.readline()
+        if not line:
+            return
+        answer(json.loads(line))
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                return
+            message = json.loads(line)
+            if message.get("id") == 2:
+                # старый код закрывал stdin сразу после отправки: чтение вернётся до ответа
+                seen = {}
+                reader = threading.Thread(target=lambda: seen.update(data=sys.stdin.readline()), daemon=True)
+                reader.start(); reader.join(1.0)
+                if not reader.is_alive():
+                    return
+                answer(message)
+                return
+mcp = MCP()
+"""
+
+HANGING_SERVER = """\
+import sys, time
+line = sys.stdin.readline()
+print('{"jsonrpc": "2.0", "id": 1, "result": {}}', flush=True)
+sys.stdin.readline()
+print("boom: tools/list not answered", file=sys.stderr, flush=True)
+time.sleep(60)
 """
 
 
@@ -429,7 +466,7 @@ class InstallSmokeTests(unittest.TestCase):
     def test_import_smoke_runs_the_key_modules_without_bytecode(self):
         seen = {}
 
-        def run(cmd, env, timeout, input_text=None):
+        def run(cmd, env, timeout):
             seen.update(cmd=cmd, env=env)
             return mock.Mock(returncode=0, stdout="", stderr="")
 
@@ -448,21 +485,31 @@ class InstallSmokeTests(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertIn("No module named 'mcp'", r["error"])
 
-    def test_server_smoke_needs_answers_to_initialize_and_tools(self):
-        lines = (json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "x"}}}) + "\n" +
-                 json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}) + "\n")
-        with mock.patch.object(selfcheck, "_run_smoke", return_value=mock.Mock(returncode=0, stdout=lines, stderr="")):
-            r = selfcheck.run_server_smoke(self.root)
-        self.assertTrue(r["ok"])
+    def test_server_smoke_waits_for_tools_answer_before_closing_stdin(self):
+        # Поддельный stdio-сервер: на tools/list проверяет, что stdin ещё открыт (чтение блокируется), и
+        # отвечает только тогда. Старый код закрывал stdin сразу и ответа не получал.
+        fake = self.root / "fake"
+        fake.mkdir()
+        (fake / "server.py").write_text(FAKE_SERVER, encoding="utf-8")
+        with mock.patch.object(selfcheck, "HERE", fake):
+            r = selfcheck.run_server_smoke(self.root / "server-sandbox", timeout=20)
+        self.assertTrue(r["ok"], r)
         self.assertTrue(r["initialize"] and r["tools"])
-        only_init = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}) + "\n"
-        with mock.patch.object(selfcheck, "_run_smoke", return_value=mock.Mock(returncode=0, stdout=only_init, stderr="")):
-            r = selfcheck.run_server_smoke(self.root)
+
+    def test_server_smoke_refuses_a_hanging_server_by_deadline_and_keeps_stderr(self):
+        fake = self.root / "hanging"
+        fake.mkdir()
+        (fake / "server.py").write_text(HANGING_SERVER, encoding="utf-8")
+        with mock.patch.object(selfcheck, "HERE", fake):
+            r = selfcheck.run_server_smoke(self.root / "hang-sandbox", timeout=1)
         self.assertFalse(r["ok"])
+        self.assertTrue(r["initialize"])
         self.assertFalse(r["tools"])
+        self.assertIn("tools/list", r["error"])
+        self.assertIn("boom", r["error"])
 
     def _database_run(self, active_code=0, active_out='{"ok": true, "case": "ready", "message": "ok"}'):
-        def run(cmd, env, timeout, input_text=None):
+        def run(cmd, env, timeout):
             if cmd[-1] == "--check":
                 return mock.Mock(returncode=active_code, stdout=active_out, stderr="")
             return mock.Mock(returncode=0, stdout='{"ok": true, "integrity": "ok"}', stderr="")
