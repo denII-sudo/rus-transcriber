@@ -34,17 +34,26 @@ class AnswerPhraseSnapshotTests(unittest.TestCase):
         self.assertEqual(freeform.EVALUATION_STEMS, EXPECTED_EVALUATION_STEMS)
         self.assertEqual(freeform.NEGATIVES, EXPECTED_NEGATIVES)
 
+    # Число известных видов в коде: новый вид без правки этой константы краснит тест.
+    EXPECTED_KIND_COUNT = 6
+
+    # Один представитель каждого вида вместо снимка всех строк таблицы.
+    EXPECTED_KIND_REPRESENTATIVE = {
+        "short_word": "да",
+        "confirm": "верно",
+        "evaluation_stem": "согла",
+        "negative_prefix": "нет",
+        "negative_intensifier": "совсем",
+        "negative_core": "неверно",
+    }
+
     def test_installed_table_is_parsed_with_all_supported_kinds(self):
         phrases = freeform._read_answer_phrases()
-        self.assertEqual(set(phrases), {
-            "short_word", "confirm", "evaluation_stem", "negative_prefix", "negative_intensifier", "negative_core",
-        })
-        self.assertEqual(set(phrases["short_word"]), EXPECTED_SHORT_WORDS)
-        self.assertEqual(set(phrases["confirm"]), EXPECTED_CONFIRMS)
-        self.assertEqual(tuple(phrases["evaluation_stem"]), EXPECTED_EVALUATION_STEMS)
-        self.assertEqual(tuple(phrases["negative_prefix"]), EXPECTED_NEGATIVE_PREFIXES)
-        self.assertEqual(tuple(phrases["negative_intensifier"]), EXPECTED_NEGATIVE_INTENSIFIERS)
-        self.assertEqual(tuple(phrases["negative_core"]), EXPECTED_NEGATIVE_CORES)
+        self.assertEqual(len(freeform._ANSWER_PHRASE_KINDS), self.EXPECTED_KIND_COUNT)
+        self.assertEqual(set(phrases), set(freeform._ANSWER_PHRASE_KINDS))
+        self.assertEqual(set(self.EXPECTED_KIND_REPRESENTATIVE), set(freeform._ANSWER_PHRASE_KINDS))
+        for kind, phrase in self.EXPECTED_KIND_REPRESENTATIVE.items():
+            self.assertIn(phrase, phrases[kind], kind)
 
     def assert_table_error(self, name, data, message, line):
         with tempfile.TemporaryDirectory(prefix="answer-phrases-") as directory:

@@ -1175,6 +1175,23 @@ class BackendSelectionTests(unittest.TestCase):
                     recordings.open_for_document(document)
 
     def test_worker_main_creates_sqlite_result_with_synthetic_pipeline(self):
+        if os.environ.get("RT_TEST_RECORDING_WORKER_CHILD") != "1":
+            # unittest discover shares module globals across thousands of tests. Run this integration path in a
+            # fresh interpreter so unrelated test workers cannot observe its temporary STATE_DB patch. The child
+            # still calls worker.main() directly and exercises the same recording APIs.
+            repo = Path(__file__).resolve().parents[1]
+            env = dict(os.environ, RT_TEST_RECORDING_WORKER_CHILD="1")
+            python_path = [str(repo / "tests"), str(repo)]
+            if env.get("PYTHONPATH"):
+                python_path.append(env["PYTHONPATH"])
+            env["PYTHONPATH"] = os.pathsep.join(python_path)
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "unittest",
+                 "test_recordings.BackendSelectionTests.test_worker_main_creates_sqlite_result_with_synthetic_pipeline"],
+                cwd=repo, env=env, capture_output=True, text=True, timeout=180)
+            self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
+            return
+
         import worker
         import voices
         import tmpfiles

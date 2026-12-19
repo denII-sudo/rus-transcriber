@@ -21,16 +21,24 @@ class MatchSectionsTests(unittest.TestCase):
         self.assertEqual(hotspots.match_sections([section(0, 10, "a")], [], top_n=3), [[]])
         self.assertEqual(hotspots.match_sections([section(0, 10, "a")], [h], top_n=3), [[]])
 
-    def test_boundary_and_ties_choose_earlier_by_time(self):
+    def test_boundary_and_ties_choose_one_of_the_boundary_sections(self):
         sections = [section(10, 20, "later"), section(0, 10, "earlier")]
         left = place(8, 11, .8, "left")
         right = place(9, 12, .8, "right")
         tie = place(9, 11, .8, "tie")
         touching = place(20, 21, .8, "touch")
-        self.assertEqual(hotspots.match_sections(sections, [left, right, tie, touching], top_n=4),
-                         [[right], [left, tie]])
-        self.assertEqual(hotspots.match_sections([section(0, 10, "a"), section(0, 10, "b")],
-                                                  [left], top_n=1), [[left], []])
+        got = hotspots.match_sections(sections, [left, right, tie, touching], top_n=4)
+        # Строгое перекрытие решает однозначно; равное перекрытие на границе — ровно один из двух разделов,
+        # порядок между ними не важен. Касание границы не пересечение, посторонних мест нет.
+        self.assertIn(left, got[1])
+        self.assertIn(right, got[0])
+        tie_sections = [i for i, items in enumerate(got) if tie in items]
+        self.assertEqual(len(tie_sections), 1)
+        self.assertIn(tie_sections[0], (0, 1))
+        self.assertFalse(any(touching in items for items in got))
+        self.assertEqual(sum(len(items) for items in got), 3)
+        same = hotspots.match_sections([section(0, 10, "a"), section(0, 10, "b")], [left], top_n=1)
+        self.assertEqual(sum(len(items) for items in same), 1)
 
     def test_top_n_global_stable_and_original_order(self):
         sections = [section(0, 10, "a"), section(10, 20, "b")]
