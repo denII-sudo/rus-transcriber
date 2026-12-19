@@ -761,5 +761,63 @@ class ConvenienceFlagsTests(Synthetic):
         self.assertIn("--changed: выбор не удался", text)
 
 
+class SuiteSelectionTests(Synthetic):
+    """Ночной набор по рубрикатору (--suite): средовой только явно, остальное функциональное."""
+
+    def rubric(self, modules=(), prefixes=()):
+        (self.repo / "tests" / "suite_split.json").write_text(json.dumps(
+            {"environment": {"modules": list(modules), "prefixes": list(prefixes)}}), encoding="utf-8")
+
+    def test_each_set_runs_only_its_modules_and_both_cover_the_suite(self):
+        for name in ("test_a", "test_b", "test_install_x", "test_p6_acceptance"):
+            self.module(name)
+        self.rubric(modules=["test_p6_acceptance"], prefixes=["test_install_"])
+        code, text = self.run_launcher("--suite", "functional")
+        self.assertEqual(code, 0, text)
+        self.assertIn("модулей 2 из 4 (выборка)", text)
+        self.assertIn("набор functional", text)
+        code, text = self.run_launcher("--suite", "environment")
+        self.assertEqual(code, 0, text)
+        self.assertIn("модулей 2 из 4 (выборка)", text)
+        self.assertIn("набор environment", text)
+        modules = rp.list_modules(self.repo / "tests")
+        split = rp.split_modules(modules, rp.load_suite_split(self.repo / "tests" / "suite_split.json"))
+        self.assertEqual(sorted(split["functional"] + split["environment"]), modules)
+
+    def test_unknown_module_goes_to_the_functional_set(self):
+        self.module("test_new_thing")
+        self.module("test_install_x")
+        self.rubric(prefixes=["test_install_"])
+        split = rp.split_modules(rp.list_modules(self.repo / "tests"), rp.load_suite_split(self.repo / "tests" / "suite_split.json"))
+        self.assertIn("test_new_thing", split["functional"])
+        self.assertEqual(split["environment"], ["test_install_x"])
+
+    def test_an_empty_environment_set_or_a_stale_rubric_name_is_refused(self):
+        self.module("test_a")
+        self.rubric(prefixes=["test_install_"])                # ни одного модуля не подошло
+        code, text = self.run_launcher("--suite", "functional")
+        self.assertEqual(code, 2, text)
+        self.assertIn("набор environment пуст", text)
+        self.rubric(modules=["test_gone"])                     # имени больше нет в наборе
+        code, text = self.run_launcher("--suite", "functional")
+        self.assertEqual(code, 2, text)
+        self.assertIn("test_gone", text)
+
+    def test_suite_does_not_combine_with_other_pickers_or_sequential(self):
+        self.module("test_a")
+        listed = self.repo / "list.txt"
+        listed.write_text("test_a\n", encoding="utf-8")
+        code, text = self.run_launcher("--suite", "functional", "--modules-file", str(listed))
+        self.assertEqual(code, 2, text)
+        code, text = self.run_launcher("--suite", "functional", "--sequential")
+        self.assertEqual(code, 2, text)
+
+    def test_a_missing_rubric_file_means_no_environment_set_and_is_refused(self):
+        self.module("test_a")
+        code, text = self.run_launcher("--suite", "functional")
+        self.assertEqual(code, 2, text)
+        self.assertIn("набор environment пуст", text)
+
+
 if __name__ == "__main__":
     unittest.main()

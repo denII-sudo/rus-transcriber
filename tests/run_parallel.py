@@ -44,6 +44,8 @@
 (упавшие модули, по одному в строке) пишется в песочницу при любой неудаче. `--durations-out ФАЙЛ` пишет секунды по
 тестам независимо от `-v`. Каждый модуль по завершении печатает строку с числом тестов, секундами и остатком групп.
 `--modules-file ФАЙЛ` запускает только названные модули (по одному в строке; выборка PR — `tests/select_tests.py`).
+`--suite functional|environment` запускает один набор из рубрикатора `tests/suite_split.json` (среда и установщик —
+только явным списком и префиксами, остальное функциональное); ночной контроль CI идёт обоими наборами.
 Сверка с `discover` при этом прежняя: весь список модулей и число тестов каждого запущенного модуля.
 
 `--module-timeout СЕК` (по умолчанию 900, 0 — без предела) ограничивает каждый модуль отдельно: модуль идёт своим
@@ -78,6 +80,8 @@ GROUP_TIMEOUT = 900                   # секунд на группу; пред
 MODULE_TIMEOUT = 900                  # секунд на модуль внутри группы; зависший модуль убивается с дампом стека
 KILL_GRACE = 5                        # запас после общего срока: таймер модуля должен успеть напечатать дамп стека
 FLAKY_FILE = "flaky_modules.json"      # список модулей для одного повтора после падения (рядом с этим файлом)
+SUITE_FILE = "suite_split.json"        # рубрикатор наборов «функциональный» и «среда/установщик» (рядом с этим файлом)
+SUITES = ("functional", "environment")
 SUMMARY_RAN = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s\s*$", re.M)
 SUMMARY_STATUS = re.compile(r"^(OK|FAILED)(?: \((.*)\))?\s*$", re.M)
 # класс или модуль, пропущенный целиком (SkipTest в setUpClass/setUpModule): unittest не засчитывает их тесты в «Ran»
@@ -152,6 +156,60 @@ def load_flaky(path):
     if not isinstance(data, list):
         return set()
     return {m for m in data if isinstance(m, str) and m}
+
+
+def load_suite_split(path):
+    """Рубрикатор наборов: {"modules": [...], "prefixes": [...]} средового набора (среда и установщик).
+
+    Нет файла или он испорчен — пустой рубрикатор (весь набор функциональный): обычный прогон из-за этого не падает.
+    Средовой набор задаётся только явно, именем модуля или префиксом имени; всё остальное, в том числе новый модуль,
+    идёт в функциональный."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"modules": [], "prefixes": []}
+    env = data.get("environment") if isinstance(data, dict) else None
+    if not isinstance(env, dict):
+        return {"modules": [], "prefixes": []}
+    names = [m for m in (env.get("modules") or []) if isinstance(m, str) and m]
+    prefixes = [p for p in (env.get("prefixes") or []) if isinstance(p, str) and p]
+    return {"modules": names, "prefixes": prefixes}
+
+
+def split_modules(modules, rubric):
+    """-> {"functional": [...], "environment": [...]}: средовой набор по имени или префиксу рубрикатора."""
+    named = set(rubric["modules"])
+    prefixes = tuple(rubric["prefixes"])
+    environment = sorted(m for m in modules if m in named or m.startswith(prefixes))
+    chosen = set(environment)
+    return {"functional": [m for m in modules if m not in chosen], "environment": environment}
+
+
+def verify_split(modules, split, rubric=()):
+    """Сверка наборов с полным списком модулей. -> список замечаний (пустой — всё верно).
+
+    Каждый модуль ровно в одном наборе, ни одного лишнего, ни один набор не пуст; точное имя рубрикатора,
+    которого больше нет в наборе тестов, — тоже замечание (иначе оно молча пропало бы из обоих наборов)."""
+    problems = []
+    seen = {}
+    for name, part in split.items():
+        for m in part:
+            seen.setdefault(m, []).append(name)
+    for m in modules:
+        if m not in seen:
+            problems.append(f"модуль {m} не попал ни в один набор")
+        elif len(seen[m]) > 1:
+            problems.append(f"модуль {m} в нескольких наборах: {seen[m]}")
+    for m in seen:
+        if m not in modules:
+            problems.append(f"в наборах есть модуль {m}, которого нет в наборе тестов")
+    for name, part in split.items():
+        if not part:
+            problems.append(f"набор {name} пуст")
+    for m in rubric:
+        if m not in modules:
+            problems.append(f"рубрикатор называет модуль {m}, которого нет в наборе тестов")
+    return problems
 
 
 def plan_groups(modules, seconds, jobs, together=(), seed=None):
@@ -513,6 +571,8 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     ap.add_argument("--no-count", action="store_true", help="не сверять число тестов с discover")
     ap.add_argument("--strict-tmp", action="store_true", help="остаток во временной папке группы — отказ")
     ap.add_argument("--modules-file", metavar="ФАЙЛ", help="запустить только эти модули (по одному в строке)")
+    ap.add_argument("--suite", choices=SUITES, metavar="НАБОР",
+                    help="только набор из tests/suite_split.json: functional или environment (среда/установщик)")
     ap.add_argument("--sandbox", nargs="?", const="", metavar="КОРЕНЬ",
                     help="новая песочница прогона (data/ и tmp/) во временной папке системы или в КОРНЕ: убирается после "
                          "успеха, остаётся после неудачи")
@@ -528,7 +588,7 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     table_path = Path(args.table) if args.table else tests_dir / "parallel_durations.json"
     all_modules = modules = list_modules(tests_dir)
     pickers = [f for f, v in (("--modules-file", args.modules_file), ("--rerun-failed", args.rerun_failed),
-                              ("--changed", args.changed)) if v]
+                              ("--changed", args.changed), ("--suite", args.suite)) if v]
     if len(pickers) > 1:
         print(f"{' и '.join(pickers)} не сочетаются друг с другом", file=out)
         return 2
@@ -546,6 +606,15 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
         print("Набор по диффу: " + ("ПОЛНЫЙ" if full else "выборка") + "".join("\n  " + r for r in reasons), file=out)
         chosen = sorted(set(chosen) & set(all_modules))
         modules = chosen or modules
+    elif args.suite:
+        rubric = load_suite_split(tests_dir / SUITE_FILE)
+        split = split_modules(all_modules, rubric)
+        problems = verify_split(all_modules, split, rubric["modules"])
+        if problems:                             # потерянный или лишний модуль, пустой набор: не запускать молча неполный прогон
+            for p in problems:
+                print("НАБОРЫ: " + p, file=out)
+            return 2
+        modules = split[args.suite]
     elif pickers:
         flag, path = ("--modules-file", args.modules_file) if args.modules_file else ("--rerun-failed", args.rerun_failed)
         try:
@@ -624,7 +693,8 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
         if seed is not None:
             say(f"порядок модулей в группах: seed={seed} (повтор: python -B tests/run_parallel.py --jobs {len(groups)} --shuffle {seed})")
         say(f"запуск: {'последовательно, один процесс' if args.sequential else f'{len(groups)} групп(ы) параллельно'}"
-            f", модулей {len(modules)}" + (f" из {len(all_modules)} (выборка)" if modules != all_modules else ""))
+            f", модулей {len(modules)}" + (f" из {len(all_modules)} (выборка)" if modules != all_modules else "")
+            + (f", набор {args.suite}" if args.suite else ""))
         if counter:
             counter.start()
         deadline = started + args.timeout

@@ -183,18 +183,18 @@ class RealSuiteTests(unittest.TestCase):
                 self.assertTrue(full or "test_backup_damaged" in modules, part)
         self.assertTrue(st.select(REAL_ROOT, ["core_conflicts.py"])[1])
 
-    def test_daily_gate_counts_exactly_the_two_control_steps_of_job_tests(self):
-        # T342-1: daily-gate засчитывает контроль по двум шагам «Run unit tests (control …)» задания tests;
-        # переименование шага или задания без правки запроса сделало бы пропуск невозможным или ложным
+    def test_daily_gate_counts_every_control_step_of_job_tests(self):
+        # T342-1: daily-gate засчитывает контроль по шагам «Run unit tests (control …)» задания tests (последовательный
+        # и два набора); переименование шага или задания без правки запроса сделало бы пропуск невозможным или ложным
         workflow = (REAL_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
         prefix = "Run unit tests (control "
         steps = [line.split("name:", 1)[1].strip() for line in workflow.splitlines()
                  if line.strip().startswith("- name: " + prefix)]
-        self.assertEqual(len(steps), 2, steps)
+        self.assertEqual(len(steps), 3, steps)
         self.assertIn('startswith("' + prefix + '")', workflow)
         self.assertIn('select(.name == "tests" and .conclusion == "success")', workflow)
         self.assertIn(r'.event != \"pull_request\" and .conclusion == \"success\"', workflow)   # S342-1
-        self.assertIn('[ "$done_steps" = "2" ]', workflow)
+        self.assertIn('[ "$done_steps" = "3" ]', workflow)
         self.assertIn("\n  tests:\n    name: tests\n", workflow)
 
 

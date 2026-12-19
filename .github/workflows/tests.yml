@@ -9,7 +9,9 @@ on:
   # mechanisms, the installer and CI changes run everything). A push to main, the daily schedule and a manual run
   # (workflow_dispatch) are the full, strengthened control: the whole suite sequentially in one process (a hidden
   # dependency between modules shows as "green in parallel, red in sequence"), then again in parallel groups in a
-  # shuffled order, with the extended installer checks (RT_TESTS_EXTENDED=1). A merge by automerge.yml (GITHUB_TOKEN)
+  # shuffled order, split into two sets from tests/suite_split.json (functional and environment/installer, each with
+  # its own durations artifact), with the extended installer checks (RT_TESTS_EXTENDED=1). The control counts as
+  # passed only when every control step is green, i.e. both sets too. A merge by automerge.yml (GITHUB_TOKEN)
   # starts no push run, so for such merges the daily schedule is the control. The schedule skips the run when the
   # head of main already passed a green full control (no new commits since): job daily-gate. The control also fills
   # the dependency cache that every PR can read. automerge.yml ignores these runs: it queues only pull_request ones.
@@ -56,7 +58,8 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           RUN_ID: ${{ github.run_id }}
         # Контролем считается только полностью зелёный запуск этой головы: итог запуска и задания tests — success, и в
-        # последней попытке ОБА шага «Run unit tests (control …)» завершились success. Не считаются: пропущенный (tests
+        # последней попытке ВСЕ шаги «Run unit tests (control …)» (последовательно и оба набора параллельно) завершились
+        # success. Не считаются: пропущенный (tests
         # skipped), упавший до тестов (установка, сеть), с красным шагом тестов, с зелёными тестами, но красной
         # самопроверкой, Behavior changes или проверкой слов — такой контроль повторяется каждый день, пока голова не
         # станет зелёной. Имена шагов сверяет tests/test_select_tests.py.
@@ -69,7 +72,7 @@ jobs:
             for id in $ids; do
               done_steps="$(gh api "${api}/runs/${id}/jobs" --jq '[.jobs[] | select(.name == "tests" and .conclusion == "success") | .steps[]
                   | select((.name | startswith("Run unit tests (control ")) and .conclusion == "success")] | length')" || continue
-              if [ "$done_steps" = "2" ]; then
+              if [ "$done_steps" = "3" ]; then
                 prior="https://github.com/${REPOSITORY}/actions/runs/${id}"
                 break
               fi
@@ -94,7 +97,7 @@ jobs:
     # явному «run=false» (пустой ответ сбойного daily-gate — тоже запуск).
     if: ${{ !cancelled() && needs.daily-gate.outputs.run != 'false' }}
     runs-on: windows-latest
-    # PR — выборка, около 2–4 минут; контроль — два полных прогона подряд (около 8 + 4 минут).
+    # PR — выборка, около 2–4 минут; контроль — последовательный прогон и два набора параллельно (около 8 + 3 + 2 минут).
     timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 40 }}
     env:
       PYTHONDONTWRITEBYTECODE: "1"
@@ -254,17 +257,43 @@ jobs:
           exit $LASTEXITCODE
       # Контроль (расписание, push в main, вручную), шаг 1 — весь набор последовательно, одним процессом, порядок discover:
       # «параллельно зелёно, последовательно красно» показало бы скрытую зависимость модулей.
-      - name: Run unit tests (control 1 of 2, sequential)
+      - name: Run unit tests (control 1 of 3, sequential)
         if: steps.scope.outputs.scope == 'full'
         run: python -B -m unittest discover -s tests -v
-      # Шаг 2 — весь набор ещё раз, группами, каждый модуль в отдельном процессе, в случайном порядке модулей (seed в журнале):
-      # ловит тест, который проходит только благодаря соседу по процессу, и зависимость от порядка. Идёт и после
-      # упавшего шага 1 (!cancelled()), чтобы разбор видел оба результата.
-      - name: Run unit tests (control 2 of 2, parallel, shuffled)
+      # Шаги 2–3 — весь набор ещё раз, группами, каждый модуль в отдельном процессе, в случайном порядке модулей
+      # (seed в журнале): ловит тест, который проходит только благодаря соседу по процессу, и зависимость от порядка.
+      # Два набора из tests/suite_split.json (--suite): функциональный и «среда/установщик» (runtime, venv, lock, донор,
+      # установщик). Рубрикатор сверяется с полным списком до запуска: потерянный модуль или пустой набор — код 2.
+      # Идут и после упавшего шага 1 (!cancelled()), чтобы разбор видел оба результата.
+      #
+      # --update-table пишет tests/parallel_durations.json только при полностью зелёном прогоне: таблицу ночью
+      # предлагает отдельный job durations-pr (артефакт ниже), а не тихая правка дерева. Второй набор читает таблицу,
+      # уже обновлённую первым, и сохраняет чужие секунды (keep_old_seconds), так что итоговая таблица полная.
+      - name: Run unit tests (control 2 of 3, functional, parallel, shuffled)
         if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
-        # --update-table пишет tests/parallel_durations.json только при полностью зелёном прогоне: таблицу ночью
-        # предлагает отдельный job durations-pr (артефакт ниже), а не тихая правка дерева.
-        run: python -B tests/run_parallel.py -v --shuffle --durations --update-table
+        run: >-
+          python -B tests/run_parallel.py -v --shuffle --durations --update-table
+          --suite functional --durations-out "${{ runner.temp }}/durations-functional.txt"
+      - name: Run unit tests (control 3 of 3, environment/installer, parallel, shuffled)
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
+        run: >-
+          python -B tests/run_parallel.py -v --shuffle --durations --update-table
+          --suite environment --durations-out "${{ runner.temp }}/durations-environment.txt"
+      # Длительности каждого набора отдельно (разбор, какой набор где медленный) и слитая таблица.
+      - name: Keep the durations of the functional set
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-durations-functional
+          path: ${{ runner.temp }}/durations-functional.txt
+          if-no-files-found: warn
+      - name: Keep the durations of the environment set
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-durations-environment
+          path: ${{ runner.temp }}/durations-environment.txt
+          if-no-files-found: warn
       # Таблица длительностей после зелёного контроля: job durations-pr по расписанию предложит её правку PR-ом.
       - name: Keep the durations table
         if: steps.scope.outputs.scope == 'full'

@@ -1,0 +1,14 @@
+{
+ "environment": {
+  "prefixes": [
+   "test_install_"
+  ],
+  "modules": [
+   "test_new_install_store",
+   "test_p6_acceptance",
+   "test_package_lock",
+   "test_selfcheck_runtime"
+  ]
+ },
+ "_note": "Рубрикатор двух ночных наборов (tests/run_parallel.py --suite, docs/guide-tests.md). «environment» — долгие среды и установщик: предмет теста сама машина (runtime, venv, lock, донор) или установка. Только явный список и префиксы: любой другой модуль, в том числе новый, идёт в «functional» (строгий набор). Ночной контроль считается пройденным, только когда зелены оба набора."
+}
