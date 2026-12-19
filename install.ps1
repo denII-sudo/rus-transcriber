@@ -18,7 +18,7 @@
 
   Обновление уже стоящей программы — тот же запуск из папки новой версии. Перед изменениями
   установщик показывает версии и коммит источника, проверяет, что программа не занята, и
-  переключает проверенную app и запускает самопроверку.
+  переключает проверенную app и запускает короткий смоук установки.
       -Token hf_...          записать токен Hugging Face в настройки (прежний заменяется; не проверяется)
       -KeepSavedToken        оставить токен, сохранённый в настройках (так и без -Token)
       -AllowRunningServer    не разрешает переключать поставку при работающем сервере.
@@ -26,7 +26,8 @@
       -ExtraFiles Show|Keep  вывести или не выводить список сохраняемых файлов.
       -AllowUnreviewedSource ставить из клона с незакоммиченными изменениями или из коммита,
                              которого нет в origin/main и на котором нет тега
-      -SkipSelfCheck         не запускать самопроверку в конце
+      -SkipSelfCheck         не запускать проверку в конце (короткий смоук установки)
+      -FullSelfCheck         полный набор тестов в конце вместо короткого смоука
       -EnvironmentFrom <папка>  при создании новой среды взять пакеты у готовой установки в этой папке (полный путь);
                              без флага — у установки в папке по умолчанию %LOCALAPPDATA%\rus-transcriber,
                              если там тот же Python с SQLite. Пакеты тогда не скачиваются; та установка только читается.
@@ -63,6 +64,7 @@ param(
     [switch]$AllowRunningServer,
     [switch]$AllowUnreviewedSource,
     [switch]$SkipSelfCheck,
+    [switch]$FullSelfCheck,
     [switch]$KeepStaleFiles,
     [string]$EnvironmentFrom = "",
     [string]$Wheelhouse = "",
@@ -1266,64 +1268,92 @@ if ($claudePath) {
     Write-Host "Подключение Claude пропущено (-SkipClaudeConfig)."
 }
 
-Step "11/11" "Самопроверка (тесты в отдельной временной папке, проверка файлов, морфология)"
-$selfCheckOk = $true
-if ($SkipSelfCheck) {
-    Write-Host "  пропущено (-SkipSelfCheck); запустить позже: & '$py' '$AppDir\selfcheck.py'"
-} else {
-    # selfcheck.py сам изолирует папку данных и TEMP для тестов; настоящие данные не трогаются
-    # «12 мин» — TESTS_TIMEOUT в selfcheck.py (сверяет tests/test_selfcheck.py)
-    Write-Host "  идут тесты: обычно несколько минут, предел — 12 мин. Окно не закрывайте, это не зависание"
+# ---------- шаг 11: проверка установки ----------
+# Короткий смоук (по умолчанию) проверяет среду установки: импорт server и ключевых модулей, базу записей,
+# старт/останов MCP-сервера и факты runtime. Полный набор тестов остаётся по -FullSelfCheck (и в CI).
+# Возвращает @{ ok; mode = "skipped|smoke|full"; result } (result — разобранный JSON selfcheck.py или $null).
+function Invoke-InstallSelfCheck([string]$Py, [string]$AppDir, [bool]$Skip, [bool]$Full) {
+    $mode = if ($Skip) { "skipped" } elseif ($Full) { "full" } else { "smoke" }
+    if ($Skip) { return @{ ok = $true; mode = $mode; result = $null } }
+    if ($Full) {
+        Write-Host "  идут тесты: обычно несколько минут, предел — 12 мин. Окно не закрывайте, это не зависание"
+    } else {
+        Write-Host "  идёт смоук установки: обычно меньше минуты. Окно не закрывайте, это не зависание"
+    }
+    $arguments = @("-B", (Join-Path $AppDir "selfcheck.py"))
+    if (-not $Full) { $arguments += "--install-smoke" }
     $prevEnc = [Console]::OutputEncoding
     $prevUtf8 = $env:PYTHONUTF8; $prevIo = $env:PYTHONIOENCODING
     try {
         [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
         $env:PYTHONUTF8 = "1"; $env:PYTHONIOENCODING = "utf-8"
-        $raw = (& $py -B (Join-Path $AppDir "selfcheck.py") 2>$null) -join "`n"
+        # selfcheck.py изолирует папку данных и TEMP сам; настоящие данные не меняются
+        $raw = (& $Py @arguments 2>$null) -join "`n"
     } finally {
         [Console]::OutputEncoding = $prevEnc; $env:PYTHONUTF8 = $prevUtf8; $env:PYTHONIOENCODING = $prevIo
     }
-    $sc = $null
-    try { $sc = $raw | ConvertFrom-Json } catch { }
-    if (-not $sc) {
-        $selfCheckOk = $false
-        Write-Host "  самопроверка не дала результата; запустите вручную: & '$py' '$AppDir\selfcheck.py'" -ForegroundColor Yellow
-    } else {
-        $selfCheckOk = [bool]$sc.ok
-        $t = $sc.tests
-        if ($t -and $t.error) {
-            # тесты не запустились или не уложились в предел: чисел нет, причина — текстом
-            Write-Host "  самопроверка: $($t.error); запустите вручную: & '$py' '$AppDir\selfcheck.py'" -ForegroundColor Yellow
-        } else {
-            $line = "  {0}: тестов {1}, падений {2}, ошибок {3}, пропусков {4}" -f $sc.summary, $t.ran, $t.failures, $t.errors, $t.skipped
-            # Ожидаемые падения (@unittest.expectedFailure) — известные ограничения, не падения; показываются отдельно
-            if ([int]$t.expected_failures -gt 0) { $line += ", ожидаемых падений {0}" -f $t.expected_failures }
-            if ([int]$t.unexpected_successes -gt 0) { $line += ", неожиданных успехов {0} (имена — запуск тестов с -v)" -f $t.unexpected_successes }
-            if ($selfCheckOk) { Write-Host $line -ForegroundColor Green } else { Write-Host $line -ForegroundColor Yellow }
-            foreach ($f in @($t.failed)) { if ($f) { Write-Host "    $($f.kind): $($f.test)" -ForegroundColor Yellow } }
-            # параллельный запуск тестов (RT_SELFCHECK_JOBS=1 — по-старому, одним процессом): нарушения самого запуска и откат
-            foreach ($rp in @($t.run_problems)) { if ($rp) { Write-Host "    запуск тестов: $rp" -ForegroundColor Yellow } }
-            if ($t.fallback) { Write-Host "  параллельный запуск тестов не удался, тесты прошли одним процессом: $($t.fallback)" -ForegroundColor DarkGray }
-        }
-        if ($sc.check_repo -and $sc.check_repo.partial) { Write-Host "  проверка файлов частичная: $($sc.check_repo.note)" -ForegroundColor DarkGray }
-        if ($sc.database -and -not $sc.database.ok) { Write-Host "  база записей: $($sc.database.error)" -ForegroundColor Yellow }
-        # наблюдение: версии Python и SQLite на каждой машине в одном виде (то же — в runtime\runtime-info.json)
-        $rt = $sc.runtime
-        if ($rt) {
-            $wal = if ($rt.wal_reset_fixed -eq $true) { "есть" } elseif ($rt.wal_reset_fixed -eq $false) { "НЕТ" } else { "не определено" }
-            $rtLine = "  среда: Python {0}, SQLite {1}, исправление WAL-reset: {2}, runtime программы: {3}" -f $rt.python, $rt.sqlite, $wal, $(if ($rt.private_runtime) { "да" } else { "нет" })
-            Write-Host $rtLine -ForegroundColor $(if (@($rt.warnings).Count) { "Yellow" } else { "Green" })
-            foreach ($w in @($rt.warnings)) { if ($w) { Write-Host "    $w" -ForegroundColor Yellow } }
+    $result = $null
+    try { $result = $raw | ConvertFrom-Json } catch { }
+    return @{ ok = [bool]($result -and $result.ok); mode = $mode; result = $result }
+}
+# Наблюдение среды: версии Python и SQLite на каждой машине в одном виде (то же — в runtime\runtime-info.json).
+function Write-RuntimeFactLine($rt) {
+    if (-not $rt) { return }
+    $wal = if ($rt.wal_reset_fixed -eq $true) { "есть" } elseif ($rt.wal_reset_fixed -eq $false) { "НЕТ" } else { "не определено" }
+    $rtLine = "  среда: Python {0}, SQLite {1}, исправление WAL-reset: {2}, runtime программы: {3}" -f $rt.python, $rt.sqlite, $wal, $(if ($rt.private_runtime) { "да" } else { "нет" })
+    Write-Host $rtLine -ForegroundColor $(if (@($rt.warnings).Count) { "Yellow" } else { "Green" })
+    foreach ($w in @($rt.warnings)) { if ($w) { Write-Host "    $w" -ForegroundColor Yellow } }
+}
+
+Step "11/11" "Проверка установки (смоук; полный набор тестов — -FullSelfCheck)"
+$selfCheck = Invoke-InstallSelfCheck $py $AppDir ([bool]$SkipSelfCheck) ([bool]$FullSelfCheck)
+$selfCheckOk = [bool]$selfCheck.ok
+$sc = $selfCheck.result
+if ($selfCheck.mode -eq "skipped") {
+    Write-Host "  пропущено (-SkipSelfCheck); запустить позже: & '$py' '$AppDir\selfcheck.py'"
+} elseif (-not $sc) {
+    Write-Host "  проверка не дала результата; запустите вручную: & '$py' '$AppDir\selfcheck.py'" -ForegroundColor Yellow
+} elseif ($selfCheck.mode -eq "smoke") {
+    $sm = $sc.smoke
+    foreach ($part in @("imports", "database", "server")) {
+        $p = $sm.$part
+        $partOk = [bool]($p -and $p.ok)
+        Write-Host ("  {0}: {1}" -f $part, $(if ($partOk) { "в порядке" } else { "ОШИБКА" })) -ForegroundColor $(if ($partOk) { "Green" } else { "Yellow" })
+        if (-not $partOk -and $p -and $p.error) { Write-Host "    $($p.error)" -ForegroundColor Yellow }
+        if ($part -eq "database" -and $p) {
+            if ($p.fresh -and -not $p.fresh.ok) { Write-Host "    новая база: $($p.fresh.error)" -ForegroundColor Yellow }
+            if ($p.active -and -not $p.active.ok) { Write-Host "    действующая база: $($p.active.error)" -ForegroundColor Yellow }
         }
     }
+    Write-Host ("  смоук: {0} ({1} с)" -f $sc.summary, $sc.seconds) -ForegroundColor $(if ($selfCheckOk) { "Green" } else { "Yellow" })
+} else {
+    $t = $sc.tests
+    if ($t -and $t.error) {
+        # тесты не запустились или не уложились в предел: чисел нет, причина — текстом
+        Write-Host "  самопроверка: $($t.error); запустите вручную: & '$py' '$AppDir\selfcheck.py'" -ForegroundColor Yellow
+    } else {
+        $line = "  {0}: тестов {1}, падений {2}, ошибок {3}, пропусков {4}" -f $sc.summary, $t.ran, $t.failures, $t.errors, $t.skipped
+        # Ожидаемые падения (@unittest.expectedFailure) — известные ограничения, не падения; показываются отдельно
+        if ([int]$t.expected_failures -gt 0) { $line += ", ожидаемых падений {0}" -f $t.expected_failures }
+        if ([int]$t.unexpected_successes -gt 0) { $line += ", неожиданных успехов {0} (имена — запуск тестов с -v)" -f $t.unexpected_successes }
+        if ($selfCheckOk) { Write-Host $line -ForegroundColor Green } else { Write-Host $line -ForegroundColor Yellow }
+        foreach ($f in @($t.failed)) { if ($f) { Write-Host "    $($f.kind): $($f.test)" -ForegroundColor Yellow } }
+        # параллельный запуск тестов (RT_SELFCHECK_JOBS=1 — по-старому, одним процессом): нарушения самого запуска и откат
+        foreach ($rp in @($t.run_problems)) { if ($rp) { Write-Host "    запуск тестов: $rp" -ForegroundColor Yellow } }
+        if ($t.fallback) { Write-Host "  параллельный запуск тестов не удался, тесты прошли одним процессом: $($t.fallback)" -ForegroundColor DarkGray }
+    }
+    if ($sc.check_repo -and $sc.check_repo.partial) { Write-Host "  проверка файлов частичная: $($sc.check_repo.note)" -ForegroundColor DarkGray }
+    if ($sc.database -and -not $sc.database.ok) { Write-Host "  база записей: $($sc.database.error)" -ForegroundColor Yellow }
 }
+Write-RuntimeFactLine $sc.runtime
 # Итог установки: версии, WAL-reset и идентификатор сборки программы.
 try {
     if ($venvFacts) {
         $last = [ordered]@{
             at = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss"); python = $venvFacts.python; sqlite = $venvFacts.sqlite
-            wal_reset_fixed = $(if (-not $SkipSelfCheck -and $sc -and $sc.runtime) { $sc.runtime.wal_reset_fixed } else { $null })
-            selfcheck_ok = $(if ($SkipSelfCheck) { $null } else { [bool]$selfCheckOk })
+            wal_reset_fixed = $(if ($sc -and $sc.runtime) { $sc.runtime.wal_reset_fixed } else { $null })
+            selfcheck_ok = $(if ($selfCheck.mode -eq "skipped") { $null } else { [bool]$selfCheckOk })
+            selfcheck_mode = [string]$selfCheck.mode
             build = [string]$buildSummary; runtime_built_now = [bool]$runtimeBuilt
         }
         Save-RuntimeInstallReport $runtimeDir $RuntimeSpec ([pscustomobject]$last)

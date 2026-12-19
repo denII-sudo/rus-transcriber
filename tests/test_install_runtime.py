@@ -157,6 +157,25 @@ class InstallRuntimeHarnessTests(unittest.TestCase):
         self.assertIn("FAILED: 0", result.stdout, tail)
 
 
+@unittest.skipUnless(_shell(), "нужен PowerShell")
+class InstallSelfCheckStepTests(unittest.TestCase):
+    """Шаг 11 install.ps1: по умолчанию смоук, полный набор по -FullSelfCheck, -SkipSelfCheck и отказ.
+
+    Запуск PowerShell живёт в уже разрешённом файле (test_portability_guard, ALLOWED), а проверки
+    делает tests/install_selfcheck_harness.ps1 с заглушкой selfcheck.py."""
+
+    def test_smoke_default_full_on_request_skip_and_failure(self):
+        result = subprocess.run(
+            [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+             str(ROOT / "tests" / "install_selfcheck_harness.ps1"),
+             "-Script", str(buildinfo.installation_root(ROOT) / "install.ps1"), "-Python", sys.executable],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=600)
+        tail = (result.stdout + result.stderr)[-4000:]
+        self.assertEqual(result.returncode, 0, tail)
+        self.assertIn("FAILED: 0", result.stdout, tail)
+
+
 class PinnedValuesTests(unittest.TestCase):
     """Закреплённые хэши и версии совпадают в install.ps1, документе о сторонних компонентах и CI."""
 
