@@ -253,14 +253,12 @@ class Risky(Base):
         pack_rev и имена клипов не повторяются."""
         import threading
         with files(qs=first()) as (jp, _md, _version):
-            barrier = threading.Barrier(2, timeout=20)
+            barrier = threading.Barrier(2, timeout=10)
+            barrier_positions = []
 
             def cut(_src, t1, _t2, out):
                 Path(out).write_bytes(b"clip")
-                try:
-                    barrier.wait()          # обе порции режут одновременно
-                except threading.BrokenBarrierError:
-                    pass
+                barrier_positions.append(barrier.wait())  # по одному новому клипу в каждой параллельной порции
                 return t1
 
             reps, errors = [], []
@@ -273,12 +271,13 @@ class Risky(Base):
 
             r3, r4 = ([q for q in six.questions() if q["id"] == rid] for rid in ("r3", "r4"))
             with mock.patch.object(review_pack, "cut_clip", side_effect=cut):
-                threads = [threading.Thread(target=run, args=(qs,)) for qs in (r3 + r4, r4)]
+                threads = [threading.Thread(target=run, args=(qs,)) for qs in (r3, r4)]
                 for th in threads:
                     th.start()
                 for th in threads:
                     th.join(30)
             self.assertEqual(errors, [])
+            self.assertEqual(sorted(barrier_positions), [0, 1])
             man = review_pack.manifest(jp)
             self.assertEqual(sorted(ids(jp)), ["r1", "r2", "r3", "r4"])
             self.assertEqual(sorted(r["pack_rev"] for r in reps), [1, 2])

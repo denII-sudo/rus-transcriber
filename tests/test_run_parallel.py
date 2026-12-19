@@ -88,9 +88,14 @@ class DiscoveryAndPlanTests(unittest.TestCase):
         seconds, together = rp.load_table(REAL_TESTS / "parallel_durations.json")
         self.assertGreater(len(seconds), 50)
         self.assertTrue(all(v >= 0 for v in seconds.values()))
-        self.assertEqual(together, [])
-        self.assertEqual(rp.verify_plan(rp.list_modules(REAL_TESTS),
-                                        rp.plan_groups(rp.list_modules(REAL_TESTS), seconds, 4)), [])
+        self.assertEqual(together, [["test_conflict_write_guard", "test_pack_append"]])
+        modules = rp.list_modules(REAL_TESTS)
+        groups = rp.plan_groups(modules, seconds, 4, together)
+        self.assertEqual(rp.verify_plan(modules, groups), [])
+        group_of = {module: index for index, group in enumerate(groups) for module in group}
+        self.assertEqual(group_of["test_conflict_write_guard"], group_of["test_pack_append"])
+        # Не запускать конфликтные тесты и записи в одном процессе: документ иногда терял привязку к БД.
+        self.assertNotEqual(group_of["test_conflict_write_guard"], group_of["test_recordings"])
 
     def test_every_module_goes_to_exactly_one_group_for_any_seed_and_jobs(self):
         modules = [f"test_m{i}" for i in range(23)]
