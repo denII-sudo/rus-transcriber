@@ -57,6 +57,7 @@ ALLOWED = {
     "tests/test_worker_priority.py": "проверка платформенного приоритета и наследования",
     # тесты Windows-части
     "tests/run_parallel.py": "taskkill, creationflags (с условием os.name)",
+    "tests/run_module_timed.py": "taskkill, creationflags (с условием os.name); на POSIX останавливает группу процессов",
     "tests/test_conflict_replace.py": "msvcrt.locking в проверке блокировки",
     "tests/test_cloudpaths.py": "подмена winreg в проверке ответов реестра (T272-1), только Windows",
     "tests/test_cloud_decisions.py": "GetShortPathNameW (ctypes.WinDLL) в проверке ключа папки для имён 8.3, только Windows",
