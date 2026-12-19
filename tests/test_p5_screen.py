@@ -27,6 +27,7 @@ import workflow
 
 import core
 import core_screen
+import http_common
 import rt
 import workflow_page
 
@@ -617,7 +618,7 @@ class P5ScreenHTTPTests(unittest.TestCase):
         started = time.time()
         with socket.create_connection(("127.0.0.1", self.srv.server_port), timeout=10) as sock:
             sock.sendall(self.raw_head("api/start", workflow_page.MAX_BODY_BYTES + 1))
-            while time.time() - started < workflow_page.DRAIN_TIMEOUT + 5:
+            while time.time() - started < http_common.DRAIN_TIMEOUT + 5:
                 if select.select([sock], [], [], 0.5)[0]:
                     break
                 try:
@@ -625,8 +626,8 @@ class P5ScreenHTTPTests(unittest.TestCase):
                 except OSError:
                     break
             seconds = time.time() - started
-        self.assertGreaterEqual(seconds, workflow_page.DRAIN_TIMEOUT - 0.5)
-        self.assertLess(seconds, workflow_page.DRAIN_TIMEOUT + 1.5)
+        self.assertGreaterEqual(seconds, http_common.DRAIN_TIMEOUT - 0.5)
+        self.assertLess(seconds, http_common.DRAIN_TIMEOUT + 1.5)
 
     def test_conspect_audio_route_is_on_page(self):
         status, html = self.get("")

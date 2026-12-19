@@ -10,7 +10,6 @@
     python voice_review.py <...transcript.json> --status <файл статуса> [--seconds 5] [--ids r3,r7]
 """
 import argparse
-import os
 import sys
 import time
 from pathlib import Path
