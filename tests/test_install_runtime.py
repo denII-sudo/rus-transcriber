@@ -1,6 +1,6 @@
 """Частный Python 3.13 и SQLite 3.54.1 в install.ps1: проверка, сборка и обновление runtime (нужен PowerShell и Windows).
 
-Сеть не используется: пакет Python и архив SQLite делаются из Python этого компьютера и «скачиваются» по file://."""
+Сеть не используется: минимальный пакет нужных модулей и архив SQLite собираются локально и «скачиваются» по file://."""
 import hashlib
 import json
 import os
@@ -57,10 +57,47 @@ def _hash(path, algo):
     return h.hexdigest()
 
 
+def _runtime_fact_files(folder):
+    """Файлы Lib для Get-RuntimeFacts, хэширования и создания тестовой .venv с pip."""
+    wheel = next((BASE / "Lib" / "ensurepip" / "_bundled").glob("pip-*.whl"))
+    target = Path(folder) / "pip-probe"
+    code = (
+        "import sys,json,struct,os,sqlite3,ctypes,hashlib,venv,runpy,argparse\n"
+        "wheel,target=sys.argv[1:]\n"
+        "sys.path.insert(0,wheel)\n"
+        "sys.argv=['pip','install','--no-index','--no-deps','--target',target,wheel]\n"
+        "try:\n"
+        "    runpy.run_module('pip',run_name='__main__',alter_sys=True)\n"
+        "except SystemExit as error:\n"
+        "    if error.code not in (None,0): raise\n"
+        "print(json.dumps(sorted({getattr(m, '__file__', None) for m in sys.modules.values()} - {None})))"
+    )
+    result = subprocess.run(
+        [str(BASE / "python.exe"), "-I", "-B", "-c", code, str(wheel), str(target)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=True)
+    loaded = {Path(path).resolve() for path in json.loads(result.stdout.splitlines()[-1])}
+    lib = (BASE / "Lib").resolve()
+    files = set()
+    for path in loaded:
+        if path.suffix == ".py":
+            try:
+                path.relative_to(lib)
+            except ValueError:
+                continue
+            files.add(path)
+    venv_entry = lib / "venv" / "__main__.py"
+    if venv_entry.is_file():
+        files.add(venv_entry.resolve())
+    if not files:
+        raise RuntimeError(f"не удалось собрать модули Python для проверки runtime из {BASE}")
+    return files
+
+
 def make_fixtures(folder):
-    """Копия Python этого компьютера как «пакет с tools/» и архив с его sqlite3.dll + таблица со всеми хэшами."""
+    """Минимальный пакет Python для импортов Get-RuntimeFacts, SQLite DLL и таблица хэшей."""
     folder = Path(folder)
     nupkg = folder / "python.fixture.nupkg"
+    fact_files = _runtime_fact_files(folder)
     with zipfile.ZipFile(nupkg, "w", zipfile.ZIP_STORED) as z:
         z.writestr("python.nuspec", "<package/>")
         for name in ("python.exe", "pythonw.exe"):
@@ -69,6 +106,8 @@ def make_fixtures(folder):
         for pattern in ("python*.dll", "vcruntime*.dll", "LICENSE.txt"):
             for f in BASE.glob(pattern):
                 z.write(f, "tools/" + f.name)
+        venv_support = (BASE / "Lib" / "venv").resolve()
+        ensurepip_support = (BASE / "Lib" / "ensurepip").resolve()
         for top in ("DLLs", "Lib"):
             for dirpath, dirnames, filenames in os.walk(BASE / top):
                 dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
@@ -76,6 +115,11 @@ def make_fixtures(folder):
                     if fn.endswith("-orig"):  # у частного runtime рядом с sqlite3.dll лежит её исходная копия (её создаёт сборка)
                         continue
                     f = Path(dirpath) / fn
+                    if top == "Lib" and f.resolve() not in fact_files and not any(
+                            root in f.resolve().parents for root in (venv_support, ensurepip_support)):
+                        continue
+                    if top == "DLLs" and f.suffix.lower() not in {".dll", ".pyd"}:
+                        continue
                     z.write(f, "tools/" + f.relative_to(BASE).as_posix())
     sqlite_zip = folder / "sqlite-fixture.zip"
     dll = BASE / "DLLs" / "sqlite3.dll"
