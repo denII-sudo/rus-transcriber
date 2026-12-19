@@ -1,3 +1,4 @@
+import io
 import shutil
 import sys
 import tempfile
@@ -31,6 +32,44 @@ ModuleNotFoundError: No module named 'nope'
 Ran 5 tests in 0.012s
 
 FAILED (failures=1, errors=1, skipped=2)
+"""
+
+
+FAKE_SERVER = """\
+import json, sys, threading
+def answer(message):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {}}) + "\\n")
+    sys.stdout.flush()
+class MCP:
+    def run(self):
+        line = sys.stdin.readline()
+        if not line:
+            return
+        answer(json.loads(line))
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                return
+            message = json.loads(line)
+            if message.get("id") == 2:
+                # старый код закрывал stdin сразу после отправки: чтение вернётся до ответа
+                seen = {}
+                reader = threading.Thread(target=lambda: seen.update(data=sys.stdin.readline()), daemon=True)
+                reader.start(); reader.join(1.0)
+                if not reader.is_alive():
+                    return
+                answer(message)
+                return
+mcp = MCP()
+"""
+
+HANGING_SERVER = """\
+import sys, time
+line = sys.stdin.readline()
+print('{"jsonrpc": "2.0", "id": 1, "result": {}}', flush=True)
+sys.stdin.readline()
+print("boom: tools/list not answered", file=sys.stderr, flush=True)
+time.sleep(60)
 """
 
 
@@ -407,6 +446,143 @@ class DatabasePresenceTests(unittest.TestCase):
         part = self.presence(error=RuntimeError("паспорт недоступен"))
         self.assertFalse(part["ok"])
         self.assertIn("паспорт", part["error"])
+
+
+class InstallSmokeTests(unittest.TestCase):
+    """Смоук установки (шаг 11): короткая проверка среды без полного набора тестов."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="rt-install-smoke-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_environment_is_isolated_inside_the_sandbox(self):
+        env = selfcheck._smoke_env(self.root)
+        self.assertTrue(Path(env["RUS_TRANSCRIBER_DATA"]).is_relative_to(self.root))
+        self.assertEqual(env["TEMP"], env["TMP"])
+        self.assertEqual(env["TEMP"], env["TMPDIR"])
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+
+    def test_import_smoke_runs_the_key_modules_without_bytecode(self):
+        seen = {}
+
+        def run(cmd, env, timeout):
+            seen.update(cmd=cmd, env=env)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(selfcheck, "_run_smoke", side_effect=run):
+            r = selfcheck.run_import_smoke(self.root)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["modules"], list(selfcheck.SMOKE_MODULES))
+        self.assertEqual(seen["cmd"][:2], [sys.executable, "-B"])
+        self.assertIn("import server", seen["cmd"][-1])
+        self.assertTrue(Path(seen["env"]["RUS_TRANSCRIBER_DATA"]).is_relative_to(self.root))
+
+    def test_import_smoke_failure_keeps_the_error_tail(self):
+        with mock.patch.object(selfcheck, "_run_smoke", return_value=mock.Mock(
+                returncode=1, stdout="", stderr="ModuleNotFoundError: No module named 'mcp'")):
+            r = selfcheck.run_import_smoke(self.root)
+        self.assertFalse(r["ok"])
+        self.assertIn("No module named 'mcp'", r["error"])
+
+    def test_server_smoke_waits_for_tools_answer_before_closing_stdin(self):
+        # Поддельный stdio-сервер: на tools/list проверяет, что stdin ещё открыт (чтение блокируется), и
+        # отвечает только тогда. Старый код закрывал stdin сразу и ответа не получал.
+        fake = self.root / "fake"
+        fake.mkdir()
+        (fake / "server.py").write_text(FAKE_SERVER, encoding="utf-8")
+        with mock.patch.object(selfcheck, "HERE", fake):
+            r = selfcheck.run_server_smoke(self.root / "server-sandbox", timeout=20)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["initialize"] and r["tools"])
+
+    def test_server_smoke_refuses_a_hanging_server_by_deadline_and_keeps_stderr(self):
+        fake = self.root / "hanging"
+        fake.mkdir()
+        (fake / "server.py").write_text(HANGING_SERVER, encoding="utf-8")
+        with mock.patch.object(selfcheck, "HERE", fake):
+            r = selfcheck.run_server_smoke(self.root / "hang-sandbox", timeout=1)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["initialize"])
+        self.assertFalse(r["tools"])
+        self.assertIn("tools/list", r["error"])
+        self.assertIn("boom", r["error"])
+
+    def _database_run(self, active_code=0, active_out='{"ok": true, "case": "ready", "message": "ok"}'):
+        def run(cmd, env, timeout):
+            if cmd[-1] == "--check":
+                return mock.Mock(returncode=active_code, stdout=active_out, stderr="")
+            return mock.Mock(returncode=0, stdout='{"ok": true, "integrity": "ok"}', stderr="")
+        return run
+
+    def test_database_smoke_checks_a_fresh_store_and_the_active_db(self):
+        with mock.patch.object(selfcheck, "_run_smoke", side_effect=self._database_run()):
+            r = selfcheck.run_database_smoke(self.root)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["fresh"]["integrity"], "ok")
+        self.assertEqual(r["active"]["case"], "ready")
+
+    def test_database_smoke_fails_when_the_active_db_is_not_ready(self):
+        with mock.patch.object(selfcheck, "_run_smoke", side_effect=self._database_run(
+                1, '{"ok": false, "case": "error", "message": "База записей не готова"}')):
+            r = selfcheck.run_database_smoke(self.root)
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["active"]["ok"])
+        self.assertIn("не готова", r["active"]["error"])
+
+    def test_install_smoke_aggregates_parts_and_exposes_runtime(self):
+        runtime = {"ok": None, "python": "3.13.17", "sqlite": "3.54.1", "wal_reset_fixed": True,
+                   "warnings": [], "sqlite_dll_present": True}
+        with mock.patch.object(selfcheck, "run_import_smoke", return_value={"ok": True}), \
+                mock.patch.object(selfcheck, "run_database_smoke", return_value={"ok": True}), \
+                mock.patch.object(selfcheck, "run_server_smoke", return_value={"ok": True}), \
+                mock.patch.object(selfcheck, "run_runtime_smoke", return_value=runtime):
+            r = selfcheck.run_install_smoke()
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "install-smoke")
+        self.assertIs(r["runtime"]["wal_reset_fixed"], True)
+        self.assertEqual(r["summary"], "всё в порядке")
+        with mock.patch.object(selfcheck, "run_import_smoke", return_value={"ok": True}), \
+                mock.patch.object(selfcheck, "run_database_smoke", return_value={"ok": True}), \
+                mock.patch.object(selfcheck, "run_server_smoke", return_value={"ok": False, "error": "нет ответа"}), \
+                mock.patch.object(selfcheck, "run_runtime_smoke", return_value=runtime):
+            r = selfcheck.run_install_smoke()
+        self.assertFalse(r["ok"])
+        self.assertIn("server", r["summary"])
+
+    def test_missing_sqlite_dll_fails_the_smoke(self):
+        runtime = {"wal_reset_fixed": True, "warnings": ["sqlite3.dll не найден"], "sqlite_dll_present": False}
+        with mock.patch.object(selfcheck, "run_import_smoke", return_value={"ok": True}), \
+                mock.patch.object(selfcheck, "run_database_smoke", return_value={"ok": True}), \
+                mock.patch.object(selfcheck, "run_server_smoke", return_value={"ok": True}), \
+                mock.patch.object(selfcheck, "run_runtime_smoke", return_value=runtime):
+            r = selfcheck.run_install_smoke()
+        self.assertFalse(r["ok"])
+        self.assertIn("runtime", r["summary"])
+
+    def test_main_runs_the_smoke_only_with_the_key(self):
+        with mock.patch.object(selfcheck, "run_install_smoke", return_value={"ok": True, "mode": "install-smoke"}) as smoke, \
+                mock.patch.object(selfcheck, "run", return_value={"ok": True}) as full, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(selfcheck.main(["--install-smoke"]), 0)
+        self.assertTrue(out.getvalue().find('"install-smoke"') >= 0)
+        smoke.assert_called_once()
+        full.assert_not_called()
+
+    def test_main_keeps_the_full_check_without_the_key(self):
+        with mock.patch.object(selfcheck, "run_install_smoke") as smoke, \
+                mock.patch.object(selfcheck, "run", return_value={"ok": True}) as full, \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(selfcheck.main([]), 0)
+        full.assert_called_once()
+        smoke.assert_not_called()
+
+    def test_main_rejects_unknown_parameters_and_fails_on_a_bad_smoke(self):
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(selfcheck.main(["--install-smoke", "--wat"]), 2)
+        with mock.patch.object(selfcheck, "run_install_smoke", return_value={"ok": False}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(selfcheck.main(["--install-smoke"]), 1)
 
 
 if __name__ == "__main__":
