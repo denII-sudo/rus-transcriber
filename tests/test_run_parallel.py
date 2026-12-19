@@ -35,6 +35,17 @@ def fail_module():
             "    def test_bad(self):\n        self.assertEqual(1, 2, 'нарочное падение')\n")
 
 
+SLEEP_MODULE = ("import time\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_slow(self):\n"
+                "        time.sleep(8)\n")
+TWO_SLOW_MODULE = ("import time\nimport unittest\n\n\nclass T(unittest.TestCase):\n"
+                   "    def test_one(self):\n        time.sleep(1.2)\n\n"
+                   "    def test_two(self):\n        time.sleep(1.2)\n")
+FLAKY_MODULE = ("import pathlib\nimport unittest\n\nSENTINEL = pathlib.Path(__file__).with_name('sentinel')\n\n\n"
+                "class T(unittest.TestCase):\n    def test_once(self):\n        if not SENTINEL.exists():\n"
+                "            SENTINEL.write_text('x', encoding='utf-8')\n"
+                "            self.fail('первый раз падает')\n")
+
+
 class Synthetic(unittest.TestCase):
     """Временный репозиторий с папкой tests/ из синтетических модулей."""
 
@@ -160,6 +171,18 @@ class DiscoveryAndPlanTests(unittest.TestCase):
         text = "Slowest test durations\n1.500s     test_x (test_one.A.test_x)\n0.500s     test_y (test_one.B.test_y)\n" \
                "2.000s     test_z (test_two.A.test_z)\n"
         self.assertEqual(rp.module_durations(text), {"test_one": 2.0, "test_two": 2.0})
+
+    def test_flaky_list_is_read_from_a_file_and_absence_means_no_retry(self):
+        folder = Path(tempfile.mkdtemp(prefix="rt-flaky-"))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = folder / "flaky.json"
+        path.write_text(json.dumps({"modules": ["test_a", "test_b"], "_note": "почему"}), encoding="utf-8")
+        self.assertEqual(rp.load_flaky(path), {"test_a", "test_b"})
+        path.write_text(json.dumps(["test_c"]), encoding="utf-8")             # короткая форма — список строк
+        self.assertEqual(rp.load_flaky(path), {"test_c"})
+        path.write_text("{не json", encoding="utf-8")                         # испорченный список не роняет прогон
+        self.assertEqual(rp.load_flaky(path), set())
+        self.assertEqual(rp.load_flaky(folder / "missing.json"), set())
 
 
 class DurationTableTests(Synthetic):
@@ -368,7 +391,8 @@ class RunTests(Synthetic):
         code, text = self.run_launcher("--jobs", "2", "--timeout", "4")
         self.assertEqual(code, 1, text)
         self.assertLess(time.time() - started, 60)
-        self.assertIn("превышен срок 4 с, группа убита", text)
+        self.assertIn("Timeout (", text)                          # дамп стека, а не тихое убийство
+        self.assertRegex(text, r"модуль test_hangs не уложился в \d+ с")
 
     def test_every_group_gets_its_own_sandbox_which_is_removed(self):
         for name in ("test_a", "test_b", "test_c"):
@@ -533,6 +557,77 @@ class RunTests(Synthetic):
         self.assertEqual(sorted(data["modules"]), ["test_a", "test_b"])
 
 
+class TimeoutAndFlakyTests(Synthetic):
+    """Предел времени на модуль и один повтор известного флейка (пункты CI 1–2)."""
+
+    def flaky_file(self, *names):
+        (self.repo / "tests" / "flaky_modules.json").write_text(
+            json.dumps({"modules": list(names)}), encoding="utf-8")
+
+    def test_a_module_over_the_limit_is_killed_with_a_stack_dump_and_the_other_modules_still_run(self):
+        self.module("test_slow", SLEEP_MODULE)
+        self.module("test_good")
+        started = time.time()
+        code, text = self.run_launcher("--jobs", "2", "--module-timeout", "2")
+        self.assertEqual(code, 1, text)
+        self.assertLess(time.time() - started, 20, "зависший модуль не держал прогон до конца sleep")
+        self.assertIn("модуль test_slow не уложился в 2 с", text)
+        self.assertIn("Timeout (", text)                        # дамп стека faulthandler
+        self.assertRegex(text, r"Ran 2 tests")                   # test_good успел отработать в своём процессе
+
+    def test_the_limit_is_for_the_whole_module_not_for_each_test(self):
+        self.module("test_two_slow", TWO_SLOW_MODULE)           # по 1,2 с на тест, вместе больше предела
+        code, text = self.run_launcher("--jobs", "1", "--module-timeout", "2")
+        self.assertEqual(code, 1, text)
+        self.assertIn("модуль test_two_slow не уложился в 2 с", text)
+
+    def test_the_common_deadline_shorter_than_the_module_limit_dumps_the_stack_without_a_cascade(self):
+        # F1: с умолчаниями дедлайн группы наступал раньше таймера модуля: дампа не было, а после дедлайна
+        # запускались и тут же убивались следующие модули (по «НАРУШЕНИЮ» на каждый).
+        for name in ("test_a", "test_b", "test_c"):
+            self.module(name, SLEEP_MODULE)
+        started = time.time()
+        code, text = self.run_launcher("--jobs", "1", "--timeout", "3", "--module-timeout", "60")
+        self.assertEqual(code, 1, text)
+        self.assertLess(time.time() - started, 20)
+        self.assertEqual(text.count("Timeout ("), 1, text)       # дамп у единственного запущенного модуля
+        self.assertRegex(text, r"модуль test_a не уложился в \d+ с")
+        self.assertIn("не запущены модули: test_b, test_c", text)
+        self.assertEqual(text.count("НАРУШЕНИЕ"), 2, text)       # таймаут и не запущенные, без каскада по каждому
+
+    def test_a_group_continues_with_the_next_module_after_one_times_out(self):
+        self.module("test_1_slow", SLEEP_MODULE)                # порядок в группе алфавитный: медленный первым
+        self.module("test_2_good")
+        code, text = self.run_launcher("--jobs", "1", "--module-timeout", "2")
+        self.assertEqual(code, 1, text)
+        self.assertIn("модуль test_1_slow не уложился в 2 с", text)
+        self.assertRegex(text, r"Ran 2 tests")                   # test_2_good прошёл после убитого модуля
+        self.assertIn("запусков модулей 2", text)
+
+    def test_a_known_flake_is_repeated_once_and_a_pass_makes_the_run_green(self):
+        self.module("test_flaky", FLAKY_MODULE)
+        self.flaky_file("test_flaky")
+        code, text = self.run_launcher("--jobs", "1")
+        self.assertEqual(code, 0, text)
+        self.assertIn("повтор после флейка: test_flaky прошёл", text)
+        self.assertIn("\nOK\n", text)
+
+    def test_a_flake_that_fails_again_keeps_the_run_red(self):
+        self.module("test_broken", fail_module())
+        self.flaky_file("test_broken")
+        code, text = self.run_launcher("--jobs", "1")
+        self.assertEqual(code, 1, text)
+        self.assertIn("повтор после флейка: test_broken упал снова, итог красный", text)
+        self.assertIn("FAILED", text)
+
+    def test_a_module_outside_the_list_is_not_repeated(self):
+        self.module("test_broken", fail_module())
+        self.flaky_file("test_other")
+        code, text = self.run_launcher("--jobs", "1")
+        self.assertEqual(code, 1, text)
+        self.assertNotIn("повтор после флейка", text)
+
+
 class ConvenienceFlagsTests(Synthetic):
     def two_modules(self, bad=False):
         self.module("test_good")
@@ -625,6 +720,15 @@ class ConvenienceFlagsTests(Synthetic):
         self.assertEqual(code, 0, text)
         lefts = re.findall(r"^g\d: Ran \d+ за [\d.]+ с, OK \(по часам [\d.]+ с\); осталось групп: (\d)$", text, re.M)
         self.assertEqual(sorted(lefts), ["0", "1", "2"], text)
+
+    def test_the_group_line_counts_groups_not_module_runs(self):
+        # selfcheck.py читает «групп N» как tests.groups: это число групп раскладки, а не запусков модулей
+        for name in ("test_a", "test_b", "test_c", "test_d"):
+            self.module(name)
+        code, text = self.run_launcher("--jobs", "2")
+        self.assertEqual(code, 0, text)
+        self.assertIn("\nгрупп 2;", text)
+        self.assertIn("запусков модулей 4", text)
 
     def test_conflicting_pickers_are_refused(self):
         self.two_modules()

@@ -13,6 +13,8 @@ on:
   # starts no push run, so for such merges the daily schedule is the control. The schedule skips the run when the
   # head of main already passed a green full control (no new commits since): job daily-gate. The control also fills
   # the dependency cache that every PR can read. automerge.yml ignores these runs: it queues only pull_request ones.
+  # Правило проверок: обязательный Windows-прогон `tests` блокирует слияние всегда.
+  # linux-tests не входит в обязательные проверки main, но automerge ждёт все проверки: он блокирует слияние, если упал после повтора известного флейка.
   push:
     branches: [main]
   schedule:
@@ -235,11 +237,12 @@ jobs:
           }
           "modules=$(if (Test-Path $out) { $out } else { '' })" >> $env:GITHUB_OUTPUT
           exit 0
-      # tests/run_parallel.py делит модули на 4 группы (по процессу unittest, у каждой своя песочница). Состав групп
-      # детерминирован (по tests/parallel_durations.json), --shuffle меняет только порядок модулей внутри групп; его seed
-      # печатается в журнале (повтор — --shuffle SEED). Число тестов и состав модулей запускатель сверяет с discover;
-      # при падении печатает полный вывод группы. --durations: секунды по тестам остаются в журнале, из него таблица
-      # раскладки пересчитывается одной командой: python tests/run_parallel.py --table-from журнал.log
+      # tests/run_parallel.py делит модули на 4 группы: модули группы идут по очереди, каждый своим процессом unittest
+      # и со своей песочницей. Состав групп детерминирован (по tests/parallel_durations.json), --shuffle меняет только
+      # порядок модулей внутри групп; его seed печатается в журнале (повтор — --shuffle SEED). Число тестов и состав
+      # модулей запускатель сверяет с discover; при падении печатает полный вывод модуля. --durations: секунды по тестам
+      # остаются в журнале, из него таблица раскладки пересчитывается одной командой:
+      # python tests/run_parallel.py --table-from журнал.log
       - name: Run unit tests (pull request selection, parallel groups)
         if: steps.scope.outputs.scope == 'pr'
         shell: pwsh
@@ -254,12 +257,22 @@ jobs:
       - name: Run unit tests (control 1 of 2, sequential)
         if: steps.scope.outputs.scope == 'full'
         run: python -B -m unittest discover -s tests -v
-      # Шаг 2 — весь набор ещё раз, группами в отдельных процессах, в случайном порядке модулей (seed в журнале):
+      # Шаг 2 — весь набор ещё раз, группами, каждый модуль в отдельном процессе, в случайном порядке модулей (seed в журнале):
       # ловит тест, который проходит только благодаря соседу по процессу, и зависимость от порядка. Идёт и после
       # упавшего шага 1 (!cancelled()), чтобы разбор видел оба результата.
       - name: Run unit tests (control 2 of 2, parallel, shuffled)
         if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
-        run: python -B tests/run_parallel.py -v --shuffle --durations
+        # --update-table пишет tests/parallel_durations.json только при полностью зелёном прогоне: таблицу ночью
+        # предлагает отдельный job durations-pr (артефакт ниже), а не тихая правка дерева.
+        run: python -B tests/run_parallel.py -v --shuffle --durations --update-table
+      # Таблица длительностей после зелёного контроля: job durations-pr по расписанию предложит её правку PR-ом.
+      - name: Keep the durations table
+        if: steps.scope.outputs.scope == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-durations
+          path: tests/parallel_durations.json
+          if-no-files-found: warn
       - name: Run text tests for a documentation-only change
         if: steps.scope.outputs.scope == 'docs'
         shell: pwsh
@@ -378,5 +391,61 @@ jobs:
           python -c 'import sqlite3, selfcheck; print("SQLite WAL-reset fix:", selfcheck.wal_reset_fixed(sqlite3.sqlite_version))'
           ffmpeg -version | head -n 1
           python -m pip freeze
+      # Тот же запускатель, что на Windows: предел времени на модуль и один повтор известного флейка
+      # (tests/flaky_modules.json). Второй провал остаётся красным, поэтому настоящая POSIX-регрессия блокирует.
       - name: Run unit tests
-        run: python -B -m unittest discover -s tests -v
+        run: python -B tests/run_parallel.py -v --shuffle
+
+  # Ночная балансировка: после зелёного полного контроля таблица длительностей могла измениться. Правим её только
+  # через PR (main защищён от прямого push): ветка bot/durations-ГГГГ-ММ-ДД и «gh pr create» токеном Actions. Если
+  # токен не может создать PR, отправленная ветка удаляется, шаг пишет предупреждение и завершается успешно, а
+  # таблица остаётся артефактом прогона.
+  durations-pr:
+    name: durations-pr
+    needs: tests
+    if: github.event_name == 'schedule' && needs.tests.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: parallel-durations
+          path: ${{ runner.temp }}/durations
+      - name: Open a pull request when the table changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          table=tests/parallel_durations.json
+          cp "$RUNNER_TEMP/durations/parallel_durations.json" "$table"
+          if git diff --quiet -- "$table"; then
+            echo "Таблица длительностей не изменилась."
+            exit 0
+          fi
+          branch="bot/durations-$(date -u +%F)"
+          if [ "$(gh pr list --head "$branch" --state open --json number --jq 'length')" != "0" ]; then
+            echo "::notice::PR для $branch уже открыт."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add "$table"
+          git commit -m "Обновить таблицу длительностей тестов"
+          if ! git push -u origin "$branch"; then
+            echo "::warning::Не удалось отправить ветку $branch (права токена); таблица осталась артефактом прогона."
+            exit 0
+          fi
+          if ! gh pr create --base main --head "$branch" \
+              --title "Обновить таблицу длительностей тестов" \
+              --body "Таблица tests/parallel_durations.json пересобрана зелёным полным контролем main (run $GITHUB_RUN_ID). Меняется только таблица балансировки групп, тесты не менялись."; then
+            git push origin --delete "$branch" || true
+            echo "::warning::PR не создан: у токена Actions нет права создавать PR; включите \"Allow GitHub Actions to create and approve pull requests\" или примените таблицу из артефакта parallel-durations вручную."
+          fi
