@@ -6,11 +6,8 @@
 """
 import asyncio
 import json
-import os
-import subprocess
 import sys
 import time
-import uuid
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -97,7 +94,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.13.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.19.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():

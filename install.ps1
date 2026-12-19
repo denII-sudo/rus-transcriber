@@ -1070,6 +1070,8 @@ foreach ($bootName in @("pip", "wheel", "setuptools", "torch", "torchaudio", "fa
 # pip install --require-hashes --no-deps: зависимости все уже перечислены в lock, разрешать заново нечего.
 $lockTempDir = Join-Path ([IO.Path]::GetTempPath()) ("rt-lock-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $lockTempDir -Force | Out-Null
+# finally убирает каталог lock и при отказе через Fail (exit 1): код выхода и сообщения не меняются
+try {
 function Install-LockPhase([string]$what, [string[]]$lines, [string[]]$extra) {
     if (-not $lines.Count) { Fail "Фаза lock «$what» без строк: lock неполон." }
     $reqFile = Join-Path $lockTempDir (($what -replace '[^\w-]', '-') + ".txt")
@@ -1192,7 +1194,10 @@ if ($donorVerified) {
     & $py -m pip install --disable-pip-version-check --no-deps $wheelFile; Check-Pip "gigaam (проверенный wheel)"
     Write-Host "  GigaAM установлен проверенным wheel $($gigaamPkg.wheel_file) (хэш сверен)"
 }
-Remove-Item -LiteralPath $lockTempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+finally {
+    Remove-Item -LiteralPath $lockTempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 }
 # Окружение должно работать именно на runtime программы: тот же Python и та же SQLite, что закреплены
 $venvFacts = Get-RuntimeFacts $py $RuntimeSpec.SqliteDllPath
