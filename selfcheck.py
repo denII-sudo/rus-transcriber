@@ -7,6 +7,7 @@
 запрещённых слов: только где нарушение и какого оно вида.
 
     python selfcheck.py            # то же из командной строки
+    python selfcheck.py --install-smoke  # короткий смоук установки без полного набора тестов (шаг 11 install.ps1)
 """
 import importlib.util
 import json
@@ -21,10 +22,13 @@ from pathlib import Path, PureWindowsPath
 
 HERE = Path(__file__).resolve().parent
 TESTS_TIMEOUT = 720            # 12 мин: предел, о котором пишет шаг 11 install.ps1 (решение владельца 24.11.2026)
+SMOKE_TIMEOUT = 120           # предел одной части смоука установки (короткая проверка среды, шаг 11)
 JOBS_ENV = "RT_SELFCHECK_JOBS"  # число процессов с тестами: 1 — по-старому, одним процессом; без значения — по ядрам (до 4)
 GROUP_MARGIN = 60              # запас: группы запускателя должны закончиться (и быть убиты) раньше предела самопроверки
 MORPH_SAMPLE = ["Если", "Есть", "Тетрадями", "Quartzline", "Москва"]
 MORPH_EXPECT = ["Quartzline", "Москва"]
+# Что должен уметь импортировать установленный сервер: сам сервер и модули, от которых он работает.
+SMOKE_MODULES = ("server", "core", "storage", "settings", "confirm", "paths")
 
 
 def parse_unittest(text):
@@ -403,6 +407,159 @@ def _database_presence(here=None):
                      "не запускайте обработку и восстановите базу из резерва (rt.py db-restore) или попросите помощи."}
 
 
+# ---------- смоук установки (шаг 11 install.ps1): проверяет среду установки, а не весь набор тестов ----------
+def _smoke_env(root):
+    """Окружение частей смоука: папка данных и временные файлы внутри песочницы, без байт-кода."""
+    root = Path(root)
+    data, tmp = root / "data", root / "tmp"
+    data.mkdir(parents=True, exist_ok=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    return dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp),
+                PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+
+
+def _run_smoke(cmd, env, timeout, input_text=None):
+    """Запуск части смоука с закрытым (или заданным) вводом и своим текстовым выводом."""
+    return subprocess.run(cmd, cwd=str(HERE), env=env, input=input_text, text=True, encoding="utf-8",
+                          errors="replace", capture_output=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL if input_text is None else None,
+                          creationflags=0x08000000 if os.name == "nt" else 0)
+
+
+def run_import_smoke(root, timeout=SMOKE_TIMEOUT):
+    """Импорт server и ключевых модулей частным Python установки на временной папке данных."""
+    code = "import " + ", ".join(SMOKE_MODULES)
+    try:
+        r = _run_smoke([sys.executable, "-B", "-c", code], _smoke_env(root), timeout)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"импорт не уложился в {timeout} с"}
+    except OSError as ex:
+        return {"ok": False, "error": f"не удалось запустить импорт: {ex}"[:300]}
+    if r.returncode:
+        return {"ok": False, "error": f"импорт завершился с кодом {r.returncode}: {(r.stderr or r.stdout).strip()[-500:]}"}
+    return {"ok": True, "modules": list(SMOKE_MODULES)}
+
+
+FRESH_DB_CODE = """\
+import json, pathlib, sqlite3, sys
+import install_database
+data = pathlib.Path(sys.argv[1])
+db = install_database.create_store(data)
+install_database.verify_store(db)
+con = sqlite3.connect(db.as_uri().replace("file:///", "file:") + "?mode=ro", uri=True)
+try:
+    integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+finally:
+    con.close()
+print(json.dumps({"ok": integrity == "ok", "integrity": integrity, "db": db.name}))
+"""
+
+
+def run_database_smoke(root, timeout=SMOKE_TIMEOUT):
+    """База записей: создание и целостность новой базы во временной папке, затем rt.py db-init --check
+    на действующей базе (та же команда, что в руководстве; папку берёт из окружения или паспорта установки)."""
+    result = {"ok": True}
+    env = _smoke_env(root)
+    try:
+        r = _run_smoke([sys.executable, "-B", "-c", FRESH_DB_CODE, str(Path(root) / "fresh-data")], env, timeout)
+        fresh = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+        if not fresh or not fresh.get("ok"):
+            raise RuntimeError((r.stderr or r.stdout).strip()[-400:] or f"код {r.returncode}")
+        result["fresh"] = {"ok": True, "integrity": fresh.get("integrity")}
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as ex:
+        result["fresh"] = {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:400]}
+    try:
+        r = _run_smoke([sys.executable, "-B", str(HERE / "rt.py"), "db-init", "--check"], dict(os.environ), timeout)
+        report = json.loads(r.stdout) if r.stdout.strip() else {}
+        ok = r.returncode == 0 and bool(report.get("ok"))
+        result["active"] = {"ok": ok, "case": report.get("case"), "message": report.get("message"),
+                            "error": None if ok else ((report.get("message") or (r.stderr or "").strip())[:400] or f"код {r.returncode}")}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
+        result["active"] = {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:400]}
+    result["ok"] = bool(result["fresh"].get("ok")) and bool(result["active"].get("ok"))
+    return result
+
+
+SERVER_INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                          "clientInfo": {"name": "install-smoke", "version": "1"}}}
+SERVER_READY = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+SERVER_TOOLS = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+
+
+def run_server_smoke(root, timeout=SMOKE_TIMEOUT):
+    """Старт и останов MCP-сервера: ответы на initialize и tools/list, затем выход по концу ввода.
+    Запускается как `import server; server.mcp.run()` на временной папке данных: без авторезерва
+    и записи в настоящую папку данных."""
+    payload = "\n".join(json.dumps(m) for m in (SERVER_INIT, SERVER_READY, SERVER_TOOLS)) + "\n"
+    try:
+        r = _run_smoke([sys.executable, "-B", "-c", "import server; server.mcp.run()"],
+                       _smoke_env(root), timeout, input_text=payload)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"сервер не остановился за {timeout} с"}
+    except OSError as ex:
+        return {"ok": False, "error": f"не удалось запустить сервер: {ex}"[:300]}
+    answers = {}
+    for line in r.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict) and message.get("id") in (1, 2):
+            answers[message["id"]] = message
+    ok = (r.returncode == 0 and "result" in answers.get(1, {}) and "result" in answers.get(2, {}))
+    return {"ok": ok, "initialize": "result" in answers.get(1, {}), "tools": "result" in answers.get(2, {}),
+            "error": None if ok else ((r.stderr or r.stdout).strip()[-500:] or f"код {r.returncode}")}
+
+
+def run_runtime_smoke():
+    """Факты runtime как в полном разделе runtime плюс существование ожидаемого sqlite3.dll."""
+    r = run_runtime()
+    r["sqlite_dll_present"] = None
+    if os.name == "nt":
+        try:
+            dll = Path(sys.base_prefix).joinpath(*_runtime_expectations()[2])
+            r["sqlite_dll_present"] = dll.is_file()
+            if not r["sqlite_dll_present"]:
+                r["warnings"].append(f"sqlite3.dll не найден: {dll}")
+        except Exception as ex:      # факт не должен ломать смоук
+            r["warnings"].append(f"не удалось проверить sqlite3.dll: {type(ex).__name__}: {ex}"[:300])
+    return r
+
+
+def _safe_part(fn, *args):
+    """Часть смоука не должна ронять весь смоук: сбой становится её результатом."""
+    try:
+        return fn(*args)
+    except Exception as ex:
+        return {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:400]}
+
+
+def run_install_smoke():
+    """Короткая проверка среды установки вместо всего набора тестов: импорт сервера, база записей,
+    старт/останов MCP-сервера и факты runtime. Полный набор по-прежнему запускается selfcheck.py без ключа."""
+    t0 = time.time()
+    out = {"mode": "install-smoke", "python": platform.python_version(), "program": HERE.name}
+    try:
+        import buildinfo
+        out["build"] = buildinfo.identity(HERE)
+    except Exception:
+        out["build"] = {"release": None, "commit": None, "source_state": "unknown"}
+    with tempfile.TemporaryDirectory(prefix="rt-install-smoke-") as sandbox:
+        root = Path(sandbox)
+        parts = {"imports": _safe_part(run_import_smoke, root), "database": _safe_part(run_database_smoke, root),
+                 "server": _safe_part(run_server_smoke, root), "runtime": _safe_part(run_runtime_smoke)}
+    out["smoke"] = parts
+    out["runtime"] = parts["runtime"]      # паспорт установки берёт отсюда wal_reset_fixed
+    bad = [name for name in ("imports", "database", "server") if not parts[name].get("ok")]
+    if parts["runtime"].get("sqlite_dll_present") is False or parts["runtime"].get("error"):
+        bad.append("runtime")
+    out["ok"] = not bad
+    out["summary"] = "всё в порядке" if out["ok"] else "не в порядке: " + ", ".join(bad)
+    out["seconds"] = round(time.time() - t0, 1)
+    return out
+
+
 def run(version=None, tests=True, repo=True, morph=True, storage=True, database=True, runtime=True):
     out = {"version": version, "python": platform.python_version(), "program": HERE.name}
     try:
@@ -441,8 +598,22 @@ def run(version=None, tests=True, repo=True, morph=True, storage=True, database=
     return out
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """Запуск из командной строки: без ключей — полная самопроверка, `--install-smoke` — короткий смоук установки."""
+    argv = list(sys.argv[1:] if argv is None else argv)
     sys.path.insert(0, str(HERE))
-    r = run()
-    print(json.dumps(r, ensure_ascii=False, indent=1))
-    sys.exit(0 if r["ok"] else 1)
+    if "--install-smoke" in argv:
+        unknown = [a for a in argv if a != "--install-smoke"]
+        if unknown:
+            print(json.dumps({"ok": False, "error": f"неизвестный параметр: {unknown[0]} (есть только --install-smoke)"},
+                             ensure_ascii=False))
+            return 2
+        result = run_install_smoke()
+    else:
+        result = run()
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
