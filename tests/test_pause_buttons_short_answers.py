@@ -115,7 +115,7 @@ def files(data=None, qs=None):
         root = Path(temp)
         db, audio = root / "state.sqlite3", root / "sample.wav"
         audio.write_bytes(b"synthetic")
-        data = db_record.with_place_uids(copy.deepcopy(data or result()))
+        data = db_record.with_place_uids(copy.deepcopy(data) if data else result())
         data["file"] = str(audio)
         layout = recordings.document_layout(audio)
         layout["root"].mkdir()
@@ -127,12 +127,12 @@ def files(data=None, qs=None):
                 root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
+                    store, data, audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()),
                     generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                 recordings.materialize_recording(store, rid)
                 jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
-                pack = review_pack.build(jp, copy.deepcopy(questions() if qs is None else qs))
+                pack = review_pack.build(jp, questions() if qs is None else copy.deepcopy(qs))
                 yield jp, md, pack.get("version")
             finally:
                 if store:
