@@ -57,7 +57,7 @@ def old_segments():
     return [
         {"start": 0.0, "end": 2.6, "speaker": "Анна", "label": "speaker-1",
          "words": [word("мы", 0.0, 0.4), word("подписали", 0.5, 1.0, ["low_conf"]),
-                   word("договор", 1.1, 1.6, ["low_conf"]), word("аренды", 1.7, 2.1), word("вчера", 2.2, 2.6)]},
+                   word("договор", 1.1, 1.6, ["low_conf"])]},
         {"start": 3.0, "end": 4.0, "speaker": "Борис", "label": "speaker-2",
          "words": [word("сделаем", 3.0, 3.3), word("в", 3.4, 3.5, ["low_conf"]), word("срок", 3.6, 4.0, ["low_conf"])]},
         {"start": 5.0, "end": 5.6, "speaker": "Вера", "label": "speaker-3",
@@ -143,15 +143,42 @@ def add_recording(db, folder, name, migrated=True, mutate=None, pack=True, new_s
     return jp, md, built["version"], rid
 
 
+_BASES = {}
+
+
+def _base_record(migrated=True, mutate=None, pack=True):
+    """Одна запись на вариант, собранная один раз: рабочая папка, её шаблон и значения для record().
+
+    Корень записи хранится в базе полным путём, поэтому рабочая папка не меняется между тестами: перед каждым
+    тестом она восстанавливается из шаблона. Сборка записи и пакета (в профиле — около половины времени модуля)
+    идёт один раз на вариант вместо каждого теста.
+    """
+    key = (migrated, pack, mutate)
+    base = _BASES.get(key)
+    if base is None:
+        work = Path(tempfile.mkdtemp(prefix="base-", dir=_TMP))
+        db = work / "state.sqlite3"
+        with mock.patch.object(settings.paths, "STATE_DB", db), \
+                mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
+            jp, md, version, rid = add_recording(db, work, "sample.wav", migrated, mutate, pack, new_store=True)
+        template = work.with_name(work.name + "-template")
+        shutil.copytree(work, template)
+        base = _BASES[key] = {"work": work, "template": template, "jp": jp, "md": md,
+                              "version": version, "rid": rid, "fresh": True}
+    return base
+
+
 @contextlib.contextmanager
 def record(migrated=True, mutate=None, pack=True):
     """Запись в базе с собранным пакетом (pack=False — без пакета): (jp, md, версия, путь базы, recording_id)."""
-    with tempfile.TemporaryDirectory(dir=_TMP) as temp:
-        db = Path(temp) / "state.sqlite3"
-        with mock.patch.object(settings.paths, "STATE_DB", db), \
-                mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
-            jp, md, version, rid = add_recording(db, temp, "sample.wav", migrated, mutate, pack, new_store=True)
-            yield jp, md, version, db, rid
+    base = _base_record(migrated, mutate, pack)
+    if not base.pop("fresh", False):
+        shutil.rmtree(base["work"])
+        shutil.copytree(base["template"], base["work"])
+    db = base["work"] / "state.sqlite3"
+    with mock.patch.object(settings.paths, "STATE_DB", db), \
+            mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
+        yield base["jp"], base["md"], base["version"], db, base["rid"]
 
 
 def mismatches(db, rid):
