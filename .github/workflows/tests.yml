@@ -6,12 +6,14 @@ on:
     # No ready_for_review: the commit is already tested, automerge.yml reuses that result.
     types: [opened, synchronize, reopened]
   # A pull request runs a selection (tests/select_tests.py: a fixed core plus the tests of the changed files; shared
-  # mechanisms, the installer and CI changes run everything). A push to main, the daily schedule and a manual run
+  # mechanisms, the installer and CI changes run everything). A push to main, the night schedule and a manual run
   # (workflow_dispatch) are the full, strengthened control: the whole suite sequentially in one process (a hidden
   # dependency between modules shows as "green in parallel, red in sequence"), then again in parallel groups in a
   # shuffled order, split into two sets from tests/suite_split.json (functional and environment/installer, each with
   # its own durations artifact), with the extended installer checks (RT_TESTS_EXTENDED=1). The control counts as
-  # passed only when every control step is green, i.e. both sets too. A merge by automerge.yml (GITHUB_TOKEN)
+  # passed only when every control step is green, i.e. both sets too. The midday schedule (about 12 hours later)
+  # runs only the functional set in both jobs as a quick check; it is not a full control, so daily-gate does not
+  # run for it (and a partial run can never count as one). A merge by automerge.yml (GITHUB_TOKEN)
   # starts no push run, so for such merges the daily schedule is the control. The schedule skips the run when the
   # head of main already passed a green full control (no new commits since): job daily-gate. The control also fills
   # the dependency cache that every PR can read. automerge.yml ignores these runs: it queues only pull_request ones.
@@ -20,7 +22,10 @@ on:
   push:
     branches: [main]
   schedule:
+    # Ночной полный контроль и дневной, примерно через 12 часов: днём идёт только функциональный набор
+    # (быстрая проверка), поэтому daily-gate дневной прогон полным контролем не засчитывает.
     - cron: "41 1 * * *"
+    - cron: "41 13 * * *"
   workflow_dispatch:
     inputs:
       skip_if_checked:
@@ -42,7 +47,9 @@ jobs:
   # В PR задание пропускается и обязательную проверку tests не задерживает.
   daily-gate:
     name: daily-gate
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.skip_if_checked)
+    # Дневное расписание (41 13) идёт только функциональным набором: это не полный контроль, и gate для него
+    # не запускается вовсе, чтобы частичный прогон никогда не засчитался как «голова прошла полный контроль».
+    if: (github.event_name == 'schedule' && github.event.schedule != '41 13 * * *') || (github.event_name == 'workflow_dispatch' && inputs.skip_if_checked)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -257,8 +264,10 @@ jobs:
           exit $LASTEXITCODE
       # Контроль (расписание, push в main, вручную), шаг 1 — весь набор последовательно, одним процессом, порядок discover:
       # «параллельно зелёно, последовательно красно» показало бы скрытую зависимость модулей.
+      # Дневное расписание (41 13, примерно через 12 часов после ночного) прогоняет только функциональный набор
+      # отдельным шагом ниже: ни последовательного контроля, ни набора «среда/установщик» днём нет.
       - name: Run unit tests (control 1 of 3, sequential)
-        if: steps.scope.outputs.scope == 'full'
+        if: ${{ steps.scope.outputs.scope == 'full' && github.event.schedule != '41 13 * * *' }}
         run: python -B -m unittest discover -s tests -v
       # Шаги 2–3 — весь набор ещё раз, группами, каждый модуль в отдельном процессе, в случайном порядке модулей
       # (seed в журнале): ловит тест, который проходит только благодаря соседу по процессу, и зависимость от порядка.
@@ -270,25 +279,33 @@ jobs:
       # предлагает отдельный job durations-pr (артефакт ниже), а не тихая правка дерева. Второй набор читает таблицу,
       # уже обновлённую первым, и сохраняет чужие секунды (keep_old_seconds), так что итоговая таблица полная.
       - name: Run unit tests (control 2 of 3, functional, parallel, shuffled)
-        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' && github.event.schedule != '41 13 * * *' }}
         run: >-
           python -B tests/run_parallel.py -v --shuffle --durations --update-table
           --suite functional --durations-out "${{ runner.temp }}/durations-functional.txt"
       - name: Run unit tests (control 3 of 3, environment/installer, parallel, shuffled)
-        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' && github.event.schedule != '41 13 * * *' }}
         run: >-
           python -B tests/run_parallel.py -v --shuffle --durations --update-table
           --suite environment --durations-out "${{ runner.temp }}/durations-environment.txt"
+      # Дневное расписание: только функциональный набор. Имя шага намеренно не начинается с «Run unit tests
+      # (control », поэтому daily-gate его не считает; --update-table не передаётся: таблицу длительностей
+      # обновляет только полный контроль.
+      - name: Run unit tests (midday functional set, parallel, shuffled)
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' && github.event.schedule == '41 13 * * *' }}
+        run: >-
+          python -B tests/run_parallel.py -v --shuffle --durations
+          --suite functional
       # Длительности каждого набора отдельно (разбор, какой набор где медленный) и слитая таблица.
       - name: Keep the durations of the functional set
-        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' && github.event.schedule != '41 13 * * *' }}
         uses: actions/upload-artifact@v4
         with:
           name: parallel-durations-functional
           path: ${{ runner.temp }}/durations-functional.txt
           if-no-files-found: warn
       - name: Keep the durations of the environment set
-        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' && github.event.schedule != '41 13 * * *' }}
         uses: actions/upload-artifact@v4
         with:
           name: parallel-durations-environment
@@ -296,7 +313,7 @@ jobs:
           if-no-files-found: warn
       # Таблица длительностей после зелёного контроля: job durations-pr по расписанию предложит её правку PR-ом.
       - name: Keep the durations table
-        if: steps.scope.outputs.scope == 'full'
+        if: ${{ steps.scope.outputs.scope == 'full' && github.event.schedule != '41 13 * * *' }}
         uses: actions/upload-artifact@v4
         with:
           name: parallel-durations
@@ -423,7 +440,14 @@ jobs:
       # Тот же запускатель, что на Windows: предел времени на модуль и один повтор известного флейка
       # (tests/flaky_modules.json). Второй провал остаётся красным, поэтому настоящая POSIX-регрессия блокирует.
       - name: Run unit tests
-        run: python -B tests/run_parallel.py -v --shuffle
+        run: |
+          # Дневное расписание (примерно через 12 часов после ночного) гоняет только функциональный набор:
+          # быстрая проверка без среды/установщика. Ночной, push и ручной запуск - весь набор.
+          suite=""
+          if [ "${{ github.event.schedule }}" = "41 13 * * *" ]; then
+            suite="--suite functional"
+          fi
+          python -B tests/run_parallel.py -v --shuffle $suite
 
   # Ночная балансировка: после зелёного полного контроля таблица длительностей могла измениться. Правим её только
   # через PR (main защищён от прямого push): ветка bot/durations-ГГГГ-ММ-ДД и «gh pr create» токеном Actions. Если
@@ -432,7 +456,8 @@ jobs:
   durations-pr:
     name: durations-pr
     needs: tests
-    if: github.event_name == 'schedule' && needs.tests.result == 'success'
+    # Только ночной полный контроль: дневной прогон таблицу не обновляет и артефакта parallel-durations не имеет.
+    if: github.event_name == 'schedule' && github.event.schedule != '41 13 * * *' && needs.tests.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
