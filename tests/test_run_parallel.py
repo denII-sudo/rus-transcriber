@@ -46,6 +46,19 @@ FLAKY_MODULE = ("import pathlib\nimport unittest\n\nSENTINEL = pathlib.Path(__fi
                 "            self.fail('первый раз падает')\n")
 
 
+def counting_flaky_module(first_sleep, second_sleep=0.0):
+    """Флейк «падает первый раз, проходит второй» со счётчиком запусков и разным сном по разу."""
+    return ("import pathlib\nimport time\nimport unittest\n\n"
+            "COUNTER = pathlib.Path(__file__).with_name('runs')\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_once(self):\n"
+            "        n = int(COUNTER.read_text()) if COUNTER.exists() else 0\n"
+            "        COUNTER.write_text(str(n + 1))\n"
+            f"        time.sleep({first_sleep!r} if n == 0 else {second_sleep!r})\n"
+            "        if n == 0:\n"
+            "            self.fail('первый раз падает')\n")
+
+
 class Synthetic(unittest.TestCase):
     """Временный репозиторий с папкой tests/ из синтетических модулей."""
 
@@ -626,6 +639,37 @@ class TimeoutAndFlakyTests(Synthetic):
         code, text = self.run_launcher("--jobs", "1")
         self.assertEqual(code, 1, text)
         self.assertNotIn("повтор после флейка", text)
+
+    def test_a_flaky_retry_is_not_started_after_the_common_deadline(self):
+        # F9: первый прогон упирается в общий срок, повтор стартовал с новым сроком и делал прогон зелёным
+        self.module("test_flaky_slow", counting_flaky_module(5))
+        self.flaky_file("test_flaky_slow")
+        code, text = self.run_launcher("--jobs", "1", "--timeout", "1", "--module-timeout", "60")
+        self.assertEqual(code, 1, text)
+        self.assertIn("повтор после флейка: test_flaky_slow не начат: общий срок истёк", text)
+        self.assertNotIn("повтор после флейка: test_flaky_slow прошёл", text)
+        self.assertEqual((self.repo / "tests" / "runs").read_text(encoding="utf-8"), "1",
+                         "после дедлайна повтор не запускался")
+
+    def test_a_flaky_retry_inside_the_budget_is_counted(self):
+        self.module("test_flaky_quick", counting_flaky_module(0.2))
+        self.flaky_file("test_flaky_quick")
+        code, text = self.run_launcher("--jobs", "1", "--timeout", "30", "--module-timeout", "60")
+        self.assertEqual(code, 0, text)
+        self.assertIn("повтор после флейка: test_flaky_quick прошёл", text)
+        self.assertIn("\nOK\n", text)
+        self.assertEqual((self.repo / "tests" / "runs").read_text(encoding="utf-8"), "2")
+
+    def test_a_flaky_retry_does_not_outlive_the_remaining_budget(self):
+        # модуль-предел 60 с, но от общего срока осталось ~2,5 с: повтор ограничен остатком, а не своим пределом
+        self.module("test_flaky_long", counting_flaky_module(1.5, 20))
+        self.flaky_file("test_flaky_long")
+        started = time.time()
+        code, text = self.run_launcher("--jobs", "1", "--timeout", "4", "--module-timeout", "60")
+        self.assertEqual(code, 1, text)
+        self.assertLess(time.time() - started, 12, "повтор шёл дольше остатка общего срока")
+        self.assertIn("повтор после флейка: test_flaky_long упал снова, итог красный", text)
+        self.assertEqual((self.repo / "tests" / "runs").read_text(encoding="utf-8"), "2")
 
 
 class ConvenienceFlagsTests(Synthetic):

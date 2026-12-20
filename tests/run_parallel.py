@@ -834,12 +834,20 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             for r in list(bad):
                 suspects = failed_modules_of([r], modules) if r.summary else list(r.modules)
                 for name in sorted(set(suspects) & flaky):
-                    retry = Run(f"{r.label}-retry-{name}", module_command(py, name, want_times, args.module_timeout),
+                    # F9: повтор получает только остаток общего срока группы (и не больше своего предела модуля);
+                    # после дедлайна он не начинается, и итог остаётся красным
+                    left = deadline - time.time()
+                    if left <= 0:
+                        say(f"повтор после флейка: {name} не начат: общий срок истёк, итог красный")
+                        continue
+                    limit = max(1, int(min(args.module_timeout, left))) if args.module_timeout > 0 else 0
+                    retry = Run(f"{r.label}-retry-{name}", module_command(py, name, want_times, limit),
                                 repo, tests_dir, root, [name], args.verbose, say)
                     retries.append(retry)
                     retry.start()
-                    retry.wait(time.time() + args.timeout)
-                    passed = bool(retry.summary and retry.summary["ok"] and retry.returncode == 0)
+                    retry.wait(deadline)
+                    passed = bool(retry.summary and retry.summary["ok"] and retry.returncode == 0
+                                  and not retry.timed_out)
                     say(f"повтор после флейка: {name} " + ("прошёл" if passed else "упал снова, итог красный"))
                     if passed:
                         recovered.add(name)
