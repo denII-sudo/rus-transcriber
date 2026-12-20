@@ -14,6 +14,45 @@ import select_tests as st
 
 REAL_ROOT = Path(__file__).resolve().parent.parent
 
+# Расписания Tests (.github/workflows/tests.yml): ночной полный контроль и дневной функциональный.
+NIGHT_CRON = "41 1 * * *"
+MIDDAY_CRON = "41 13 * * *"
+
+
+def workflow_text():
+    return (REAL_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+
+
+def job_block(workflow, name):
+    """Строки задания верхнего уровня: от «  имя:» до следующего задания или раздела."""
+    lines = workflow.splitlines()
+    if f"  {name}:" not in lines:
+        raise AssertionError(f"нет задания {name}")
+    block = []
+    for line in lines[lines.index(f"  {name}:") + 1:]:
+        if line.strip() and not line.startswith("    "):
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+def job_steps(job):
+    """Шаги задания: каждый список «      - » вместе со своими строками."""
+    steps = []
+    for line in job.splitlines():
+        if line.startswith("      - "):
+            steps.append([line])
+        elif steps:
+            steps[-1].append(line)
+    return ["\n".join(step) for step in steps]
+
+
+def named_step(job, name):
+    for step in job_steps(job):
+        if step.splitlines()[0] == f"      - name: {name}":
+            return step
+    raise AssertionError(f"нет шага {name!r}")
+
 
 def remove_tree(path):
     """Удаляет папку, в том числе с `.git`: файлы объектов только для чтения Windows иначе не отдаёт (ignore_errors их оставлял)."""
@@ -183,19 +222,63 @@ class RealSuiteTests(unittest.TestCase):
                 self.assertTrue(full or "test_backup_damaged" in modules, part)
         self.assertTrue(st.select(REAL_ROOT, ["core_conflicts.py"])[1])
 
-    def test_daily_gate_counts_exactly_the_two_control_steps_of_job_tests(self):
-        # T342-1: daily-gate засчитывает контроль по двум шагам «Run unit tests (control …)» задания tests;
-        # переименование шага или задания без правки запроса сделало бы пропуск невозможным или ложным
+    def test_daily_gate_counts_every_control_step_of_job_tests(self):
+        # T342-1: daily-gate засчитывает контроль по шагам «Run unit tests (control …)» задания tests (последовательный
+        # и два набора); переименование шага или задания без правки запроса сделало бы пропуск невозможным или ложным
         workflow = (REAL_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
         prefix = "Run unit tests (control "
         steps = [line.split("name:", 1)[1].strip() for line in workflow.splitlines()
                  if line.strip().startswith("- name: " + prefix)]
-        self.assertEqual(len(steps), 2, steps)
+        self.assertEqual(len(steps), 3, steps)
         self.assertIn('startswith("' + prefix + '")', workflow)
         self.assertIn('select(.name == "tests" and .conclusion == "success")', workflow)
         self.assertIn(r'.event != \"pull_request\" and .conclusion == \"success\"', workflow)   # S342-1
-        self.assertIn('[ "$done_steps" = "2" ]', workflow)
+        self.assertIn('[ "$done_steps" = "3" ]', workflow)
         self.assertIn("\n  tests:\n    name: tests\n", workflow)
+
+    def test_daily_schedule_has_night_and_midday_runs(self):
+        crons = [line.split("cron:", 1)[1].strip().strip('"') for line in workflow_text().splitlines()
+                 if line.strip().startswith("- cron:")]
+        self.assertEqual(crons, [NIGHT_CRON, MIDDAY_CRON])
+
+    def test_midday_runs_only_the_functional_set_in_both_jobs(self):
+        workflow = workflow_text()
+        tests = job_block(workflow, "tests")
+        # Последовательный контроль и набор «среда/установщик» днём пропускаются.
+        for name in ("Run unit tests (control 1 of 3, sequential)",
+                     "Run unit tests (control 2 of 3, functional, parallel, shuffled)",
+                     "Run unit tests (control 3 of 3, environment/installer, parallel, shuffled)"):
+            self.assertIn(f"github.event.schedule != '{MIDDAY_CRON}'", named_step(tests, name), name)
+        midday = named_step(tests, "Run unit tests (midday functional set, parallel, shuffled)")
+        self.assertIn(f"github.event.schedule == '{MIDDAY_CRON}'", midday)
+        self.assertIn("--suite functional", midday)
+        self.assertNotIn("--suite environment", midday)
+        self.assertNotIn("--update-table", midday)  # таблицу длительностей обновляет только полный контроль
+        # Имя вне «Run unit tests (control »: daily-gate такой шаг не считает.
+        self.assertFalse("Run unit tests (midday".startswith("Run unit tests (control "))
+        linux = named_step(job_block(workflow, "linux-tests"), "Run unit tests")
+        midday_branch = linux.split(MIDDAY_CRON, 1)[1].split("else", 1)[0]
+        self.assertIn("--suite functional", midday_branch)
+        self.assertNotIn("--suite environment", linux)
+
+    def test_midday_is_not_counted_as_the_full_control(self):
+        workflow = workflow_text()
+        gate = job_block(workflow, "daily-gate")
+        self.assertIn(f"github.event.schedule != '{MIDDAY_CRON}'", gate)
+        self.assertNotIn(f"github.event.schedule == '{MIDDAY_CRON}'", gate)
+        self.assertIn('[ "$done_steps" = "3" ]', gate)
+        # Артефакта таблицы длительностей у дневного прогона нет: задание не должно падать на его загрузке.
+        self.assertIn(f"github.event.schedule != '{MIDDAY_CRON}'", job_block(workflow, "durations-pr"))
+
+    def test_night_run_keeps_the_full_control(self):
+        workflow = workflow_text()
+        tests = job_block(workflow, "tests")
+        for name in ("Run unit tests (control 1 of 3, sequential)",
+                     "Run unit tests (control 2 of 3, functional, parallel, shuffled)",
+                     "Run unit tests (control 3 of 3, environment/installer, parallel, shuffled)"):
+            self.assertNotIn(f"github.event.schedule == '{MIDDAY_CRON}'", named_step(tests, name), name)
+        self.assertIn(NIGHT_CRON, workflow)
+        self.assertNotIn(f"github.event.schedule != '{NIGHT_CRON}'", workflow)
 
 
 if __name__ == "__main__":
